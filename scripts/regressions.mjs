@@ -631,16 +631,19 @@ const freePort = async () => {
   fs.mkdirSync(dir, { recursive: true });
   const copy = path.join(dir, 'main.js');
   fs.copyFileSync('service/main.js', copy);
+  const port = await freePort();
   const child = spawn(process.execPath, [copy], {
-    env: { ...process.env, OPENCHAMBER_SERVICE_PORT: '48731', OPENCHAMBER_SERVICE_TOKEN: TOKEN, OPENCHAMBER_SERVICE_DATA_DIR: dir },
+    env: { ...process.env, OPENCHAMBER_SERVICE_PORT: String(port), OPENCHAMBER_SERVICE_TOKEN: TOKEN, OPENCHAMBER_SERVICE_DATA_DIR: dir },
     stdio: 'ignore',
   });
   started.push(child);
   const exited = once(child, 'exit');
+  let leftAt = 0;
+  child.once('exit', () => { leftAt = Date.now(); });
   let up = false;
   for (let i = 0; i < 50 && !up; i += 1) {
     try {
-      up = (await fetch('http://127.0.0.1:48731/health', { headers: { Authorization: `Bearer ${TOKEN}` }, signal: AbortSignal.timeout(2_000) })).ok;
+      up = (await fetch(`http://127.0.0.1:${port}/health`, { headers: { Authorization: `Bearer ${TOKEN}` }, signal: AbortSignal.timeout(2_000) })).ok;
     } catch { /* not up yet */ }
     if (!up) await sleep(100);
   }
@@ -648,9 +651,17 @@ const freePort = async () => {
   // Left alone, it stays: a file that did not change is not a new version.
   await sleep(5_000);
   check('an unchanged file keeps the service running', child.exitCode === null && child.signalCode === null);
-  fs.appendFileSync(copy, '\n// a newer build\n');
+  // A file still being written is not a new version yet: a writer that pauses
+  // for a second between writes must not have the service leave half-way.
+  let lastWriteAt = 0;
+  for (let part = 0; part < 4; part += 1) {
+    fs.appendFileSync(copy, `\n// a newer build, part ${part}\n`);
+    lastWriteAt = Date.now();
+    await sleep(1_000);
+  }
   const result = await Promise.race([exited, sleep(12_000).then(() => null)]);
   check('a changed file ends the service cleanly', result !== null && result[0] === 0, JSON.stringify(result));
+  check('it leaves only once the file has stopped changing', leftAt - lastWriteAt >= 1_800, `${leftAt - lastWriteAt} ms after the last write`);
 }
 
 for (const server of servers) {

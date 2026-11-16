@@ -2812,10 +2812,11 @@ var shutdown = () => {
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 var OWN_FILE_SETTLE_MS = 2000;
+var OWN_FILE_POLL_MS = 500;
 var ownFile = process.argv[1];
 if (ownFile) {
   let leaving = null;
-  fs2.watchFile(ownFile, { interval: OWN_FILE_SETTLE_MS, persistent: false }, (now, before) => {
+  fs2.watchFile(ownFile, { interval: OWN_FILE_POLL_MS, persistent: false }, (now, before) => {
     if (now.mtimeMs === 0 || now.mtimeMs === before.mtimeMs && now.size === before.size)
       return;
     if (leaving)

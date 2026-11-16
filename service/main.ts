@@ -2928,10 +2928,16 @@ process.on('SIGINT', shutdown);
  * update in progress, not a new version yet.
  */
 const OWN_FILE_SETTLE_MS = 2_000;
+/**
+ * How often the file is looked at. It must be well inside the settle time: a
+ * look as slow as the settle time lets a writer that pauses for a second be
+ * taken for a writer that has finished, and the service leaves half-written.
+ */
+const OWN_FILE_POLL_MS = 500;
 const ownFile = process.argv[1];
 if (ownFile) {
   let leaving: ReturnType<typeof setTimeout> | null = null;
-  fs.watchFile(ownFile, { interval: OWN_FILE_SETTLE_MS, persistent: false }, (now, before) => {
+  fs.watchFile(ownFile, { interval: OWN_FILE_POLL_MS, persistent: false }, (now, before) => {
     if (now.mtimeMs === 0 || (now.mtimeMs === before.mtimeMs && now.size === before.size)) return;
     if (leaving) clearTimeout(leaving);
     leaving = setTimeout(shutdown, OWN_FILE_SETTLE_MS);
