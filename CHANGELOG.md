@@ -4,7 +4,8 @@
 
 Nothing snaps, and an update takes effect.
 
-- One motion rule: whatever appears, leaves or changes eases at one speed.
+- One motion rule: whatever appears, leaves or changes eases instead of
+  snapping, at one speed for everything new here.
   The number and the dot fade between live and grey; a headline state such as
   `running tool` fades in and fades out where it stood; the three lines slide
   open one after another and fold together; the progress bar and the amber
