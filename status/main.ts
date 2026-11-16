@@ -944,8 +944,12 @@ const paintMemory = (gauge: GaugeWire | null | undefined): void => {
   setLineTone(lineMemory, '');
 };
 
+/** What slides under the headline when a reading lands: the progress bar and the curve's band. */
+const slidShape = (): string => `${rule.hidden}|${sparkEl.className}`;
+
 const render = (rate: RateResponse | null, notice: string | null = null): void => {
   const stateBefore = stateShown();
+  const shapeBefore = slidShape();
   if (!rate) {
     endLeaving();
     dot.className = 'dot idle';
@@ -969,6 +973,8 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
     sparkNeedsStatic = false;
     // Nothing is being measured, so the band has nothing to hold open.
     sparkEl.className = 'sparkrow tight';
+    // The bar and the band slide, and the frame follows them there.
+    if (slidShape() !== shapeBefore) fitUntil = performance.now() + OPEN_MS + 200;
     fitHeight();
     return;
   }
@@ -1075,6 +1081,8 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   paintReply(rate);
   paintModel(rate.gauge, rate.cache);
   paintMemory(rate.gauge);
+  // The bar and the band slide, and the frame follows them there.
+  if (slidShape() !== shapeBefore) fitUntil = performance.now() + OPEN_MS + 200;
   fitHeight();
 };
 

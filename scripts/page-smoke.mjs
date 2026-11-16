@@ -183,6 +183,7 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
   };
   const location = new URL(href);
   const timers = [];
+  const frames = [];
   const answered = new Set();
   const win = {
     location,
@@ -203,7 +204,8 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
     clearTimeout: () => {},
     setInterval: () => 0,
     clearInterval: () => {},
-    requestAnimationFrame: () => 0,
+    // Kept, not run: a test that wants the page's next frame asks for it.
+    requestAnimationFrame: (fn) => { frames.push(fn); return frames.length; },
     cancelAnimationFrame: () => {},
     performance: { now: () => Date.now() },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -317,6 +319,8 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
     root: () => root.textContent,
     /** What the host does when the service posts a reading to the open frames. */
     push: (topic, data) => dispatch({ channel, v: version, type: 'service-event', payload: { topic, data } }),
+    /** The page's next animation frame, as the browser would run it. */
+    frame: () => { for (const fn of frames.splice(0, frames.length)) fn(win.performance.now()); },
     /** Take the page through the ticks its own timer loop would take. */
     tick: async (rounds = 1) => {
       for (let round = 0; round < rounds; round += 1) {
@@ -1206,8 +1210,53 @@ for (const surface of SURFACES) {
     // Nothing loops, and whatever moves does it once at the one speed.
     check(`${surface.name}: motion plays once and yields to reduce-motion`,
       !/animation-iteration-count/.test(html) && /prefers-reduced-motion: reduce/.test(html) && /animation: none !important; transition: none !important/.test(html));
+    // A line that is put away keeps its place in the page at no height, so only
+    // the stylesheet can take what was open behind it along: an amber memory
+    // line tapped open and then put away must not leave its details on show.
+    check(`${surface.name}: a line put away takes what was open behind it along`,
+      /\.row\.open:not\(\[hidden\]\) \.det \{ grid-template-rows: 1fr; \}/.test(html)
+        && /\.row\.open:not\(\[hidden\]\) \.in \{ visibility: visible;/.test(html)
+        && !/\.row\.open \.(det|in)\b/.test(html));
+    check(`${surface.name}: the meters ease at the one speed`, /\.meter \.fill \{[^}]*transition: width var\(--t\) var\(--e\)/.test(html));
+    check(`${surface.name}: the waiting ring fades in from nothing, not from the text colour`, /\.dot \{[^}]*border: 1px solid transparent/.test(html));
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     check(`${surface.name}: the section starts at one line's height`, manifest.openchamber.contributes.statusSection.height <= 64, String(manifest.openchamber.contributes.statusSection.height));
+  }
+
+  // The progress bar and the curve's band slide in and out, and the frame is
+  // told their height as it moves, not once at the start of the slide: with one
+  // reading and then quiet, the bar would stay cut off (or the frame too tall).
+  {
+    const reading = {
+      ...RATE,
+      gauge: { macSupported: true, mac: null, prompt: { kind: 'primary', total: 20_000, cache: 0, processed: 10_000, timeMs: 5_000, observedAt: Date.now() }, render: null },
+    };
+    const guest = runGuest(surface.bundle, surface.url, { locale: 'en' });
+    await settle();
+    // The lines settling into place at start-up is a slide of its own, and the
+    // frame follows it for a moment; let that be over before the reading lands.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    let height = 120;
+    Object.defineProperty(guest.rootEl, 'scrollHeight', { get: () => height });
+    const reports = () => guest.posted.filter((message) => message.type === 'resize').map((message) => message.payload.height);
+    guest.push('rate', { session: SESSION, rate: reading });
+    const afterReading = reports().length;
+    // The bar has slid in a little further by the next frame.
+    height = 131;
+    guest.frame();
+    check(
+      `${surface.name}: the frame follows the progress bar as it slides in`,
+      reports().length > afterReading && reports().at(-1) === 133,
+      JSON.stringify(reports()),
+    );
+    // Once that slide is over, the same reading again moves nothing, and a
+    // frame has nothing to follow: it does not go on measuring the page.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    guest.push('rate', { session: SESSION, rate: reading });
+    const afterQuiet = reports().length;
+    height = 150;
+    guest.frame();
+    check(`${surface.name}: a frame with nothing sliding does not keep measuring`, reports().length === afterQuiet, JSON.stringify(reports()));
   }
 
   // English is the page's own language until the host says otherwise.

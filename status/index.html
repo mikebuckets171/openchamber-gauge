@@ -52,6 +52,9 @@
     height: .4375rem;
     border-radius: 50%;
     background: var(--oc-primary, #888);
+    /* The waiting ring grows out of nothing: with no colour of its own, its
+       border would start as the text colour and flash before it settled. */
+    border: 1px solid transparent;
     align-self: center;
     flex: none;
     transition: background-color var(--t) ease, border-color var(--t) ease, opacity var(--t) ease;
@@ -199,11 +202,13 @@
   .row.warning .line .v { color: var(--oc-warning, #fb0); }
   .row.critical .line .v { color: var(--oc-error, #f66); }
 
-  /* What is behind a line. It slides open; closed, it takes no room. */
+  /* What is behind a line. It slides open; closed, it takes no room. A line
+     that is put away keeps its place in the page, so what was open behind it
+     must close with it instead of being left on show. */
   .det { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t) var(--e); }
-  .row.open .det { grid-template-rows: 1fr; }
+  .row.open:not([hidden]) .det { grid-template-rows: 1fr; }
   .in { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s var(--t); }
-  .row.open .in { visibility: visible; transition-delay: 0s; padding-bottom: .5rem; }
+  .row.open:not([hidden]) .in { visibility: visible; transition-delay: 0s; padding-bottom: .5rem; }
   .item { display: flex; align-items: baseline; gap: .75rem; line-height: 1.6; }
   /* A long value, such as another model's name, takes a second line instead of being cut. */
   .item.wrap .v { white-space: normal; overflow-wrap: anywhere; }
@@ -225,7 +230,7 @@
     width: 0%;
     background: var(--oc-primary, #6af);
     border-radius: .15625rem;
-    transition: width .3s var(--e), background-color var(--t) ease;
+    transition: width var(--t) var(--e), background-color var(--t) ease;
   }
   .row.warning .meter .fill { background: var(--oc-warning, #fb0); }
   .row.critical .meter .fill { background: var(--oc-error, #f66); }
