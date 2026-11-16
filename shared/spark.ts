@@ -80,6 +80,21 @@ export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: 
   svg.setAttribute('height', String(h));
   svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
   svg.setAttribute('aria-hidden', 'true');
+  // The fill under the line fades towards the floor; the stylesheet colours it.
+  const defs = document.createElementNS(NS, 'defs');
+  const fill = document.createElementNS(NS, 'linearGradient');
+  fill.setAttribute('id', 'gauge-spark-fill');
+  fill.setAttribute('x1', '0');
+  fill.setAttribute('y1', '0');
+  fill.setAttribute('x2', '0');
+  fill.setAttribute('y2', '1');
+  for (const [offset, name] of [['0', 'spark-fill-top'], ['1', 'spark-fill-floor']]) {
+    const stop = document.createElementNS(NS, 'stop');
+    stop.setAttribute('offset', offset);
+    stop.setAttribute('class', name);
+    fill.append(stop);
+  }
+  defs.append(fill);
   const area = document.createElementNS(NS, 'path');
   area.setAttribute('class', 'spark-area');
   const line = document.createElementNS(NS, 'path') as SVGPathElement;
@@ -88,7 +103,7 @@ export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: 
   line.setAttribute('stroke-width', '1.5');
   line.setAttribute('stroke-linejoin', 'round');
   line.setAttribute('stroke-linecap', 'round');
-  svg.append(area, line);
+  svg.append(defs, area, line);
   return { svg, line, area };
 }
 

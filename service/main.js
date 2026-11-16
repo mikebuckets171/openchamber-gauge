@@ -185,7 +185,9 @@ var HOST_PUSH_TYPES = new Set([
   "file-open",
   "file-snapshot",
   "file-saved",
-  "generate-late"
+  "generate-late",
+  "microphone-audio",
+  "microphone-ended"
 ]);
 // node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
@@ -2805,6 +2807,19 @@ var shutdown = () => {
   flushPersist();
   stopStream();
   server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+var OWN_FILE_SETTLE_MS = 2000;
+var ownFile = process.argv[1];
+if (ownFile) {
+  let leaving = null;
+  fs2.watchFile(ownFile, { interval: OWN_FILE_SETTLE_MS, persistent: false }, (now, before) => {
+    if (now.mtimeMs === 0 || now.mtimeMs === before.mtimeMs && now.size === before.size)
+      return;
+    if (leaving)
+      clearTimeout(leaving);
+    leaving = setTimeout(shutdown, OWN_FILE_SETTLE_MS);
+  });
+}

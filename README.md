@@ -31,9 +31,10 @@ headline. A wording too long for the headline — a notice, or a state that does
 not fit beside the number — is read in full in the curve's spot. A turn longer
 than a minute is read as minutes (`2m 5s`). Nothing needs a mouse; the hover
 text is a duplicate of what a tap shows. On a phone, where OpenChamber 2.7.1
-shows the section in its Status tab, the lines are 44 px tall for a finger. Motion (the number gliding, a line
-sliding open, the reply bar filling in once) is switched off when the system
-asks for reduced motion.
+shows the section in its Status tab, the lines are 44 px tall for a finger. Whatever
+appears, leaves or changes eases at one speed and plays once (the number
+gliding, a state fading, the lines sliding open, the reply bar filling in), and
+all of it is switched off when the system asks for reduced motion.
 
 ## What it needs
 
@@ -149,7 +150,9 @@ an address OpenChamber did not name. Redirects are not followed.
 Gauge keeps its own numbers — bounded session IDs, model names, token counts,
 cache totals and speed history — in a `state.json` inside the data folder
 OpenChamber creates for this extension. That folder survives restarts and updates
-and is deleted with the extension. Before 1.0 the file sat beside the service,
+and is deleted with the extension. A service whose own file changes on disk
+leaves so OpenChamber starts the new one, which is what keeps a folder updated
+by hand from running an old service behind a new page. Before 1.0 the file sat beside the service,
 inside the installed package; a service that finds such a file reads it once and
 removes it, so an existing install keeps its last turns and its learned
 calibration. Nothing saved is the content of a prompt or a reply, and the
@@ -194,6 +197,12 @@ chat compacting, an empty chat, a machine with no memory reading, a refused
 service — so a headless browser photographs what the shipped section really
 paints, including the parts only a real host can trigger. Same development aid,
 same exemption.
+
+`node scripts/against-engine-log.mjs` checks the numbers against the engine
+itself: every reply Gauge closed on a local engine's own figure is looked up in
+Splash's log (behind llama-swap by default; `--log` and `--state` name other
+files), and each must be a `Done` line there, to the decimal. It reads two files
+and changes nothing.
 
 ## Credits and licence
 

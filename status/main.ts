@@ -238,8 +238,11 @@ const WATCH_RENEW_MS = 5_000;
 const PUSH_STALE_MS = 3_000;
 /** How long the headline number takes to settle on a new value. */
 const GLIDE_MS = 140;
-/** How long a line takes to open; the frame's height is followed for this long. */
-const OPEN_MS = 180;
+/**
+ * The one speed everything eases at, as the stylesheet's `--t` has it; the
+ * frame's height is followed for this long, plus the lines' short stagger.
+ */
+const OPEN_MS = 200;
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -459,9 +462,13 @@ let memoryAlarm = false;
 
 const applyFold = (): void => {
   hero.setAttribute('aria-expanded', unfolded ? 'true' : 'false');
-  lineReply.root.hidden = !unfolded;
-  lineModel.root.hidden = !unfolded;
-  lineMemory.root.hidden = !memoryKnown || !(unfolded || memoryAlarm);
+  const next = [!unfolded, !unfolded, !memoryKnown || !(unfolded || memoryAlarm)];
+  [lineReply, lineModel, lineMemory].forEach((line, i) => {
+    if (line.root.hidden === next[i]) return;
+    line.root.hidden = next[i];
+    // A line slides to and from no height, and the frame follows it there.
+    fitUntil = performance.now() + OPEN_MS + 200;
+  });
 };
 
 hero.addEventListener('click', () => {
@@ -474,6 +481,8 @@ hero.addEventListener('click', () => {
   applyFold();
   fitHeight();
 });
+// A press must answer a finger on every WebKit: `:active` needs a touch listener there.
+document.addEventListener('touchstart', () => undefined, { passive: true });
 applyFold();
 
 let lastHeight = 0;
@@ -613,6 +622,54 @@ const setState = (text: string): void => {
   // An empty state must not leave a gap behind in the headline.
   stateEl.textContent = text;
   stateEl.hidden = text.length === 0;
+};
+
+/**
+ * A state that ends fades out where it stood instead of vanishing: it keeps
+ * its text and its place for one beat, and is put away after it. `hidden` and
+ * the text say the truth again as soon as the beat is over, or at once when a
+ * new state arrives, for a reader who asked for less motion, and on a page
+ * with no layout to fade in.
+ */
+let leavingText = '';
+let leavingTimer = 0;
+let leavingFade: Animation | null = null;
+
+const endLeaving = (): void => {
+  if (leavingTimer) window.clearTimeout(leavingTimer);
+  leavingTimer = 0;
+  leavingText = '';
+  leavingFade?.cancel();
+  leavingFade = null;
+  stateEl.className = 'state';
+};
+
+/** What the headline's state says to the reader right now; nothing while one is fading out. */
+const stateShown = (): string => (leavingTimer || stateEl.hidden ? '' : stateEl.textContent ?? '');
+
+const settleState = (before: string): void => {
+  if (!stateEl.hidden) {
+    endLeaving();
+    return;
+  }
+  if (leavingTimer) {
+    // Still on its way out: this reading has nothing to say either.
+    stateEl.textContent = leavingText;
+    stateEl.hidden = false;
+    return;
+  }
+  // Moved to the curve's spot, it has not ended; it is read there instead.
+  if (!before || !noticeEl.hidden || reducedMotion() || typeof stateEl.animate !== 'function' || !(root.clientWidth > 0)) return;
+  leavingText = before;
+  stateEl.textContent = before;
+  stateEl.hidden = false;
+  // Marked so it does not fade in again on its way out.
+  stateEl.className = 'state out';
+  leavingFade = stateEl.animate([{ opacity: 1 }, { opacity: 0 }], { duration: OPEN_MS, easing: 'ease', fill: 'forwards' });
+  leavingTimer = window.setTimeout(() => {
+    endLeaving();
+    setState('');
+  }, OPEN_MS);
 };
 
 /** `Last reply` beside a grey headline number, so a kept value never reads as live. */
@@ -888,7 +945,9 @@ const paintMemory = (gauge: GaugeWire | null | undefined): void => {
 };
 
 const render = (rate: RateResponse | null, notice: string | null = null): void => {
+  const stateBefore = stateShown();
   if (!rate) {
+    endLeaving();
     dot.className = 'dot idle';
     setHero(null);
     setCaption('');
@@ -984,6 +1043,7 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   // state it displaced, in the headline when it fits and in the curve's spot
   // when it does not.
   if (notice) placeNotice(notice);
+  settleState(stateBefore);
   ruleFill.style.width = barWidth(job?.percent);
   // The bar is there only while a job has a share done to show.
   rule.hidden = !job || job.percent === null;

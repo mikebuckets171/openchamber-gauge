@@ -2911,6 +2911,29 @@ const shutdown = (): void => {
   flushPersist();
   stopStream();
   server.close(() => process.exit(0));
+  // A connection a page left open must not hold a process that was told to go.
+  setTimeout(() => process.exit(0), 1_500).unref();
 };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
+
+/**
+ * A newer Gauge on disk means this process is the old one. OpenChamber's own
+ * updater stops the service before it swaps the folder, but a folder updated
+ * any other way (a `git pull`, a rebuild while developing) left the old
+ * service answering a new page until someone stopped it by hand. So the
+ * service leaves when its own file changes, once the file has stopped changing,
+ * and the host starts the new one: at the page's next request, or by itself
+ * within its 15 s check of a `keepRunning` service. A file that is gone is an
+ * update in progress, not a new version yet.
+ */
+const OWN_FILE_SETTLE_MS = 2_000;
+const ownFile = process.argv[1];
+if (ownFile) {
+  let leaving: ReturnType<typeof setTimeout> | null = null;
+  fs.watchFile(ownFile, { interval: OWN_FILE_SETTLE_MS, persistent: false }, (now, before) => {
+    if (now.mtimeMs === 0 || (now.mtimeMs === before.mtimeMs && now.size === before.size)) return;
+    if (leaving) clearTimeout(leaving);
+    leaving = setTimeout(shutdown, OWN_FILE_SETTLE_MS);
+  });
+}

@@ -1201,8 +1201,11 @@ for (const surface of SURFACES) {
     check(`${surface.name}: a phone's frame is marked for a finger`, touch.htmlEl.getAttribute('data-pointer') === 'coarse', String(touch.htmlEl.getAttribute('data-pointer')));
     check(`${surface.name}: a host that says nothing leaves the mark off`, direct.htmlEl.getAttribute('data-pointer') === '', String(direct.htmlEl.getAttribute('data-pointer')));
     const html = fs.readFileSync(path.join(ROOT, 'status/index.html'), 'utf8');
-    check(`${surface.name}: a finger's lines are 44 px tall`, /\[data-pointer="coarse"\] \.line \{ min-height: 2\.75rem; \}/.test(html) && /@media \(pointer: coarse\)/.test(html));
-    check(`${surface.name}: the dot does not blink`, !/@keyframes/.test(html) && !/animation:\s*pulse/.test(html));
+    check(`${surface.name}: a finger's lines are 44 px tall`, /\[data-pointer="coarse"\] \.row:not\(\[hidden\]\) \.line \{ height: 2\.75rem; \}/.test(html) && /@media \(pointer: coarse\)/.test(html));
+    check(`${surface.name}: the dot does not blink`, !/infinite/.test(html) && !/\.dot[^{]*\{[^}]*animation/.test(html));
+    // Nothing loops, and whatever moves does it once at the one speed.
+    check(`${surface.name}: motion plays once and yields to reduce-motion`,
+      !/animation-iteration-count/.test(html) && /prefers-reduced-motion: reduce/.test(html) && /animation: none !important; transition: none !important/.test(html));
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     check(`${surface.name}: the section starts at one line's height`, manifest.openchamber.contributes.statusSection.height <= 64, String(manifest.openchamber.contributes.statusSection.height));
   }

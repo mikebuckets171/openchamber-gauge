@@ -624,6 +624,35 @@ const freePort = async () => {
   callback.server.close();
 }
 
+// A newer copy of the service on disk: the running one leaves, so the host
+// starts the new one instead of an old service answering a new page.
+{
+  const dir = path.join(root, 'own-file');
+  fs.mkdirSync(dir, { recursive: true });
+  const copy = path.join(dir, 'main.js');
+  fs.copyFileSync('service/main.js', copy);
+  const child = spawn(process.execPath, [copy], {
+    env: { ...process.env, OPENCHAMBER_SERVICE_PORT: '48731', OPENCHAMBER_SERVICE_TOKEN: TOKEN, OPENCHAMBER_SERVICE_DATA_DIR: dir },
+    stdio: 'ignore',
+  });
+  started.push(child);
+  const exited = once(child, 'exit');
+  let up = false;
+  for (let i = 0; i < 50 && !up; i += 1) {
+    try {
+      up = (await fetch('http://127.0.0.1:48731/health', { headers: { Authorization: `Bearer ${TOKEN}` }, signal: AbortSignal.timeout(2_000) })).ok;
+    } catch { /* not up yet */ }
+    if (!up) await sleep(100);
+  }
+  check('a copied service starts', up);
+  // Left alone, it stays: a file that did not change is not a new version.
+  await sleep(5_000);
+  check('an unchanged file keeps the service running', child.exitCode === null && child.signalCode === null);
+  fs.appendFileSync(copy, '\n// a newer build\n');
+  const result = await Promise.race([exited, sleep(12_000).then(() => null)]);
+  check('a changed file ends the service cleanly', result !== null && result[0] === 0, JSON.stringify(result));
+}
+
 for (const server of servers) {
   server.closeAllConnections();
   server.close();

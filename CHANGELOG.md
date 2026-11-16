@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.3.0
+
+Nothing snaps, and an update takes effect.
+
+- One motion rule: whatever appears, leaves or changes eases at one speed.
+  The number and the dot fade between live and grey; a headline state such as
+  `running tool` fades in and fades out where it stood; the three lines slide
+  open one after another and fold together; the progress bar and the amber
+  memory line slide in; the memory and cache bars ease to a new reading. All of
+  it plays once and none of it runs for a reader who asked for reduced motion.
+- A press dims the line it lands on, so a finger gets an answer to a tap; under a
+  mouse the arrow or the label being pointed at brightens.
+- The curve's fill fades towards the floor instead of ending as a flat band.
+- A service whose own file changes on disk leaves, and OpenChamber starts the
+  new one. OpenChamber's updater already stopped the service before swapping the
+  folder; a folder updated any other way kept the old service answering a new
+  page until it was stopped by hand.
+- `node scripts/against-engine-log.mjs` looks up every reply Gauge closed on a
+  local engine's figure in Splash's log. On the Mac this was built on, all of
+  them are `Done` lines there, to the decimal.
+- Built on the 2.7.2 SDK.
+
 ## 1.2.0
 
 Numbers you can trust, and a headline that keeps up.
