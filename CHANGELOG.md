@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.0
+
+A more finished look. Behaviour is the same as 1.4.
+
+- Gauge sits on its own softly lit card, mixed from your theme's colours, so
+  it works in light and dark.
+- The speed is a bold figure in the app's own type, with the decimal a step
+  quieter. The fixed-width digits and their wide gaps are gone.
+- The curve has a soft glow under it and a bright tip while words arrive.
+- Prompt and render progress is a thicker, rounded bar.
+- Opened lines sit on faint alternating bands.
+
 ## 1.4.0
 
 Gauge reads like a small instrument while the reply runs.
