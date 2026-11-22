@@ -70,12 +70,29 @@ export function nextScale(previous: number, values: number[]): number {
   return previous + (target - previous) * 0.03;
 }
 
-export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: SVGPathElement } {
+export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: SVGPathElement; area: SVGPathElement } {
   const NS = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('preserveAspectRatio', 'none');
   svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
   svg.setAttribute('aria-hidden', 'true');
+  // The glow under the line fades towards the floor; the stylesheet colours it.
+  const defs = document.createElementNS(NS, 'defs');
+  const fill = document.createElementNS(NS, 'linearGradient');
+  fill.setAttribute('id', 'gauge-spark-fill');
+  fill.setAttribute('x1', '0');
+  fill.setAttribute('y1', '0');
+  fill.setAttribute('x2', '0');
+  fill.setAttribute('y2', '1');
+  for (const [offset, name] of [['0', 'spark-fill-top'], ['1', 'spark-fill-floor']]) {
+    const stop = document.createElementNS(NS, 'stop');
+    stop.setAttribute('offset', offset);
+    stop.setAttribute('class', name);
+    fill.append(stop);
+  }
+  defs.append(fill);
+  const area = document.createElementNS(NS, 'path') as SVGPathElement;
+  area.setAttribute('class', 'spark-area');
   const line = document.createElementNS(NS, 'path') as SVGPathElement;
   line.setAttribute('class', 'spark-line');
   line.setAttribute('fill', 'none');
@@ -83,6 +100,14 @@ export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: 
   line.setAttribute('vector-effect', 'non-scaling-stroke');
   line.setAttribute('stroke-linejoin', 'round');
   line.setAttribute('stroke-linecap', 'round');
-  svg.append(line);
-  return { svg, line };
+  svg.append(defs, area, line);
+  return { svg, line, area };
+}
+
+/** The first and last points of a trace, for the glow under it and the live tip. */
+export function traceEnds(line: string): { first: [number, number]; last: [number, number] } | null {
+  const points = [...line.matchAll(/[ML](-?[\d.]+),(-?[\d.]+)/g)];
+  if (points.length === 0) return null;
+  const at = (m: RegExpMatchArray): [number, number] => [Number(m[1]), Number(m[2])];
+  return { first: at(points[0]), last: at(points[points.length - 1]) };
 }

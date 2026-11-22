@@ -2,7 +2,7 @@ import { connectHost, HostRequestError } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { sameModelId } from '../shared/models';
 import { SLICES, biggestSlice, readSplit, sliceMs, type SliceName, type TurnSplit } from '../shared/receipt';
-import { makeSparkSvg, nextScale, sparkPath, type SparkFrame } from '../shared/spark';
+import { makeSparkSvg, nextScale, sparkPath, traceEnds, type SparkFrame } from '../shared/spark';
 
 /** The rate of about the last second: whether tokens are arriving now. */
 type Live = { tps: number };
@@ -302,7 +302,8 @@ const band = el('div', 'band');
 band.setAttribute('aria-hidden', 'true');
 const sparkEl = el('div', 'sparkrow tight');
 const sparkParts = makeSparkSvg(SPARK_W, SPARK_H);
-sparkEl.append(sparkParts.svg);
+const tipEl = el('i', 'tip');
+sparkEl.append(sparkParts.svg, tipEl);
 
 // What a notice too long for the headline says, in the curve's spot: the whole
 // sentence, wrapped, instead of an ellipsis next to the number.
@@ -522,6 +523,18 @@ const sparkFrameFrom = (rate: RateResponse): SparkFrame => {
  * first value, and every value for a reader who asked for less motion, is
  * written at once.
  */
+/** The whole number leads; the decimal steps back. */
+const writeValue = (text: string): void => {
+  if (valueEl.textContent === text) return;
+  const at = text.indexOf('.');
+  if (at < 0) {
+    valueEl.textContent = text;
+    return;
+  }
+  valueEl.textContent = '';
+  valueEl.append(el('span', 'int', text.slice(0, at)), el('span', 'dec', text.slice(at)));
+};
+
 let heroShown: number | null = null;
 let heroTarget: number | null = null;
 let heroAt = 0;
@@ -530,7 +543,7 @@ const setHero = (target: number | null): void => {
   if (target === null) {
     heroShown = null;
     heroTarget = null;
-    valueEl.textContent = '—';
+    writeValue('—');
     // A dash is not a rate, so it does not wear the unit.
     unitEl.hidden = true;
     return;
@@ -540,7 +553,7 @@ const setHero = (target: number | null): void => {
   heroTarget = target;
   if (heroShown === null || !canAnimate()) {
     heroShown = target;
-    valueEl.textContent = formatTps(target);
+    writeValue(formatTps(target));
   }
 };
 
@@ -550,12 +563,20 @@ const glideHero = (at: number): void => {
   if (heroShown === null || heroTarget === null || heroShown === heroTarget) return;
   heroShown += (heroTarget - heroShown) * (1 - Math.exp(-dt / GLIDE_MS));
   if (Math.abs(heroTarget - heroShown) < 0.05) heroShown = heroTarget;
-  valueEl.textContent = formatTps(heroShown);
+  writeValue(formatTps(heroShown));
 };
 
 const ink = (frame: SparkFrame, edge: number): void => {
   const d = sparkPath(frame, edge, SPARK_W, SPARK_H, sparkScale);
-  if (sparkParts.line.getAttribute('d') !== d) sparkParts.line.setAttribute('d', d);
+  if (sparkParts.line.getAttribute('d') === d) return;
+  sparkParts.line.setAttribute('d', d);
+  const ends = traceEnds(d);
+  sparkParts.area.setAttribute('d', ends ? `${d} L${ends.last[0]},${SPARK_H} L${ends.first[0]},${SPARK_H} Z` : '');
+  // The drawing is stretched to the strip, so the tip is placed in percent.
+  if (ends) {
+    tipEl.style.left = `${(ends.last[0] / SPARK_W) * 100}%`;
+    tipEl.style.top = `${(ends.last[1] / SPARK_H) * 100}%`;
+  }
 };
 
 /** The service clock can advance without a completed bucket changing. Anchor
@@ -905,6 +926,7 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   lastRate = rate;
   lastNotice = notice;
   if (!rate) {
+    band.dataset.live = '';
     dot.className = 'dot idle';
     setHero(null);
     setCaption('');
@@ -941,6 +963,8 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
     : (rate.lastTurn?.lastStep?.tps ?? rate.lastTurn?.tokensPerSecond ?? NaN);
   const hasValue = Number.isFinite(shown) && shown > 0;
   setHero(hasValue ? shown : null);
+  // The live tip marks where words are arriving now, and nothing else.
+  band.dataset.live = streaming ? 'yes' : '';
   // Grey whenever tokens are not arriving, so the number does not read as a
   // live rate next to a curve that has already decayed towards zero — and
   // named, so a kept value is plainly the last reply's.
@@ -1213,6 +1237,7 @@ const selectSession = (next: HostSession): void => {
   labelKey = '';
   labelNode = null;
   sparkParts.line.setAttribute('d', '');
+  sparkParts.area.setAttribute('d', '');
   render(null);
   void poll();
 };
