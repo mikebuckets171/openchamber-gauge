@@ -2,7 +2,7 @@ import { connectHost, HostRequestError } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { sameModelId } from '../shared/models';
 import { SLICES, biggestSlice, readSplit, sliceMs, type SliceName, type TurnSplit } from '../shared/receipt';
-import { clearSpark as clearSparkPaths, drawSpark, makeSparkSvg, nextScale, type SparkFrame } from '../shared/spark';
+import { makeSparkSvg, nextScale, sparkPath, type SparkFrame } from '../shared/spark';
 
 /** The rate of about the last second: whether tokens are arriving now. */
 type Live = { tps: number };
@@ -238,10 +238,7 @@ const WATCH_RENEW_MS = 5_000;
 const PUSH_STALE_MS = 3_000;
 /** How long the headline number takes to settle on a new value. */
 const GLIDE_MS = 140;
-/**
- * The one speed everything eases at, as the stylesheet's `--t` has it; the
- * frame's height is followed for this long, plus the lines' short stagger.
- */
+/** Match the stylesheet's `--t`. */
 const OPEN_MS = 200;
 
 const host = connectHost();
@@ -259,31 +256,20 @@ let lastReassertAt = 0;
 let lastWatchAt = 0;
 /** When the service last sent this session's reading; 0 until it has. */
 let lastPushAt = 0;
+/** A late fallback poll must not put the page back on a state superseded by a push. */
+let pushRevision = 0;
 /** Whether this host takes the readings the service posts, as the service says. */
 let hostPushes = true;
-let heightReported = false;
+let firstReading = true;
 /** Latest curve from the service, when this page received it, and its full scale. */
 let sparkFrame: SparkFrame | null = null;
 let sparkFrameAt = 0;
 let sparkScale = 1;
-let sparkPaintedAt = 0;
-/**
- * Whether the curve still holds a nonzero point. It slides as long as it does,
- * even after the turn ended and the live number is already zero — a decaying
- * tail is still moving data. Only a curve that is zero everywhere stops.
- */
-let sparkMoving = false;
-/** A curve that just emptied still needs one static draw to flatten out. */
-let sparkNeedsStatic = false;
-
-/** Motion is decoration here: a reader who asked for less gets none of it. */
-const reducedMotion = (): boolean => {
-  try {
-    return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  } catch {
-    return false;
-  }
-};
+let sparkPaintedAt = -Infinity;
+let frameId: number | null = null;
+const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+const canAnimate = (): boolean => !firstReading && !motion?.matches && !document.hidden;
+root.setAttribute('data-still', '');
 
 const el = (tag: string, className: string, text?: string): HTMLElement => {
   const node = document.createElement(tag);
@@ -306,25 +292,24 @@ const unitEl = el('span', 'unit');
 const captionEl = el('span', 'cap');
 captionEl.hidden = true;
 const stateEl = el('span', 'state');
-const heroChevron = el('span', 'chev', '›');
+const heroChevron = el('span', 'chev');
 heroChevron.setAttribute('aria-hidden', 'true');
-hero.append(dot, valueEl, unitEl, captionEl, stateEl, heroChevron);
+const measure = el('span', 'measure');
+measure.append(valueEl, unitEl, captionEl);
+hero.append(dot, measure, stateEl, heroChevron);
 
-const sparkEl = el('div', 'sparkrow');
+const band = el('div', 'band');
+band.setAttribute('aria-hidden', 'true');
+const sparkEl = el('div', 'sparkrow tight');
 const sparkParts = makeSparkSvg(SPARK_W, SPARK_H);
-// The drawing keeps its coordinate system and the element spans the section,
-// so the curve reaches both edges.
-sparkParts.svg.setAttribute('width', '100%');
-sparkParts.svg.setAttribute('preserveAspectRatio', 'none');
-for (const path of [sparkParts.line, sparkParts.area]) {
-  path.setAttribute('vector-effect', 'non-scaling-stroke');
-}
 sparkEl.append(sparkParts.svg);
 
 // What a notice too long for the headline says, in the curve's spot: the whole
 // sentence, wrapped, instead of an ellipsis next to the number.
 const noticeEl = el('div', 'notice');
 noticeEl.hidden = true;
+const noticeSlot = el('div', 'notice-slot');
+noticeSlot.append(noticeEl);
 
 // The progress bar of the job in the headline, right under it: drawn only
 // while a prompt is read or a render runs.
@@ -332,6 +317,7 @@ const rule = el('div', 'rule');
 const ruleFill = el('i', 'fill');
 rule.append(ruleFill);
 rule.hidden = true;
+band.append(rule, sparkEl);
 
 /**
  * One line: a label and the one value worth a glance. A tap opens what is
@@ -349,10 +335,10 @@ type Line = {
 /** A detail entry: a label and its value, side by side. */
 type Item = { root: HTMLElement; label: HTMLElement; value: HTMLElement };
 
-const makeItem = (): Item => {
+const makeItem = (numeric = false): Item => {
   const itemRoot = el('div', 'item');
   const label = el('span', 'k');
-  const value = el('span', 'v', '—');
+  const value = el('span', numeric ? 'v numeric' : 'v', '—');
   itemRoot.append(label, value);
   return { root: itemRoot, label, value };
 };
@@ -374,8 +360,6 @@ const makeMeters = (count: number): { root: HTMLElement; meters: Meter[] } => {
 
 let openKey: string | null = null;
 const lines: Line[] = [];
-/** Until when the frame's height follows a line that is still sliding. */
-let fitUntil = 0;
 
 const applyOpen = (): void => {
   for (const line of lines) {
@@ -391,7 +375,7 @@ const makeLine = (key: string): Line => {
   button.setAttribute('type', 'button');
   button.setAttribute('aria-expanded', 'false');
   const label = el('span', 'k');
-  const value = el('span', 'v', '—');
+  const value = el('span', key === 'model' ? 'v' : 'v numeric', '—');
   button.append(label, value);
   const shell = el('div', 'det');
   const detail = el('div', 'in');
@@ -401,7 +385,6 @@ const makeLine = (key: string): Line => {
   button.addEventListener('click', () => {
     openKey = openKey === key ? null : key;
     applyOpen();
-    fitUntil = performance.now() + OPEN_MS + 120;
     fitHeight();
   });
   lines.push(line);
@@ -428,17 +411,16 @@ for (const name of SLICES) {
 const receiptCaption = el('div', 'sub', '—');
 const itemMostly = makeItem();
 const itemSpeed = makeItem();
-const itemFirst = makeItem();
+const itemFirst = makeItem(true);
 lineReply.detail.append(segs, receiptCaption, itemMostly.root, itemSpeed.root, itemFirst.root);
 
 // Model: the model in play. Behind it, what the chat has cost, the cache hit
 // rates, the local engine's reading with its quantization, and the full name.
 const lineModel = makeLine('model');
-const itemCost = makeItem();
+const itemCost = makeItem(true);
 const itemCache = makeItem();
 const cacheMeters = makeMeters(2);
 const itemEngine = makeItem();
-itemEngine.root.className = 'item wrap';
 const modelId = el('div', 'sub id');
 lineModel.detail.append(itemCost.root, itemCache.root, cacheMeters.root, itemEngine.root, modelId);
 
@@ -446,8 +428,8 @@ lineModel.detail.append(itemCost.root, itemCache.root, cacheMeters.root, itemEng
 // kernel's own pressure level.
 const lineMemory = makeLine('memory');
 const memoryMeters = makeMeters(1);
-const itemTotal = makeItem();
-const itemSwap = makeItem();
+const itemTotal = makeItem(true);
+const itemSwap = makeItem(true);
 const itemPressure = makeItem();
 lineMemory.detail.append(memoryMeters.root, itemTotal.root, itemSwap.root, itemPressure.root);
 
@@ -466,8 +448,6 @@ const applyFold = (): void => {
   [lineReply, lineModel, lineMemory].forEach((line, i) => {
     if (line.root.hidden === next[i]) return;
     line.root.hidden = next[i];
-    // A line slides to and from no height, and the frame follows it there.
-    fitUntil = performance.now() + OPEN_MS + 200;
   });
 };
 
@@ -537,12 +517,6 @@ const sparkFrameFrom = (rate: RateResponse): SparkFrame => {
   return { values: rate.curve, startAt, stepMs: step, at };
 };
 
-const dropSpark = (): void => {
-  sparkFrame = null;
-  sparkScale = 1;
-  clearSparkPaths(sparkParts);
-};
-
 /**
  * The headline number glides to a new value instead of snapping to it. The
  * first value, and every value for a reader who asked for less motion, is
@@ -562,15 +536,16 @@ const setHero = (target: number | null): void => {
     return;
   }
   unitEl.hidden = false;
+  if (heroShown === heroTarget) heroAt = performance.now();
   heroTarget = target;
-  if (heroShown === null || reducedMotion()) {
+  if (heroShown === null || !canAnimate()) {
     heroShown = target;
     valueEl.textContent = formatTps(target);
   }
 };
 
 const glideHero = (at: number): void => {
-  const dt = Math.min(250, at - heroAt);
+  const dt = Math.max(0, Math.min(250, at - heroAt));
   heroAt = at;
   if (heroShown === null || heroTarget === null || heroShown === heroTarget) return;
   heroShown += (heroTarget - heroShown) * (1 - Math.exp(-dt / GLIDE_MS));
@@ -578,36 +553,62 @@ const glideHero = (at: number): void => {
   valueEl.textContent = formatTps(heroShown);
 };
 
-/**
- * One frame: the curve slides between polls against a projected clock, so it
- * pans instead of stepping four times a second; the headline number glides;
- * and the frame's height follows a line that is sliding open.
- */
-const paintSpark = (): void => {
-  if (stopped) return;
-  const frame = sparkFrame;
-  const at = performance.now();
-  glideHero(at);
-  if (at < fitUntil) fitHeight();
-  if (frame && frame.values.length > 0) {
-    if (sparkMoving) {
-      // ~30 fps is enough for a 2 px/slide and keeps a decorative curve from
-      // repainting the whole section sixty times a second.
-      if (at - sparkPaintedAt >= 30) {
-        sparkPaintedAt = at;
-        const elapsed = Math.min(2_000, at - sparkFrameAt);
-        sparkScale = nextScale(sparkScale, frame.values);
-        drawSpark(sparkParts, frame, frame.at + elapsed, SPARK_W, SPARK_H, sparkScale);
-      }
-    } else if (sparkNeedsStatic) {
-      // Snap to the frame's own edge so the frozen picture does not keep the
-      // projection of a slide that has stopped.
-      sparkNeedsStatic = false;
-      sparkScale = nextScale(sparkScale, frame.values);
-      drawSpark(sparkParts, frame, frame.at, SPARK_W, SPARK_H, sparkScale);
-    }
+const ink = (frame: SparkFrame, edge: number): void => {
+  const d = sparkPath(frame, edge, SPARK_W, SPARK_H, sparkScale);
+  if (sparkParts.line.getAttribute('d') !== d) sparkParts.line.setAttribute('d', d);
+};
+
+/** The service clock can advance without a completed bucket changing. Anchor
+ * a reduced-motion snapshot to the last bucket, not to the advancing clock. */
+const drawSnapshot = (frame: SparkFrame): void => {
+  sparkScale = Math.max(1, ...frame.values);
+  ink(frame, frame.startAt + frame.stepMs * frame.values.length);
+};
+
+const schedulePaint = (): void => {
+  if (frameId !== null || !canAnimate() || stopped) return;
+  if (heroShown !== heroTarget || (sparkFrame && performance.now() - sparkFrameAt < 2_000)) {
+    frameId = requestAnimationFrame(paintFrame);
   }
-  requestAnimationFrame(paintSpark);
+};
+
+function paintFrame(at: number): void {
+  frameId = null;
+  // In an embedded Chromium frame `matches` can change before its change
+  // event is delivered. Settle on the sample now, not on the next push.
+  if (motion?.matches) {
+    motionChanged();
+    return;
+  }
+  if (!canAnimate() || stopped) return;
+  glideHero(at);
+  if (sparkFrame && at - sparkPaintedAt >= 30) {
+    sparkPaintedAt = at;
+    sparkScale = nextScale(sparkScale, sparkFrame.values);
+    ink(sparkFrame, sparkFrame.at + Math.max(0, Math.min(2_000, at - sparkFrameAt)));
+  }
+  schedulePaint();
+}
+
+type BandView = 'none' | 'progress' | 'curve';
+const showBand = (view: BandView, frame: SparkFrame | null = null, percent: number | null = null): void => {
+  if (view === 'curve' && frame) {
+    const entering = !sparkFrame;
+    if (entering || sparkFrame?.at !== frame.at) sparkFrameAt = performance.now();
+    sparkFrame = frame;
+    if (motion?.matches) drawSnapshot(frame);
+    else if (entering || !canAnimate()) {
+      sparkScale = Math.max(1, ...frame.values);
+      ink(frame, frame.at);
+    }
+  } else {
+    // Keep the last ink only for the outgoing fade; don't keep drawing it.
+    sparkFrame = null;
+  }
+  band.dataset.view = view;
+  sparkEl.className = view === 'curve' ? 'sparkrow' : 'sparkrow tight';
+  rule.hidden = view !== 'progress';
+  ruleFill.style.width = barWidth(percent);
 };
 
 const fitHeight = (): void => {
@@ -618,122 +619,72 @@ const fitHeight = (): void => {
   }
 };
 
-const setState = (text: string): void => {
-  // An empty state must not leave a gap behind in the headline.
-  stateEl.textContent = text;
-  stateEl.hidden = text.length === 0;
-};
-
-/**
- * A state that ends fades out where it stood instead of vanishing: it keeps
- * its text and its place for one beat, and is put away after it. `hidden` and
- * the text say the truth again as soon as the beat is over, or at once when a
- * new state arrives, for a reader who asked for less motion, and on a page
- * with no layout to fade in.
- */
-let leavingText = '';
-let leavingTimer = 0;
-let leavingFade: Animation | null = null;
-
-const endLeaving = (): void => {
-  if (leavingTimer) window.clearTimeout(leavingTimer);
-  leavingTimer = 0;
-  leavingText = '';
-  leavingFade?.cancel();
-  leavingFade = null;
-  stateEl.className = 'state';
-};
-
-/** What the headline's state says to the reader right now; nothing while one is fading out. */
-const stateShown = (): string => (leavingTimer || stateEl.hidden ? '' : stateEl.textContent ?? '');
-
-const settleState = (before: string): void => {
-  if (!stateEl.hidden) {
-    endLeaving();
-    return;
-  }
-  if (leavingTimer) {
-    // Still on its way out: this reading has nothing to say either.
-    stateEl.textContent = leavingText;
-    stateEl.hidden = false;
-    return;
-  }
-  // Moved to the curve's spot, it has not ended; it is read there instead.
-  if (!before || !noticeEl.hidden || reducedMotion() || typeof stateEl.animate !== 'function' || !(root.clientWidth > 0)) return;
-  leavingText = before;
-  stateEl.textContent = before;
-  stateEl.hidden = false;
-  // Marked so it does not fade in again on its way out.
-  stateEl.className = 'state out';
-  leavingFade = stateEl.animate([{ opacity: 1 }, { opacity: 0 }], { duration: OPEN_MS, easing: 'ease', fill: 'forwards' });
-  leavingTimer = window.setTimeout(() => {
-    endLeaving();
-    setState('');
-  }, OPEN_MS);
-};
+const fadeIn = (node: HTMLElement): Animation | undefined =>
+  canAnimate() ? node.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: OPEN_MS, easing: 'ease-out' }) : undefined;
 
 /** `Last reply` beside a grey headline number, so a kept value never reads as live. */
 const setCaption = (text: string): void => {
+  if (captionEl.textContent === text) return;
   captionEl.textContent = text;
   captionEl.hidden = text.length === 0;
+  if (text) fadeIn(captionEl);
 };
 
-/**
- * A notice too long for the headline is read in full in the curve's spot,
- * which has nothing to draw while the notice stands.
- */
-const showNotice = (text: string): void => {
-  noticeEl.textContent = text;
-  noticeEl.hidden = text.length === 0;
-  sparkEl.className = text.length > 0 ? 'sparkrow tight' : 'sparkrow';
+const putText = (node: HTMLElement, text: string): void => {
+  if (node.textContent !== text) node.textContent = text;
+  node.hidden = !text;
 };
 
-/** A notice this long or shorter is a label; a longer one is a sentence. */
+const setNotice = (text: string): void => {
+  putText(noticeEl, text);
+  // The text may wrap differently as the sidebar narrows. Animate the
+  // measured height rather than clipping it at a guessed maximum on a phone.
+  noticeSlot.style.height = `${text ? noticeEl.offsetHeight : 0}px`;
+};
+
 const NOTICE_MAX = 28;
+let labelKey = '';
+let labelNode: HTMLElement | null = null;
+let labelMotion: Animation | undefined;
 
-/**
- * Whether the headline's state slot can hold this text whole.
- *
- * The slot is narrow and the room it has depends on the number and the
- * caption beside it, so the fit is measured rather than counted: a wording
- * that does not fit is read in full in the curve's spot instead of being cut
- * off with an ellipsis.
- */
-const fitsState = (text: string): boolean => {
-  // Put the text in the slot and ask the browser how much room it wants.
-  setState(text);
-  const slot = stateEl.clientWidth;
-  // A DOM with no layout (a test harness) has no widths to compare, so there
-  // the caller decides.
-  if (!Number.isFinite(slot) || slot <= 0) return true;
-  return stateEl.scrollWidth <= slot + 1;
-};
-
-/**
- * Where a state belongs: beside the number when the slot holds it whole, in
- * the curve's spot when it does not.
- */
-const placeState = (text: string): void => {
-  if (fitsState(text)) {
-    showNotice('');
-  } else {
-    setState('');
-    showNotice(text);
+/** Classify the activity, not each tick of its percent or ETA. A newer state
+ * can interrupt a fade without an old callback putting the new words away. */
+const present = (key: string, text: string, below = false, short = ''): void => {
+  const previous = labelNode;
+  if (!text) {
+    if (!previous && labelMotion && canAnimate()) return;
+    labelKey = '';
+    labelNode = null;
+    labelMotion?.cancel();
+    labelMotion = undefined;
+    setNotice('');
+    if (previous === stateEl && canAnimate() && stateEl.animate) {
+      stateEl.setAttribute('aria-hidden', 'true');
+      const fade = stateEl.animate([{ opacity: 1 }, { opacity: 0 }], OPEN_MS);
+      labelMotion = fade;
+      fade.onfinish = () => {
+        if (labelMotion !== fade) return;
+        labelMotion = undefined;
+        putText(stateEl, '');
+      };
+    } else putText(stateEl, '');
+    return;
   }
-};
-
-/**
- * Where a notice belongs. A short one is a label and fits beside the number;
- * a longer one is a sentence, and is read in full in the curve's spot, which
- * is also what clears the state the headline no longer carries.
- */
-const placeNotice = (text: string): void => {
-  if (text.length <= NOTICE_MAX && fitsState(text)) {
-    showNotice('');
-  } else {
-    setState('');
-    showNotice(text);
+  if (!below) {
+    putText(stateEl, text);
+    const slot = stateEl.clientWidth;
+    below = (slot > 0 || root.clientWidth > 0) && stateEl.scrollWidth > slot + 1;
   }
+  const next = below ? noticeEl : stateEl;
+  putText(stateEl, below ? short : text);
+  stateEl.removeAttribute('aria-hidden');
+  setNotice(below ? text : '');
+  if (key !== labelKey || next !== previous) {
+    labelMotion?.cancel();
+    labelMotion = fadeIn(next);
+  }
+  labelKey = key;
+  labelNode = next;
 };
 
 /**
@@ -774,6 +725,14 @@ const jobFrom = (gauge: GaugeWire | null | undefined): Job | null => {
 let replyWasActive = false;
 let replySession: string | null = null;
 let replyEndedAt: number | null = null;
+
+/** Inline numbers use the instrument face; explanations keep the host's type. */
+const mixed = (node: HTMLElement, parts: Array<string | [string]>): void => {
+  const text = parts.flat().join('');
+  if (node.textContent === text) return;
+  node.textContent = '';
+  for (const part of parts) node.append(typeof part === 'string' ? el('span', '', part) : el('span', 'numeric', part[0]));
+};
 
 /**
  * The reply line: how long the finished turn took. Behind it, the receipt,
@@ -817,24 +776,20 @@ const paintReply = (rate: RateResponse | null): void => {
   const ended = lt?.endedAt ?? null;
   // A reply that just ended, watched as it ran, fills its bar in once. Anything
   // else — the first answer, another session, a reload — is drawn as it is.
-  const fresh = split !== null && ended !== null && ended !== replyEndedAt
-    && replyWasActive && sessionId === replySession && !reducedMotion();
-  if (fresh) {
-    SLICES.forEach((name) => { segFills.get(name)!.style.width = '0%'; });
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      SLICES.forEach((name, i) => { segFills.get(name)!.style.width = widths[i]; });
-    }));
-  } else if (ended !== replyEndedAt || sessionId !== replySession || !split) {
+  if (ended !== replyEndedAt || sessionId !== replySession || !split) {
     SLICES.forEach((name, i) => { segFills.get(name)!.style.width = widths[i]; });
+    if (split && ended !== null && replyWasActive && sessionId === replySession && canAnimate()) {
+      segs.animate?.([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: OPEN_MS, easing: 'ease-out' });
+    }
   }
   replyEndedAt = ended;
   replySession = sessionId;
   replyWasActive = turnActive;
 
-  itemSpeed.value.textContent = lt
-    ? `${formatTps(lt.tokensPerSecond)} ${copy.unit} · ${lt.source === 'tokens' ? copy.measured : copy.estimated}`
-      + (!lt.hasReasoning && lt.tokens > 0 ? ` · ${copy.noReasoning}` : '')
-    : '—';
+  mixed(itemSpeed.value, lt
+    ? [[formatTps(lt.tokensPerSecond)], ` ${copy.unit} · ${lt.source === 'tokens' ? copy.measured : copy.estimated}`
+      + (!lt.hasReasoning && lt.tokens > 0 ? ` · ${copy.noReasoning}` : '')]
+    : ['—']);
   const ttft = rate?.turn.active ? rate.turn.ttftMs : lt?.ttftMs ?? null;
   itemFirst.value.textContent = ttft !== null ? formatSecs(ttft) : '—';
 };
@@ -863,7 +818,7 @@ const paintModel = (gauge: GaugeWire | null | undefined, info: CacheInfo | null 
     const delta = last?.delta;
     const moved = typeof delta === 'number' && Number.isFinite(delta) && Math.abs(delta) >= 0.05;
     const arrow = moved ? `${delta >= 0 ? '↑' : '↓'}${Math.abs(delta).toFixed(1)}` : '';
-    itemCache.value.textContent = `${formatPct(last?.hitRate)}${arrow} ${copy.step} · ${formatPct(info.hitRate)} ${copy.total}`;
+    mixed(itemCache.value, [[`${formatPct(last?.hitRate)}${arrow}`], ` ${copy.step} · `, [formatPct(info.hitRate)], ` ${copy.total}`]);
     cacheMeters.meters[0].fill.style.width = barWidth(last?.hitRate);
     cacheMeters.meters[1].fill.style.width = barWidth(info.hitRate);
   } else {
@@ -944,47 +899,40 @@ const paintMemory = (gauge: GaugeWire | null | undefined): void => {
   setLineTone(lineMemory, '');
 };
 
-/** What slides under the headline when a reading lands: the progress bar and the curve's band. */
-const slidShape = (): string => `${rule.hidden}|${sparkEl.className}`;
-
+let lastRate: RateResponse | null = null;
+let lastNotice: string | null = null;
 const render = (rate: RateResponse | null, notice: string | null = null): void => {
-  const stateBefore = stateShown();
-  const shapeBefore = slidShape();
+  lastRate = rate;
+  lastNotice = notice;
   if (!rate) {
-    endLeaving();
     dot.className = 'dot idle';
     setHero(null);
     setCaption('');
     valueEl.className = 'value';
     // A refused or failing service is the common long notice: it goes where a
     // whole sentence fits, not beside the number.
-    if (notice) {
-      placeNotice(notice);
-    } else {
-      placeNotice(copy.connecting);
-    }
-    ruleFill.style.width = '0%';
-    rule.hidden = true;
+    const text = notice || copy.connecting;
+    present(text, text, text.length > NOTICE_MAX);
+    showBand('none');
     paintReply(null);
     paintModel(null, null);
     paintMemory(null);
-    dropSpark();
-    sparkMoving = false;
-    sparkNeedsStatic = false;
-    // Nothing is being measured, so the band has nothing to hold open.
-    sparkEl.className = 'sparkrow tight';
-    // The bar and the band slide, and the frame follows them there.
-    if (slidShape() !== shapeBefore) fitUntil = performance.now() + OPEN_MS + 200;
     fitHeight();
     return;
   }
-  const job = jobFrom(rate.gauge);
+  const active = rate.busy || rate.turn.active || rate.toolActive;
+  const rawJob = jobFrom(rate.gauge);
+  // A render belongs to the machine, not to the chat. A permission, notice
+  // or tool must not inherit a background render's progress bar.
+  const job = rate.connection !== 'live' || rate.waiting !== null || notice
+    || (rawJob?.kind === 'render' && active) ? null : rawJob;
 
   // The headline's number, its unit and its caption come first: they decide
   // how much room the state has beside them, and the state is placed after
   // them so that fit is judged on the room there really is.
   const live = rate.live.tps;
-  const streaming = rate.busy && rate.waiting === null && live > 0.05;
+  const streaming = rate.connection === 'live' && rate.busy && rate.waiting === null
+    && !rate.toolActive && !job && !notice && !!rate.running && live > 0.05;
   // The headline is the speed of the step writing now, else of the last step
   // that has one, and once the reply is over the speed it ended at: so it
   // never jumps when a reply ends, and never averages hours or two models.
@@ -997,93 +945,73 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   // live rate next to a curve that has already decayed towards zero — and
   // named, so a kept value is plainly the last reply's.
   valueEl.className = hasValue && !streaming ? 'value stale' : 'value';
-  // The caption names a kept number: the last reply's own rate. A turn that is
-  // still running shows its own average, which is not the last reply's, so it
-  // is not named as one.
+  // A previous reply's number remains labelled until this turn has a step of its own.
   const kept = hasValue && !streaming && !rate.running && !!rate.lastTurn;
   setCaption(kept ? copy.lastReply : '');
 
-  if (rate.connection === 'error') {
+  if (notice) {
+    dot.className = 'dot wait';
+    present(notice, notice, notice.length > NOTICE_MAX);
+  } else if (rate.connection === 'error') {
     dot.className = 'dot wait';
     // A network failure is a wrong address, not a bad response: name the
     // condition rather than leak the runtime's `fetch failed`.
     if (rate.errorKind === 'access') {
       // The approval that lets Gauge read sessions is missing.
-      placeNotice(copy.noAccess);
+      present('access', copy.noAccess, copy.noAccess.length > NOTICE_MAX);
     } else if (rate.errorKind === 'network') {
-      placeNotice(copy.unreachable);
+      present('network', copy.unreachable, copy.unreachable.length > NOTICE_MAX);
     } else if ((rate.error ?? '').length > NOTICE_MAX) {
       // The runtime's own words are rarely short: keep the headline quiet and
       // read the detail where there is room for it.
-      setState(copy.reconnecting);
-      showNotice(rate.error ?? '');
+      present('error', rate.error!, true, copy.reconnecting);
     } else {
-      placeNotice(rate.error ?? copy.reconnecting);
+      present('error', rate.error ?? copy.reconnecting);
     }
   } else if (rate.connection !== 'live') {
     dot.className = 'dot idle';
-    placeState(copy.connecting);
+    present('connecting', copy.connecting);
   } else if (rate.waiting === 'permission') {
     dot.className = 'dot wait';
-    placeState(copy.waitingPermission);
+    present('permission', copy.waitingPermission);
   } else if (rate.waiting === 'question') {
     dot.className = 'dot wait';
-    placeState(copy.waitingQuestion);
+    present('question', copy.waitingQuestion);
   } else if (job?.kind === 'prompt') {
     // The chat is waiting on this, so it outranks everything but a question.
     dot.className = 'dot live';
-    placeState(job.text);
+    present(rate.gauge?.prompt?.kind ?? 'prompt', job.text);
   } else if (rate.toolActive) {
     dot.className = 'dot live';
-    placeState(copy.toolRunning);
+    present('tool', copy.toolRunning);
   } else {
     // "generating" and "idle" say nothing the dot and the headline do not
     // already say. A render is the Mac's job, not the chat's, so it is said
     // only when the chat has nothing of its own to say. A watched chat with
     // nothing to report says so once, instead of a row of dashes.
     dot.className = rate.busy ? 'dot live' : 'dot idle';
-    const empty = !rate.busy && !rate.toolActive && !job && !rate.lastTurn && rate.sessionId !== null;
-    placeState(job ? job.text : (empty ? copy.noReplyYet : ''));
+    const empty = !active && !job && !rate.lastTurn && rate.sessionId !== null;
+    present(job ? 'render' : 'empty', job ? job.text : (empty ? copy.noReplyYet : ''));
   }
-  // A caller-supplied notice is the loudest thing on screen: it replaces the
-  // state it displaced, in the headline when it fits and in the curve's spot
-  // when it does not.
-  if (notice) placeNotice(notice);
-  settleState(stateBefore);
-  ruleFill.style.width = barWidth(job?.percent);
-  // The bar is there only while a job has a share done to show.
-  rule.hidden = !job || job.percent === null;
-
-  // The curve is owned by the service: it survives iframe remounts and
-  // session switches, and is a rolling rate window rather than turn history.
-  // Its length is fixed at 24 buckets, quiet ones included, so "nothing to
-  // draw" is a window with no point above the floor, not an empty list: an
-  // empty list is what a page with no session of its own gets. A band with
-  // nothing in it closes up, so an idle section is shorter; a decaying tail
-  // keeps it open until its last live bucket leaves the window.
-  const nextFrame = sparkFrameFrom(rate);
-  const moving = nextFrame.values.some((value) => value > 0.05);
-  if (nextFrame.values.length === 0) {
-    dropSpark();
-    sparkMoving = false;
-    sparkNeedsStatic = false;
+  if (job && job.percent !== null) {
+    showBand('progress', null, job.percent);
+  } else if (active && !job && !notice && rate.connection === 'live' && rate.waiting === null
+    && noticeEl.hidden && rate.curve.some((v) => v > 0.05)) {
+    showBand('curve', sparkFrameFrom(rate));
   } else {
-    sparkFrame = nextFrame;
-    sparkFrameAt = performance.now();
-    // A nonzero curve keeps panning at any time; all zeros flatten once and
-    // then hold, so a quiet session shows no motion at all.
-    sparkNeedsStatic = sparkMoving && !moving;
-    sparkMoving = moving;
+    showBand('none');
   }
-  // A notice read in the curve's spot and the band cannot both have the space.
-  sparkEl.className = moving && noticeEl.hidden ? 'sparkrow' : 'sparkrow tight';
 
   paintReply(rate);
   paintModel(rate.gauge, rate.cache);
   paintMemory(rate.gauge);
-  // The bar and the band slide, and the frame follows them there.
-  if (slidShape() !== shapeBefore) fitUntil = performance.now() + OPEN_MS + 200;
   fitHeight();
+  if (firstReading) {
+    // fitHeight read the layout with transitions disabled.
+    root.removeAttribute('data-still');
+    firstReading = false;
+  }
+  schedulePaint();
 };
 
 const describeError = (error: unknown): string => {
@@ -1126,7 +1054,9 @@ const take = (rate: RateResponse): void => {
   // A page with no session must never show another session's numbers: until
   // this page's watch lands, the service may still answer for a session some
   // other page watched.
-  render(session === null && rate.sessionId !== null ? withoutSession(rate) : rate);
+  const wanted = session?.id ?? null;
+  if (rate.sessionId === null || rate.sessionId === wanted) render(rate);
+  else if (wanted === null) render(withoutSession(rate));
   if ((rate.sessionId ?? null) !== (session?.id ?? null)) {
     const now = Date.now();
     if (now - lastReassertAt >= REASSERT_MIN_MS) {
@@ -1140,19 +1070,23 @@ const take = (rate: RateResponse): void => {
 const poll = async (): Promise<void> => {
   if (stopped || polling) return;
   polling = true;
+  const wanted = session?.id ?? null;
+  const revision = pushRevision;
   try {
     // Name the session so a page and a service holding different sessions
     // each read their own record instead of whichever one watched last.
     const result = await host.serviceRequest({
       method: 'GET',
-      path: session?.id ? `/rate?sessionId=${encodeURIComponent(session.id)}` : '/rate',
+      path: wanted ? `/rate?sessionId=${encodeURIComponent(wanted)}` : '/rate',
     });
+    if (wanted !== (session?.id ?? null) || revision !== pushRevision) return;
     if (result.status < 400) take(JSON.parse(result.body) as RateResponse);
     else render(null, `HTTP ${result.status}`);
   } catch (error) {
-    render(null, describeError(error));
+    if (wanted === (session?.id ?? null) && revision === pushRevision) render(null, describeError(error));
   } finally {
     polling = false;
+    if (wanted !== (session?.id ?? null)) void poll();
   }
 };
 
@@ -1187,9 +1121,10 @@ const configure = async (sessionId: string | null): Promise<void> => {
     lastWatchAt = Date.now();
   } catch (error) {
     configuredKey = '';
-    render(null, describeError(error));
+    if (sessionId === (session?.id ?? null)) render(null, describeError(error));
   } finally {
     configuring = false;
+    if (sessionId !== (session?.id ?? null)) void configure(session?.id ?? null);
   }
 };
 
@@ -1202,25 +1137,57 @@ host.onServiceEvent(({ topic, data }) => {
   // One that arrived is proof this host delivers them, whatever it said before.
   hostPushes = true;
   lastPushAt = Date.now();
+  pushRevision++;
   take(pushed.rate as RateResponse);
 });
 
-const mount = (): void => {
-  root.append(hero, rule, sparkEl, noticeEl, rows);
-  unitEl.textContent = copy.unit;
-  // Nothing has been polled yet, so the band starts closed and opens with the
-  // first curve, instead of a blank gap filling the section's first frame.
-  sparkEl.className = 'sparkrow tight';
-  if (!heightReported) {
-    heightReported = true;
-    // Real height follows content via fitHeight() on every render.
+const motionChanged = (): void => {
+  if (!canAnimate()) {
+    if (frameId !== null) cancelAnimationFrame(frameId);
+    frameId = null;
+    root.getAnimations?.({ subtree: true }).forEach((a) => a.cancel());
+    labelMotion?.cancel();
+    labelMotion = undefined;
+    if (!labelNode) putText(stateEl, '');
+    setHero(heroTarget);
+    if (sparkFrame) drawSnapshot(sparkFrame);
     fitHeight();
-  }
+  } else schedulePaint();
+};
+
+const mount = (): void => {
+  root.append(hero, noticeSlot, band, rows);
+  unitEl.textContent = copy.unit;
+  // Size the host to the layout WebKit/Chromium actually drew, including
+  // each intermediate height. A resting panel needs no frame loop.
+  let layoutWidth = root.clientWidth;
+  let measureWidth = measure.clientWidth;
+  let refitQueued = false;
+  const observer = new ResizeObserver(() => {
+    if (root.clientWidth !== layoutWidth || measure.clientWidth !== measureWidth) {
+      layoutWidth = root.clientWidth;
+      measureWidth = measure.clientWidth;
+      // Repositioning a wrapped label can itself resize this root. Do that
+      // after observer delivery, never inside WebKit's resize notification.
+      if (!refitQueued && (lastRate || lastNotice)) {
+        refitQueued = true;
+        requestAnimationFrame(() => {
+          refitQueued = false;
+          render(lastRate, lastNotice);
+        });
+      }
+    }
+    fitHeight();
+  });
+  observer.observe(root);
+  observer.observe(measure);
+  motion?.addEventListener('change', motionChanged);
+  document.addEventListener('visibilitychange', motionChanged);
+  fitHeight();
   stopped = false;
   void configure(session?.id ?? null);
   // The first reading is asked for: the service sends the next ones.
   void poll();
-  requestAnimationFrame(paintSpark);
   const loop = () => {
     if (stopped) return;
     window.setTimeout(async () => {
@@ -1234,6 +1201,22 @@ const mount = (): void => {
   loop();
 };
 
+const selectSession = (next: HostSession): void => {
+  const changed = (session?.id ?? null) !== (next?.id ?? null);
+  session = next;
+  if (!changed) return;
+  lastPushAt = 0;
+  if (!mounted) return;
+  firstReading = true;
+  root.setAttribute('data-still', '');
+  motionChanged();
+  labelKey = '';
+  labelNode = null;
+  sparkParts.line.setAttribute('d', '');
+  render(null);
+  void poll();
+};
+
 host.onReady((next) => {
   copy = next.locale.toLowerCase().startsWith('zh') ? COPY.zh : COPY.en;
   applyHostReady(next, document.documentElement);
@@ -1242,10 +1225,7 @@ host.onReady((next) => {
   document.documentElement.setAttribute('data-pointer', next.device?.pointer ?? '');
   // The markup says English; the host knows what the reader actually reads.
   document.documentElement.lang = copy === COPY.zh ? 'zh' : 'en';
-  const previousSession = session?.id ?? null;
-  session = next.session ? { id: next.session.id, title: next.session.title, busy: next.session.busy, model: next.session.model } : null;
-  // The pushes heard so far were another session's.
-  if ((session?.id ?? null) !== previousSession) lastPushAt = 0;
+  selectSession(next.session ?? null);
   unitEl.textContent = copy.unit;
   if (!mounted) {
     mounted = true;
@@ -1256,8 +1236,6 @@ host.onReady((next) => {
 });
 
 host.onSession((next) => {
-  session = next ? { id: next.id, title: next.title, busy: next.busy, model: next.model } : null;
-  // The pushes heard so far were another session's.
-  lastPushAt = 0;
+  selectSession(next);
   void configure(session?.id ?? null);
 });

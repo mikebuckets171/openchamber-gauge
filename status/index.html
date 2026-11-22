@@ -6,7 +6,12 @@
 <title>Gauge</title>
 <style>
   /* One motion rule: whatever appears, leaves or changes eases at this speed. */
-  :root { color-scheme: light dark; --t: .2s; --e: cubic-bezier(.2, .7, .2, 1); }
+  :root {
+    color-scheme: light dark;
+    --t: .2s;
+    --e: cubic-bezier(.2, .7, .2, 1);
+    --digits: var(--oc-mono, ui-monospace), "SFMono-Regular", Menlo, monospace;
+  }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
@@ -22,13 +27,15 @@
   /* The headline: the speed, its unit, and the state on the far right. It is
      also the one line a folded section shows, and a tap on it opens the rest. */
   .hero {
+    position: relative;
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: .375rem;
     width: 100%;
     height: 2rem;
     margin: 0;
     padding: 0;
+    padding-inline-end: 1.25rem;
     border: 0;
     background: none;
     color: inherit;
@@ -42,10 +49,10 @@
   }
   /* A press dims the line it lands on: the answer a finger gets to a tap. */
   .hero:active, .line:active { opacity: .6; }
-  .hero:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: 2px; border-radius: .25rem; }
-  .hero .chev { margin-left: auto; align-self: center; }
-  .hero .state:not([hidden]) + .chev { margin-left: 0; }
-  .hero[aria-expanded="true"] .chev { transform: rotate(90deg); }
+  .hero:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
+  .measure { display: inline-flex; align-items: baseline; gap: .25rem; flex: none; }
+  .hero .chev { position: absolute; inset: 0 0 0 auto; margin-block: auto; }
+  .hero[aria-expanded="true"] .chev::before { transform: translateY(-.0625rem) rotate(135deg); }
   .dot {
     display: inline-block;
     width: .4375rem;
@@ -65,9 +72,10 @@
   /* Colour means tokens are arriving. Idle gets a quiet dot. */
   .dot.idle { background: var(--oc-muted, #888); opacity: .55; }
   .value {
-    font-size: 1.75rem;
-    font-weight: 600;
-    letter-spacing: -.025em;
+    font-family: var(--digits);
+    font-size: 1.875rem;
+    font-weight: 650;
+    letter-spacing: -.06em;
     font-variant-numeric: tabular-nums;
     line-height: 1;
     transition: color var(--t) ease;
@@ -75,68 +83,72 @@
   .value.stale { color: var(--oc-muted, #888); }
   .unit { color: var(--oc-muted, #888); font-size: .8125rem; }
   /* Says so when the number is the last reply's, not a live rate. */
-  .cap { color: var(--oc-muted, #888); font-size: .75rem; white-space: nowrap; animation: appear var(--t) ease; }
-  @keyframes appear { from { opacity: 0; } }
+  .cap { color: var(--oc-muted, #888); font-size: .75rem; margin-left: .125rem; white-space: nowrap; }
   .state {
-    margin-left: auto;
+    flex: 1;
+    min-width: 0;
+    text-align: right;
     color: var(--oc-muted, #888);
     font-size: .8125rem;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    animation: appear var(--t) ease;
   }
-  /* A state that just ended keeps its place for a moment and fades out there. */
-  .state.out { animation: none; }
 
-  /* The curve: the last 30 s of generation rate. Older seconds dim out on the
-     left instead of ending at a hard edge. */
-  .sparkrow {
-    display: block;
-    margin: .375rem 0 .5rem;
-    color: var(--oc-primary, #888);
-    /* Collapsed, the band takes no room: its height and margins slide shut,
-       and the curve inside is clipped rather than left to overflow onto the
-       lines below. A frameless curve draws nothing, so only the space moves. */
-    max-height: 1.75rem;
+  /* One strip changes height. Its two layers crossfade against the same
+     baseline, so a handoff never adds the height of both readings. */
+  .band {
+    position: relative;
+    height: 0;
+    margin: 0;
     overflow: hidden;
-    transition: max-height var(--t) var(--e), margin var(--t) var(--e), opacity var(--t) ease;
+    transition: height var(--t) var(--e), margin var(--t) var(--e);
   }
-  .sparkrow.tight { max-height: 0; margin-top: 0; margin-bottom: 0; opacity: 0; }
+  .band[data-view="progress"] { height: .375rem; margin: .125rem 0 .375rem; }
+  .band[data-view="curve"] { height: 1.875rem; margin: .25rem 0 .5rem; }
+  .sparkrow {
+    position: absolute; inset: auto 0 0;
+    color: var(--oc-primary, #888);
+    transition: opacity var(--t) ease;
+  }
+  .sparkrow.tight { opacity: 0; }
+  /* Seven fixed marks: right now, and five seconds per interval to the left. */
+  .sparkrow::after {
+    content: ""; display: block; height: .1875rem; margin-top: .125rem;
+    color: color-mix(in srgb, var(--oc-muted, #888) 60%, transparent);
+    background: linear-gradient(90deg, currentColor 1px, transparent 1px) 0 0 / calc((100% - 1px) / 6) 100% repeat-x;
+    box-shadow: inset -1px 0 currentColor;
+  }
   /* A notice too long for the headline is read here, in full, on its own lines. */
+  .notice-slot { height: 0; overflow: hidden; transition: height var(--t) var(--e); }
   .notice {
     color: var(--oc-muted, #888);
     font-size: .8125rem;
     line-height: 1.45;
-    margin: .375rem 0 .5rem;
+    padding: .375rem 0 .5rem;
     text-wrap: pretty;
-    animation: appear var(--t) ease;
+    overflow-wrap: anywhere;
   }
   .sparkrow svg {
     display: block;
     width: 100%;
-    height: 1.75rem;
+    height: 1.5625rem;
     -webkit-mask-image: linear-gradient(90deg, transparent, #000 35%);
     mask-image: linear-gradient(90deg, transparent, #000 35%);
   }
   .spark-line { stroke: currentColor; }
-  /* The fill is deepest under the line and gone by the floor. */
-  .spark-area { fill: url(#gauge-spark-fill); }
-  .spark-fill-top { stop-color: currentColor; stop-opacity: .34; }
-  .spark-fill-floor { stop-color: currentColor; stop-opacity: 0; }
 
   /* The progress bar under the headline: drawn only while a prompt is read or
      a render runs, and gone the rest of the time. */
   .rule {
+    position: absolute; inset: auto 0 1px;
     height: .125rem;
-    margin: .25rem 0 .375rem;
     border-radius: .0625rem;
     background: color-mix(in srgb, var(--oc-fg, #888) 12%, transparent);
     overflow: hidden;
-    transition: height var(--t) var(--e), margin var(--t) var(--e), opacity var(--t) ease;
+    transition: opacity var(--t) ease;
   }
-  /* Put away, the bar closes up instead of vanishing; `hidden` still says so. */
-  .rule[hidden] { display: block; height: 0; margin: 0; opacity: 0; }
+  .rule[hidden] { display: block; opacity: 0; }
   /* Its fill empties only once the bar has closed, not while it is leaving. */
   .rule[hidden] .fill { transition: width 0s var(--t); }
   .rule .fill {
@@ -144,7 +156,7 @@
     height: 100%;
     width: 0%;
     background: var(--oc-primary, #6af);
-    transition: width .25s linear;
+    transition: width var(--t) var(--e);
   }
 
   /* The lines: a label and the one value worth a glance. A tap opens the rest. */
@@ -167,7 +179,7 @@
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
-  .line:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: 2px; border-radius: .25rem; }
+  .line:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
   .k { color: var(--oc-muted, #888); white-space: nowrap; flex: none; }
   .v {
     flex: 1;
@@ -178,7 +190,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .chev { flex: none; color: var(--oc-muted, #888); transition: transform var(--t) var(--e), color var(--t) ease; }
+  .numeric { font-family: var(--digits); font-variant-numeric: tabular-nums; }
+  .chev {
+    flex: none; display: grid; place-items: center; width: .875rem; height: .875rem;
+    color: var(--oc-muted, #888); transition: color var(--t) ease;
+  }
+  .chev::before {
+    content: ""; width: .375rem; height: .375rem; box-sizing: border-box;
+    border: solid currentColor; border-width: 1.5px 1.5px 0 0;
+    transform: translateX(-.0625rem) rotate(45deg);
+    transition: transform var(--t) var(--e);
+  }
   /* A folded line stays in the page at no height, so it slides instead of
      popping; `hidden` still says it is put away, and nothing in it can be
      reached. Opening, the three follow one another; folding, they go together. */
@@ -192,11 +214,11 @@
   }
   .k { transition: color var(--t) ease; }
   /* A finger gets lines it can hit: 44 px, as the host asks for a coarse pointer. */
-  [data-pointer="coarse"] .hero { height: 2.75rem; padding: .375rem 0; }
-  [data-pointer="coarse"] .row:not([hidden]) .line { height: 2.75rem; }
+  [data-pointer="coarse"] .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
+  [data-pointer="coarse"] .row:not([hidden]) .line { height: max(44px, 2.75rem); }
   @media (pointer: coarse) {
-    .hero { height: 2.75rem; padding: .375rem 0; }
-    .row:not([hidden]) .line { height: 2.75rem; }
+    .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
+    .row:not([hidden]) .line { height: max(44px, 2.75rem); }
   }
   .line .v { transition: color var(--t) ease; }
   .row.warning .line .v { color: var(--oc-warning, #fb0); }
@@ -210,8 +232,8 @@
   .in { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s var(--t); }
   .row.open:not([hidden]) .in { visibility: visible; transition-delay: 0s; padding-bottom: .5rem; }
   .item { display: flex; align-items: baseline; gap: .75rem; line-height: 1.6; }
-  /* A long value, such as another model's name, takes a second line instead of being cut. */
-  .item.wrap .v { white-space: normal; overflow-wrap: anywhere; }
+  /* The row can abbreviate; the detail the reader taps into must not. */
+  .item .v { white-space: normal; overflow-wrap: anywhere; }
   .sub { color: var(--oc-muted, #888); font-size: .75rem; line-height: 1.5; }
   .sub.id { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 
@@ -243,18 +265,20 @@
     border-radius: .15625rem;
     background: var(--oc-subtle, #3a3a3a);
     overflow: hidden;
+    transform-origin: left center;
   }
   .seg {
     display: block;
     height: 100%;
     width: 0%;
     background: var(--oc-primary, #6af);
-    transition: width .5s ease;
   }
   .seg.read { opacity: .6; }
   .seg.wait { opacity: .25; }
   .seg.tool { opacity: .45; }
 
+  /* Mounting and switching sessions paint the current snapshot without an entrance. */
+  #root[data-still] *, #root[data-still] *::before, #root[data-still] *::after { animation: none !important; transition: none !important; }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }

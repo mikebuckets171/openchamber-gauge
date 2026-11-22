@@ -24,25 +24,23 @@ export type SparkFrame = {
   at: number;
 };
 
-const EMPTY = { line: '', area: '' };
-
 /**
- * Path strings for one frame, with `now` as the right edge of the window.
+ * The unfilled trace for one frame, with `now` as the right edge of the window.
  *
  * `now` need not be the service's own `at`: a guest that redraws between polls
  * passes a projected clock, which is what turns 250 ms of measured history into
  * a continuous pan instead of a four-steps-per-second stutter.
  */
-export function sparkPaths(
+export function sparkPath(
   frame: SparkFrame,
   now: number,
   w: number,
   h: number,
   scale: number,
   pad = 1,
-): { line: string; area: string } {
+): string {
   const n = frame.values.length;
-  if (n === 0) return EMPTY;
+  if (n === 0) return '';
   const span = n * frame.stepMs;
   const left = now - span;
   // Each point sits at the end of its bucket: that is when its average is
@@ -55,8 +53,7 @@ export function sparkPaths(
   frame.values.forEach((v, i) => {
     line += `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
   });
-  const area = `${line}L${x(n - 1).toFixed(1)},${h} L${x(0).toFixed(1)},${h} Z`;
-  return { line: line.trim(), area };
+  return line.trim();
 }
 
 /**
@@ -73,55 +70,19 @@ export function nextScale(previous: number, values: number[]): number {
   return previous + (target - previous) * 0.03;
 }
 
-export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: SVGPathElement; area: SVGPathElement } {
+export function makeSparkSvg(w: number, h: number): { svg: SVGSVGElement; line: SVGPathElement } {
   const NS = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('width', String(w));
-  svg.setAttribute('height', String(h));
+  svg.setAttribute('preserveAspectRatio', 'none');
   svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
   svg.setAttribute('aria-hidden', 'true');
-  // The fill under the line fades towards the floor; the stylesheet colours it.
-  const defs = document.createElementNS(NS, 'defs');
-  const fill = document.createElementNS(NS, 'linearGradient');
-  fill.setAttribute('id', 'gauge-spark-fill');
-  fill.setAttribute('x1', '0');
-  fill.setAttribute('y1', '0');
-  fill.setAttribute('x2', '0');
-  fill.setAttribute('y2', '1');
-  for (const [offset, name] of [['0', 'spark-fill-top'], ['1', 'spark-fill-floor']]) {
-    const stop = document.createElementNS(NS, 'stop');
-    stop.setAttribute('offset', offset);
-    stop.setAttribute('class', name);
-    fill.append(stop);
-  }
-  defs.append(fill);
-  const area = document.createElementNS(NS, 'path');
-  area.setAttribute('class', 'spark-area');
   const line = document.createElementNS(NS, 'path') as SVGPathElement;
   line.setAttribute('class', 'spark-line');
   line.setAttribute('fill', 'none');
   line.setAttribute('stroke-width', '1.5');
+  line.setAttribute('vector-effect', 'non-scaling-stroke');
   line.setAttribute('stroke-linejoin', 'round');
   line.setAttribute('stroke-linecap', 'round');
-  svg.append(defs, area, line);
-  return { svg, line, area };
-}
-
-export function drawSpark(
-  parts: { line: SVGPathElement; area: SVGPathElement },
-  frame: SparkFrame,
-  now: number,
-  w: number,
-  h: number,
-  scale: number,
-): void {
-  const { line, area } = sparkPaths(frame, now, w, h, scale);
-  parts.line.setAttribute('d', line);
-  parts.area.setAttribute('d', area);
-}
-
-/** Drop the drawn curve; used when the answering record belongs to no session. */
-export function clearSpark(parts: { line: SVGPathElement; area: SVGPathElement }): void {
-  parts.line.setAttribute('d', '');
-  parts.area.setAttribute('d', '');
+  svg.append(line);
+  return { svg, line };
 }

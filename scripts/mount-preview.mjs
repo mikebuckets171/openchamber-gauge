@@ -5,9 +5,8 @@
 //
 //   node scripts/mount-preview.mjs [outDir]
 //
-// Writes `index.html` (every state, for checking a change by eye) and
-// `photo.html` (the states the README shows, in one row, each sized by the
-// section's own height report).
+// Writes `index.html` (individual states), `photo.html` (README photograph)
+// and `reply.html` (one mounted section receiving a sequence of readings).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,6 +87,23 @@ const CASES = {
   noaccess: base({ connection: 'error', error: null, errorKind: 'access', curve: ZEROS }),
 };
 
+// One chat throughout the replay: an old trace at prefill, real speed
+// buckets through a tool pause, and the engine's final figure on the receipt.
+const words = { ...CASES.writing, gauge: { ...CASES.writing.gauge, mac: mac('normal', 41.2) } };
+const paused = CURVE.slice(3).concat([0, 0, 0]);
+const job = { state: 'running', startedAt: NOW, queued: 1, step: { value: 8, max: 20, at: NOW } };
+Object.assign(CASES, {
+  start: { ...CASES.reading, busy: true, turn: { active: true, ttftMs: null }, curve: CURVE },
+  words,
+  tool: { ...words, toolActive: true, live: { tps: 0 }, curve: paused },
+  again: { ...words, curve: paused.slice(1).concat([41]), running: { tps: 41, source: 'estimate' } },
+  finished: base({ curve: CURVE, lastTurn: { ...LAST_TURN, endedAt: NOW, lastStep: { tps: 41, source: 'engine' } } }),
+  overlap: { ...words, gauge: { ...words.gauge, render: job } },
+  rendering: base({ gauge: { ...words.gauge, render: job } }),
+  permission: { ...words, waiting: 'permission', gauge: { ...words.gauge, render: job } },
+  cloud: { ...words, running: null, curve: ZEROS, lastTurn: CLOUD_TURN, gauge: CASES.idle.gauge },
+});
+
 const THEME = JSON.stringify({ mode: 'dark', tokens: { background: '#101114', elevated: '#1b1d21', foreground: '#f4f4f5', muted: '#9a9aa0', subtle: '#2a2c31', border: '#3a3d42', hover: '#3a3a3a', active: '#4a4a4a', selection: '#555', selectionForeground: '#fff', focus: '#6af', primary: '#6af', primaryForeground: '#08111a', primaryText: '#cfe3ff', successText: '#4ade80', warningText: '#eab308', errorText: '#f87171', infoText: '#60a5fa', success: '#4ade80', warning: '#eab308', error: '#f87171', info: '#60a5fa', font: 'system-ui', mono: 'ui-monospace', radius: '9px' } });
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -121,7 +137,7 @@ addEventListener('load', () => setTimeout(() => {
  */
 const panel = (name, title, { width, open, unfold, touch } = {}) => `
   <figure class="shot"><figcaption>${title}</figcaption>
-  <iframe style="width:${width}px" src="${open || unfold || touch ? tappedPage(open ?? null, { unfold: !!(unfold || open), touch: !!touch }) : 'section.html'}" data-case="${name}" loading="eager"></iframe></figure>`;
+  <div class="surface"><iframe style="width:${width}px" src="${open || unfold || touch ? tappedPage(open ?? null, { unfold: !!(unfold || open), touch: !!touch }) : 'section.html'}" data-case="${name}" loading="eager"></iframe></div></figure>`;
 
 // What a host does: answer hello, answer the service's routes, and take the
 // section's height report and size the frame to it.
@@ -154,13 +170,14 @@ window.addEventListener('message', (event) => {
 });
 `;
 
-const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title><style>
+const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>
 body{margin:0;padding:14px;background:#0b0c0e;color:#f4f4f5;font-family:system-ui}
 h2{font:500 .78rem/1.3 system-ui;color:#9a9aa0;margin:14px 0 6px}
 .grid{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start}
-.shot{margin:0;display:flex;flex-direction:column;gap:6px}
+.shot{margin:0;min-width:0;max-width:100%;display:flex;flex-direction:column;gap:6px}
 .shot figcaption{font:500 .72rem/1.3 system-ui;color:#9a9aa0}
-.shot iframe{height:150px;border:0;border-radius:10px;background:#101114}
+.surface{box-sizing:border-box;width:max-content;max-width:100%;padding:4px 10px;border-radius:9px;background:#101114}
+.shot iframe{display:block;max-width:100%;height:150px;border:0;background:transparent}
 </style></head><body>
 ${body}
 <script>${HOST_SCRIPT}</script></body></html>`;
@@ -180,12 +197,39 @@ const checks = page('Gauge mounted', `
 
 // The README's picture: three real states, each as tall as the section says it is.
 const photo = page('Gauge', `
-<div class="grid">${panel('idle', 'Opened, after a cloud reply', { width: 470, unfold: true })}${panel('writing', 'Folded, writing: amber memory shows itself', { width: 470 })}${panel('reading', 'Reading the prompt', { width: 470 })}</div>
+<div class="grid">${panel('idle', 'After a cloud reply', { width: 300, unfold: true })}${panel('writing', 'Writing · memory warning', { width: 300 })}${panel('reading', 'Reading a prompt', { width: 360 })}</div>
 `);
 
-const written = ['index.html', 'photo.html'].map((name) => {
+const moments = { start: 'Read prompt', words: 'Write', tool: 'Tool', again: 'Write again', finished: 'Finish',
+  overlap: 'Chat + render', rendering: 'Render alone', permission: 'Permission', cloud: 'Cloud, no new speed' };
+const replay = page('Gauge · replay a reply', `
+<style>.controls{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}button{font:inherit;color:inherit;background:#202126;padding:8px 12px;border:0;border-radius:6px;cursor:pointer}button[aria-pressed=true]{outline:1px solid #6af}.shot iframe{max-width:100%}</style>
+<div class="controls"><button id="play">Play reply</button>${Object.entries(moments).map(([key, label]) => `<button data-moment="${key}">${label}</button>`).join('')}</div>
+${panel('start', 'Same chat, same section', { width: 360 })}
+<script>
+const frame = document.querySelector('iframe');
+const buttons = [...document.querySelectorAll('[data-moment]')];
+function setMoment(key) {
+  frame.dataset.case = key;
+  frame.contentWindow.postMessage({ channel: 'openchamber.sdk', v: 1, type: 'service-event', payload: {
+    topic: 'rate', data: { session: 'ses_mount', rate: CASES[key] }
+  } }, '*');
+  buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.moment === key)));
+}
+let timer;
+buttons.forEach(b => b.onclick = () => { clearTimeout(timer); setMoment(b.dataset.moment) });
+buttons[0].setAttribute('aria-pressed','true');
+document.querySelector('#play').onclick = () => {
+  clearTimeout(timer);
+  const phases = ['start','words','tool','again','finished'];
+  const step = i => { setMoment(phases[i]); if (i + 1 < phases.length) timer = setTimeout(() => step(i + 1), 950) };
+  step(0);
+};
+</script>`);
+
+const written = Object.entries({ 'index.html': checks, 'photo.html': photo, 'reply.html': replay }).map(([name, contents]) => {
   const file = path.join(OUT_DIR, name);
-  fs.writeFileSync(file, name === 'photo.html' ? photo : checks);
+  fs.writeFileSync(file, contents);
   return file;
 });
 console.log(written.join('\n'));

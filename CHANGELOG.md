@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.0
+
+Gauge reads like a small instrument while the reply runs.
+
+- The speed stays on the left in fixed-width digits. The 30-second history is
+  a fine, unfilled line with a mark every five seconds.
+- Prompt progress and the speed curve share one strip. A tool pause keeps the
+  last speed grey and the real history visible. Finishing folds the strip
+  away beside `Last reply`, without closing a detail you opened.
+- A writing chat takes priority over a separate ComfyUI render. Permissions,
+  questions and notices keep their place. A fresh reading can interrupt a
+  transition, and switching chats starts directly on the new reading.
+- Reduce Motion now stops curve panning as well as number gliding. The chart
+  updates on measured buckets. A resting section schedules no decorative frames.
+- Touch targets stay at least 44 px even with OpenChamber’s smaller text.
+
 ## 1.3.0
 
 Nothing snaps, and an update takes effect.

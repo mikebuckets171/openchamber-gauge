@@ -52,7 +52,7 @@ class El {
   appendChild(node) { this.children.push(node); return node; }
   insertBefore(node) { this.children.push(node); return node; }
   removeChild(node) { this.children = this.children.filter((c) => c !== node); return node; }
-  setAttribute(key, value) { this.attrs[key] = String(value); }
+  setAttribute(key, value) { this.attrs[key] = String(value); if (key === 'class') this.className = String(value); }
   getAttribute(key) { return this.attrs[key] ?? null; }
   hasAttribute(key) { return Object.hasOwn(this.attrs, key); }
   removeAttribute(key) { delete this.attrs[key]; }
@@ -166,7 +166,7 @@ const RATE = {
 };
 
 /** Run one built bundle in a fake frame and collect what it posts to its host. */
-const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', busy: false, model: 'page-model' }, rate = RATE, locale = 'zh', serviceDenied = false, slotWidth = 0, pushAnswer = true, device = undefined } = {}) => {
+const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', busy: false, model: 'page-model' }, rate = RATE, locale = 'zh', serviceDenied = false, slotWidth = 0, pushAnswer = true, device = undefined, reduce = false, holdPoll = false } = {}) => {
   const source = fs.readFileSync(path.join(ROOT, bundle), 'utf8');
   const posted = [];
   const listeners = [];
@@ -183,8 +183,13 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
   };
   const location = new URL(href);
   const timers = [];
-  const frames = [];
+  const frames = new Map();
+  let frameId = 0;
+  let resizeCallback;
+  let motionCallback;
+  const motion = { matches: reduce, addEventListener: (_type, fn) => { motionCallback = fn; } };
   const answered = new Set();
+  let releasePoll;
   const win = {
     location,
     document,
@@ -205,10 +210,10 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
     setInterval: () => 0,
     clearInterval: () => {},
     // Kept, not run: a test that wants the page's next frame asks for it.
-    requestAnimationFrame: (fn) => { frames.push(fn); return frames.length; },
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: (fn) => { frames.set(++frameId, fn); return frameId; },
+    cancelAnimationFrame: (id) => { frames.delete(id); },
     performance: { now: () => Date.now() },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    matchMedia: (query) => query.includes('prefers-reduced-motion') ? motion : { matches: false, addEventListener() {}, removeEventListener() {} },
     navigator: { userAgent: 'node' },
   };
   win.window = win;
@@ -221,7 +226,7 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
     location,
     parent: win.parent,
     MessageEvent,
-    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    ResizeObserver: class { constructor(fn) { resizeCallback = fn; } observe() {} unobserve() {} disconnect() {} },
     URL,
     TextEncoder,
     TextDecoder,
@@ -272,7 +277,9 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
       // readings the service posts.
       reply(request, { status: 200, body: JSON.stringify({ ok: true, connection: 'live', sessionId: SESSION, push: pushAnswer }) });
     } else if (request.payload?.path?.startsWith('/rate')) {
-      reply(request, { status: 200, body: JSON.stringify(rate) });
+      const answer = () => reply(request, { status: 200, body: JSON.stringify(rate) });
+      if (holdPoll) releasePoll = answer;
+      else answer();
     }
   };
 
@@ -320,7 +327,11 @@ const runGuest = (bundle, href, { session = { id: SESSION, title: 'page smoke', 
     /** What the host does when the service posts a reading to the open frames. */
     push: (topic, data) => dispatch({ channel, v: version, type: 'service-event', payload: { topic, data } }),
     /** The page's next animation frame, as the browser would run it. */
-    frame: () => { for (const fn of frames.splice(0, frames.length)) fn(win.performance.now()); },
+    frame: () => { const batch = [...frames.values()]; frames.clear(); for (const fn of batch) fn(win.performance.now()); },
+    pendingFrames: () => frames.size,
+    resize: () => resizeCallback?.(),
+    reduceMotion: (matches) => { motion.matches = matches; motionCallback?.({ matches }); },
+    releasePoll: () => releasePoll?.(),
     /** Take the page through the ticks its own timer loop would take. */
     tick: async (rounds = 1) => {
       for (let round = 0; round < rounds; round += 1) {
@@ -885,8 +896,8 @@ for (const surface of SURFACES) {
     });
     await settle();
     check(
-      `${surface.name}: a curve older than the window still keeps its band open`,
-      !String(findByClass(written.rootEl, 'sparkrow').className).split(/\s+/).includes('tight'),
+      `${surface.name}: a finished reply folds even with nonzero history in the window`,
+      String(findByClass(written.rootEl, 'sparkrow').className).split(/\s+/).includes('tight'),
       findByClass(written.rootEl, 'sparkrow').className,
     );
     const writtenValue = findByClass(written.rootEl, 'value');
@@ -1205,7 +1216,7 @@ for (const surface of SURFACES) {
     check(`${surface.name}: a phone's frame is marked for a finger`, touch.htmlEl.getAttribute('data-pointer') === 'coarse', String(touch.htmlEl.getAttribute('data-pointer')));
     check(`${surface.name}: a host that says nothing leaves the mark off`, direct.htmlEl.getAttribute('data-pointer') === '', String(direct.htmlEl.getAttribute('data-pointer')));
     const html = fs.readFileSync(path.join(ROOT, 'status/index.html'), 'utf8');
-    check(`${surface.name}: a finger's lines are 44 px tall`, /\[data-pointer="coarse"\] \.row:not\(\[hidden\]\) \.line \{ height: 2\.75rem; \}/.test(html) && /@media \(pointer: coarse\)/.test(html));
+    check(`${surface.name}: touch lines retain a 44 px floor at the host's 14 px text size`, html.includes('max(44px, 2.75rem)') && /@media \(pointer: coarse\)/.test(html));
     check(`${surface.name}: the dot does not blink`, !/infinite/.test(html) && !/\.dot[^{]*\{[^}]*animation/.test(html));
     // Nothing loops, and whatever moves does it once at the one speed.
     check(`${surface.name}: motion plays once and yields to reduce-motion`,
@@ -1223,9 +1234,8 @@ for (const surface of SURFACES) {
     check(`${surface.name}: the section starts at one line's height`, manifest.openchamber.contributes.statusSection.height <= 64, String(manifest.openchamber.contributes.statusSection.height));
   }
 
-  // The progress bar and the curve's band slide in and out, and the frame is
-  // told their height as it moves, not once at the start of the slide: with one
-  // reading and then quiet, the bar would stay cut off (or the frame too tall).
+  // The host gets the intermediate and final heights even when no more
+  // readings arrive. Once the layout stops changing, no frame work is needed.
   {
     const reading = {
       ...RATE,
@@ -1233,9 +1243,6 @@ for (const surface of SURFACES) {
     };
     const guest = runGuest(surface.bundle, surface.url, { locale: 'en' });
     await settle();
-    // The lines settling into place at start-up is a slide of its own, and the
-    // frame follows it for a moment; let that be over before the reading lands.
-    await new Promise((resolve) => setTimeout(resolve, 450));
     let height = 120;
     Object.defineProperty(guest.rootEl, 'scrollHeight', { get: () => height });
     const reports = () => guest.posted.filter((message) => message.type === 'resize').map((message) => message.payload.height);
@@ -1243,7 +1250,7 @@ for (const surface of SURFACES) {
     const afterReading = reports().length;
     // The bar has slid in a little further by the next frame.
     height = 131;
-    guest.frame();
+    guest.resize();
     check(
       `${surface.name}: the frame follows the progress bar as it slides in`,
       reports().length > afterReading && reports().at(-1) === 133,
@@ -1251,12 +1258,55 @@ for (const surface of SURFACES) {
     );
     // Once that slide is over, the same reading again moves nothing, and a
     // frame has nothing to follow: it does not go on measuring the page.
-    await new Promise((resolve) => setTimeout(resolve, 450));
     guest.push('rate', { session: SESSION, rate: reading });
     const afterQuiet = reports().length;
     height = 150;
     guest.frame();
-    check(`${surface.name}: a frame with nothing sliding does not keep measuring`, reports().length === afterQuiet, JSON.stringify(reports()));
+    check(`${surface.name}: an unchanged bar schedules no frames and does not keep measuring`,
+      guest.pendingFrames() === 0 && reports().length === afterQuiet, JSON.stringify(reports()));
+  }
+
+  // This is one reply through the same mounted panel, not five independent
+  // initial states. Keep the open detail, and never treat a job as a rate.
+  {
+    const now = Date.now();
+    const live = { ...RATE, busy: true, turn: { active: true, ttftMs: 2000 }, curve: [0, 38, 41], curveAt: now, curveStart: now - 3750 };
+    const render = { state: 'running', step: { value: 8, max: 20 }, queued: 0 };
+    const reading = { ...live, gauge: { prompt: { kind: 'primary', total: 100, processed: 40, timeMs: 4000 }, render } };
+    const guest = runGuest(surface.bundle, surface.url, { locale: 'en', rate: reading, reduce: true });
+    await settle();
+    const send = (rate) => guest.push('rate', { session: SESSION, rate });
+    const view = () => findByClass(guest.rootEl, 'band').dataset.view;
+    const label = () => findByClass(guest.rootEl, 'state').textContent;
+    const ink = () => findByClass(guest.rootEl, 'spark-line').getAttribute('d');
+    findByClass(guest.rootEl, 'hero').click();
+    findByClass(findLine(guest.rootEl, 'Took'), 'line').click();
+    check(`${surface.name}: the local prompt takes the strip away from old speed history`, view() === 'progress' && label().includes('40%'));
+    send({ ...live, gauge: { render } });
+    const original = ink();
+    check(`${surface.name}: writing takes the strip from a background render`, view() === 'curve' && original?.startsWith('M') && !label().includes('render'));
+    send({ ...live, curveAt: now + 250 });
+    check(`${surface.name}: reduced motion ignores clock-only pushes`, ink() === original && guest.pendingFrames() === 0);
+    send({ ...live, curve: [0, 22, 41] });
+    check(`${surface.name}: a different measured bucket changes the static picture`, ink() !== original && guest.pendingFrames() === 0);
+    guest.reduceMotion(false);
+    check(`${surface.name}: ordinary live motion resumes when requested`, guest.pendingFrames() === 1);
+    guest.reduceMotion(true);
+    check(`${surface.name}: enabling Reduce Motion cancels the running painter immediately`, guest.pendingFrames() === 0);
+    send({ ...live, toolActive: true, gauge: { render } });
+    check(`${surface.name}: a tool keeps the real trace, but even residual arriving tokens cannot light the speed`,
+      view() === 'curve' && label() === 'running tool' && findByClass(guest.rootEl, 'value').className.includes('stale'));
+    send({ ...reading, waiting: 'permission' });
+    check(`${surface.name}: permission suppresses the underlying job bar`, view() === 'none' && label() === 'waiting for permission');
+    send({ ...RATE, running: null, lastTurn: { ...LAST_TURN, lastStep: { tps: 46, source: 'engine' } }, curve: live.curve });
+    check(`${surface.name}: the last step settles with its detail still open and no idle frames`,
+      view() === 'none' && findByClass(guest.rootEl, 'value').textContent === '46.0' && isOpen(findLine(guest.rootEl, 'Took')) && guest.pendingFrames() === 0);
+    const delayed = runGuest(surface.bundle, surface.url, { locale: 'en', rate: reading, holdPoll: true });
+    await settle();
+    delayed.push('rate', { session: SESSION, rate: live });
+    delayed.releasePoll();
+    await settle();
+    check(`${surface.name}: a late prompt poll cannot replay the bar after a writing push`, findByClass(delayed.rootEl, 'band').dataset.view === 'curve');
   }
 
   // English is the page's own language until the host says otherwise.

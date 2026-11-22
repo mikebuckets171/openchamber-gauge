@@ -8,7 +8,7 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
 
 ## What it shows
 
-![Three Gauge sections: one opened after a cloud reply, one folded while a local chat writes with amber memory showing itself, and one reading its prompt](docs/gauge.jpg)
+![The opened section after a cloud reply, the live speed trace above a memory warning, and the same strip showing prompt progress](docs/gauge.jpg)
 
 At rest Gauge is one line: the speed, and the state beside it. While a reply is
 written the last 30 seconds of speed draw under it. A tap on that line opens
@@ -20,8 +20,8 @@ is Memory, when the Mac's memory is under amber or red pressure.
 | | |
 |---|---|
 | headline | the speed of the step being written (one model call), or of the last step that has one; once the reply is over, the speed it ended at, greyed and labelled `Last reply`. The dot is lit while the chat works and stays steady. The state sits on the right: `running tool`, `waiting for permission`, the prompt a local llama.cpp chat is reading (`reading prompt 40% · 6.0s left`), `compacting` while the chat rewrites its own history, or the ComfyUI render running now (`render 8 / 20 · 30s · 1 queued`). A watched chat with nothing to report says `no reply yet`, and the dot goes quiet when the chat has nothing to say |
-| curve | the last 30 s of what the headline said while words were arriving, one point per 1.25 s, dimming out on the left; it drops to the floor while nothing arrives, and never shows a speed the headline did not. While there is nothing to draw the band closes up |
-| progress bar | under the headline, only while a prompt is read or a render runs |
+| curve | a fine line showing the last 30 s of what the headline said while words were arriving. The small marks are five seconds apart. The line drops to the floor during a tool pause and folds away when the reply finishes, even if the window still holds earlier speed |
+| progress bar | shares the curve’s spot. Prompt reading gets the bar until writing starts. A separate ComfyUI render can show its progress when the chat is quiet; it never takes the curve away from a writing chat |
 | `Took` | how long the last reply took (`48s`). Behind it: the receipt, a bar cut into `reading`, `waiting`, `writing` and `tools` that add up to the whole reply; what most of the time was (`writing`); the reply's average speed over its steps (`measured` when the engine or the provider reported token counts, `estimated` otherwise); and the time to the first word |
 | `Model` | the name of the model the chat is on (`MiniMax-M3.1-Flash`). Behind it: what the chat has cost, the cache hit rate of the last settled step and of the whole conversation, the model the local engine holds with its quantization (`this model · IQ3_XXS` when it is the chat's own), and the full identifier |
 | `Memory` | the Mac's memory in use (`41.2 GB`); amber at a kernel warning, red at a critical level. Behind it: the meter, the total, the swap in use and the pressure level. A machine that is not a Mac gets no Memory line at all |
@@ -31,10 +31,11 @@ headline. A wording too long for the headline — a notice, or a state that does
 not fit beside the number — is read in full in the curve's spot. A turn longer
 than a minute is read as minutes (`2m 5s`). Nothing needs a mouse; the hover
 text is a duplicate of what a tap shows. On a phone, where OpenChamber 2.7.1
-shows the section in its Status tab, the lines are 44 px tall for a finger. Whatever
-appears, leaves or changes eases at one speed and plays once (the number
-gliding, a state fading, the lines sliding open, the reply bar filling in), and
-all of it is switched off when the system asks for reduced motion.
+shows the section in its Status tab, tap targets are at least 44 px tall. The
+speed stays on the left as the prompt bar gives way to the curve and a tool
+takes over. Each handoff eases once. Loading the section or switching chats
+shows the current reading directly. With Reduce Motion on, the number and
+curve update as measured snapshots; neither moves between readings.
 
 ## What it needs
 
@@ -185,6 +186,9 @@ sections**.
 
 ## Verify
 
+Build first with `bun run build`, then run the tests. Rebuilding while the
+smoke suite is running makes its service exit through the normal update watcher.
+
 ```
 npm test          # smoke, regressions, page smoke, cache and the OpenCode plugin
 bun test service  # the parsers behind the readings, and the receipt's arithmetic
@@ -192,11 +196,11 @@ bun test service  # the parsers behind the readings, and the receipt's arithmeti
 
 `node scripts/mount-preview.mjs` writes a scratch page, to a temporary file by
 default, that mounts the real built page in frames of a fake host answering the
-way OpenChamber's proxy does — idle, writing, an engine reading its prompt, a
-chat compacting, an empty chat, a machine with no memory reading, a refused
-service — so a headless browser photographs what the shipped section really
-paints, including the parts only a real host can trigger. Same development aid,
-same exemption.
+way OpenChamber's proxy does. Open `index.html` for individual states,
+`photo.html` for the README photograph, or `reply.html` to play a reply through
+prompt reading, writing, a tool pause and finishing. The replay keeps the same
+section mounted, so an open detail and a transition in progress behave as they
+would during a chat.
 
 `node scripts/against-engine-log.mjs` checks the numbers against the engine
 itself: every reply Gauge closed on a local engine's own figure is looked up in
