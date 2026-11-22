@@ -302,8 +302,7 @@ const band = el('div', 'band');
 band.setAttribute('aria-hidden', 'true');
 const sparkEl = el('div', 'sparkrow tight');
 const sparkParts = makeSparkSvg(SPARK_W, SPARK_H);
-const tipEl = el('i', 'tip');
-sparkEl.append(sparkParts.svg, tipEl);
+sparkEl.append(sparkParts.svg);
 
 // What a notice too long for the headline says, in the curve's spot: the whole
 // sentence, wrapped, instead of an ellipsis next to the number.
@@ -523,16 +522,9 @@ const sparkFrameFrom = (rate: RateResponse): SparkFrame => {
  * first value, and every value for a reader who asked for less motion, is
  * written at once.
  */
-/** The whole number leads; the decimal steps back. */
+/** Written only when it changes, so a held reading costs nothing. */
 const writeValue = (text: string): void => {
-  if (valueEl.textContent === text) return;
-  const at = text.indexOf('.');
-  if (at < 0) {
-    valueEl.textContent = text;
-    return;
-  }
-  valueEl.textContent = '';
-  valueEl.append(el('span', 'int', text.slice(0, at)), el('span', 'dec', text.slice(at)));
+  if (valueEl.textContent !== text) valueEl.textContent = text;
 };
 
 let heroShown: number | null = null;
@@ -572,11 +564,6 @@ const ink = (frame: SparkFrame, edge: number): void => {
   sparkParts.line.setAttribute('d', d);
   const ends = traceEnds(d);
   sparkParts.area.setAttribute('d', ends ? `${d} L${ends.last[0]},${SPARK_H} L${ends.first[0]},${SPARK_H} Z` : '');
-  // The drawing is stretched to the strip, so the tip is placed in percent.
-  if (ends) {
-    tipEl.style.left = `${(ends.last[0] / SPARK_W) * 100}%`;
-    tipEl.style.top = `${(ends.last[1] / SPARK_H) * 100}%`;
-  }
 };
 
 /** The service clock can advance without a completed bucket changing. Anchor
@@ -926,7 +913,6 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   lastRate = rate;
   lastNotice = notice;
   if (!rate) {
-    band.dataset.live = '';
     dot.className = 'dot idle';
     setHero(null);
     setCaption('');
@@ -963,8 +949,6 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
     : (rate.lastTurn?.lastStep?.tps ?? rate.lastTurn?.tokensPerSecond ?? NaN);
   const hasValue = Number.isFinite(shown) && shown > 0;
   setHero(hasValue ? shown : null);
-  // The live tip marks where words are arriving now, and nothing else.
-  band.dataset.live = streaming ? 'yes' : '';
   // Grey whenever tokens are not arriving, so the number does not read as a
   // live rate next to a curve that has already decayed towards zero — and
   // named, so a kept value is plainly the last reply's.
