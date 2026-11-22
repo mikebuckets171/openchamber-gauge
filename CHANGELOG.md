@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.1
+
+Gauge fits in with the rest of Work Status again.
+
+- No card of its own: Gauge is flat, like Session, Usage and Resources.
+- The speed is a smaller figure that still leads; the unit and state match the
+  panel's small text, and the opened lines use the panel's row size.
+- The chart has a light flat fill, like the Resources chart, and the progress
+  bar is a plain thin bar. The live tip and the banded rows are gone.
+
 ## 1.5.0
 
 A more finished look. Behaviour is the same as 1.4.
