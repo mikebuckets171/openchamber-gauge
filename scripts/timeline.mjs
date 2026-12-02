@@ -18,6 +18,7 @@ import { once } from 'node:events';
 
 const ROOT = 'ses_timeline_root';
 const CHILD = 'ses_timeline_child';
+const GRAND = 'ses_timeline_grand';
 const PREFILL = 'ses_timeline_prefill';
 const SERVICE_TOKEN = 'timeline-test-token';
 const STATE_FILE = path.join(os.tmpdir(), `gauge-timeline-state-${process.pid}.json`);
@@ -245,10 +246,10 @@ try {
   const childSlice = await request(`/timeline?sessionId=${CHILD}&window=30`);
   check('the child session\'s own seconds are recorded', childSlice.rates.filter((v) => v > 0).length >= 1,
     JSON.stringify(childSlice.rates.slice(-4)));
-  const rootSlice = await request(`/timeline?sessionId=${ROOT}&window=30&until=${childSlice.lastAt}`);
-  const rootTail = rootSlice.rates.slice(-3);
-  check('1.6 milestone 1 keeps each session\'s curve its own (tree summing is milestone 3)',
-    rootTail.every((v) => v === 0), JSON.stringify(rootTail));
+  const rootSlice = await request(`/timeline?sessionId=${ROOT}&window=30&until=${childSlice.lastAt + 1_500}`);
+  const rootTail = rootSlice.rates.slice(-4);
+  check('the root\'s record folds the subagent sum while it writes',
+    rootTail.some((v) => v > 0), JSON.stringify(rootTail));
 
   // --- prompt reading stamps the record too --------------------------------------
   // The helper's progress files, written the way bridge/opencode/store.js
@@ -281,8 +282,46 @@ try {
   const rateBody = await request('/rate');
   check('the live 30 s glance draws the reading too',
     (rateBody.curve ?? []).some((v) => v > 3_000), JSON.stringify((rateBody.curve ?? []).filter((v) => v > 0)));
+  // A second prompt in the same chat starts its counters over, and it is
+  // smaller than the first. Its readings must still land: the reset itself is
+  // no rate, the stretch after it is measured.
+  const writeSecond = (processed, timeMs) => {
+    const at = Date.now();
+    fs.writeFileSync(progressFile, JSON.stringify({
+      schemaVersion: 1, writerID: 'test-writer', updatedAtMs: at, expiresAtMs: at + 15_000,
+      entries: [{
+        requestID: 'req-2', sessionKey: helperKey(PREFILL), kind: 'primary',
+        total: 22_000, cache: 1_000, processed, timeMs,
+        observedAtMs: at, expiresAtMs: at + 15_000,
+      }],
+    }), 'utf8');
+  };
+  writeSecond(3_000, 500);
+  await sleep(1_200);
+  writeSecond(9_000, 2_500);
+  await sleep(1_600);
+  prefillSlice = await request(`/timeline?sessionId=${PREFILL}&window=30`);
+  check('a second, smaller prompt in the same chat still lands on the record',
+    prefillSlice.rates.some((v) => v > 2_500 && v < 3_500), JSON.stringify(prefillSlice.rates.filter((v) => v > 0)));
   emit('session.execution.succeeded', { sessionID: PREFILL });
   fs.rmSync(progressFile, { force: true });
+
+  // --- a grandchild is part of the tree ----------------------------------------
+  // A subagent's own subagent streams under the chat: the chat's reading lists
+  // it as a member and sums its speed in while it writes (its step has ended,
+  // so it has a speed of its own).
+  emit('session.created', { sessionID: GRAND, parentID: CHILD });
+  await sleep(100);
+  const grandDone = streamStampedTurn(GRAND, 'msg_grand', 8);
+  await sleep(700);
+  const tree = await request(`/rate?sessionId=${ROOT}`);
+  check('a grandchild below the chat is a member of its tree',
+    tree.tree !== null && tree.tree.members.some((member) => member.id === GRAND),
+    JSON.stringify(tree.tree));
+  check('the tree sums the streaming members into one total',
+    tree.tree !== null && typeof tree.tree.total === 'number' && tree.tree.total > 0,
+    JSON.stringify(tree.tree));
+  await grandDone;
 
   // --- disk: hashed ids, pairs, no plaintext session name ------------------------
   // Force a write: the recorder flushes at most every 15 s; wait past one interval.
@@ -318,7 +357,7 @@ try {
   const after = await request(`/timeline?sessionId=${ROOT}&window=30&until=${lastAt}`);
   check('after a restart the same window answers from disk',
     after.rates.filter((v) => v > 0).length >= 2
-      && after.lastAt !== null && Math.abs(after.lastAt - lastAt) <= 1_000,
+      && after.lastAt !== null && after.lastAt >= lastAt,
     JSON.stringify({ nonzero: after.rates.filter((v) => v > 0).length, want: lastAt, got: after.lastAt }));
   const childAfter = await request(`/timeline?sessionId=${CHILD}&window=30&until=${childSlice.lastAt + 15_000}`);
   check('the child\'s record reads back too', childAfter.rates.filter((v) => v > 0).length >= 1,
@@ -329,7 +368,7 @@ try {
   // hash of their ids, the way a second service would leave them), restart,
   // then record one more session: the oldest record must make room.
   await stopService();
-  const hashOf = (id) => createHash('sha256').update(id).digest('hex').slice(0, 16);
+  const hashOf = (id) => createHash('sha256').update(`gauge-timeline-v1\0${id}`).digest('hex').slice(0, 16);
   const nowSec = Math.floor(Date.now() / 1000);
   const foreign = {};
   for (let i = 1; i <= 50; i += 1) {

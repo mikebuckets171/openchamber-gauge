@@ -50,6 +50,7 @@ class El {
   }
   append(...nodes) { for (const node of nodes) this.children.push(node); }
   appendChild(node) { this.children.push(node); return node; }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
   insertBefore(node) { this.children.push(node); return node; }
   removeChild(node) { this.children = this.children.filter((c) => c !== node); return node; }
   setAttribute(key, value) { this.attrs[key] = String(value); if (key === 'class') this.className = String(value); }
@@ -500,14 +501,15 @@ for (const surface of SURFACES) {
     JSON.stringify(noCache.root()),
   );
 
-  // The glance layout: three lines, always drawn, a dash for a missing reading.
+  // The glance layout: four lines (Tree only shows when a tree works),
+  // always drawn, a dash for a missing reading.
   const plain = runGuest(surface.bundle, surface.url, { rate: { ...RATE, gauge: null, cache: null, lastTurn: null }, locale: 'en' });
   await settle();
   const plainLines = collectByClass(plain.rootEl, 'row');
-  check(`${surface.name}: three lines are always drawn`, plainLines.length === 3, `lines=${plainLines.length}`);
+  check(`${surface.name}: four lines are always drawn`, plainLines.length === 4, `lines=${plainLines.length}`);
   check(
     `${surface.name}: a missing reading is a dash on its line`,
-    plainLines.length === 3 && plainLines.every((line) => findByClass(line, 'v').textContent === '—'),
+    plainLines.length === 4 && plainLines.every((line) => findByClass(line, 'v').textContent === '—'),
     JSON.stringify(plainLines.map((line) => findByClass(line, 'v').textContent)),
   );
   check(
@@ -530,10 +532,12 @@ for (const surface of SURFACES) {
     const resizes = () => plain.posted.filter((message) => message && message.type === 'resize').map((message) => message.payload.height);
     const before = resizes().at(-1);
     hero.click();
-    check(`${surface.name}: a tap on the headline shows the three lines`, hero.getAttribute('aria-expanded') === 'true'
-      && plainLines.every((line) => String(line.hidden) === 'false'), JSON.stringify(plainLines.map((line) => line.hidden)));
+    check(`${surface.name}: a tap on the headline shows the lines, and the Tree line stays away with no tree`,
+      hero.getAttribute('aria-expanded') === 'true'
+        && plainLines.map((line) => String(line.hidden)).join(',') === 'false,true,false,false',
+      JSON.stringify(plainLines.map((line) => line.hidden)));
     check(`${surface.name}: the headline itself is a button`, hero.tagName === 'BUTTON' && hero.getAttribute('type') === 'button');
-    findByClass(plainLines[1], 'line').click();
+    findByClass(plainLines[2], 'line').click();
     hero.click();
     check(`${surface.name}: a second tap folds them away, and closes the open one`,
       hero.getAttribute('aria-expanded') === 'false' && plainLines.every((line) => String(line.hidden) === 'true' && !isOpen(line)),
@@ -653,7 +657,7 @@ for (const surface of SURFACES) {
     widthOf(findByClass(findByClass(busy.rootEl, 'rule'), 'fill')) === '40%',
     widthOf(findByClass(findByClass(busy.rootEl, 'rule'), 'fill')),
   );
-  check(`${surface.name}: a job adds no line`, collectByClass(busy.rootEl, 'row').length === 3);
+  check(`${surface.name}: a job adds no line`, collectByClass(busy.rootEl, 'row').length === 4);
   check(`${surface.name}: a running job draws its progress bar`, String(findByClass(busy.rootEl, 'rule').hidden) === 'false');
   // Amber memory is the one line that shows itself on a folded section.
   {
@@ -661,7 +665,7 @@ for (const surface of SURFACES) {
     check(
       `${surface.name}: amber memory shows its line on a folded section, and only it`,
       findByClass(busy.rootEl, 'hero').getAttribute('aria-expanded') === 'false'
-        && String(lines[0].hidden) === 'true' && String(lines[1].hidden) === 'true' && String(lines[2].hidden) === 'false',
+        && lines.every((line, i) => String(line.hidden) === (i === 3 ? 'false' : 'true')),
       JSON.stringify(lines.map((line) => line.hidden)),
     );
   }
@@ -1323,6 +1327,71 @@ for (const surface of SURFACES) {
     delayed.releasePoll();
     await settle();
     check(`${surface.name}: a late prompt poll cannot replay the bar after a writing push`, findByClass(delayed.rootEl, 'band').dataset.view === 'curve');
+  }
+
+  // 1.6: a subagent tree sums into the headline, and the Tree line says what
+  // the sum is made of. The service sends the total and each member's figure.
+  {
+    const now = Date.now();
+    const withTree = {
+      ...RATE, busy: true, toolActive: true, turn: { active: true, ttftMs: 800 },
+      running: { tps: 38.6, source: 'estimate', tokens: 1200, durationMs: 30_000 },
+      tree: { total: 96.4, members: [{ id: 'ses_c1', tps: 31.2, tokens: 820 }, { id: 'ses_c2', tps: 26.6, tokens: 1400 }] },
+      curve: [0, 60, 88, 96], curveAt: now, curveStart: now - 3750,
+    };
+    const guest = runGuest(surface.bundle, surface.url, { locale: 'en', rate: withTree, reduce: true });
+    await settle();
+    guest.push('rate', { session: SESSION, rate: withTree });
+    await settle();
+    findByClass(guest.rootEl, 'hero').click();
+    // The chat is waiting on its subagent call (a tool), yet the sum is live:
+    // the number is not greyed and the tool label does not claim the wait.
+    check(`${surface.name}: the headline sums the conversation while subagents write, and stays live`,
+      findByClass(guest.rootEl, 'value').textContent === '96.4'
+        && !findByClass(guest.rootEl, 'value').className.includes('stale')
+        && findByClass(guest.rootEl, 'state').textContent !== 'running tool',
+      `${findByClass(guest.rootEl, 'value').textContent} / ${findByClass(guest.rootEl, 'state').textContent}`);
+    const treeLine = findLine(guest.rootEl, 'Subagents');
+    check(`${surface.name}: a working tree gets its line, with the members' token total`,
+      treeLine !== null && !treeLine.hidden
+        && findByClass(treeLine, 'v').textContent === '2.2k',
+      treeLine ? `${treeLine.hidden} / ${findByClass(treeLine, 'v').textContent}` : 'no line');
+    findByClass(treeLine, 'line').click();
+    const rows = collectByClass(treeLine, 'sub').map((node) => node.textContent);
+    check(`${surface.name}: the line splits the tree into each member's own speed and tokens`,
+      rows.length === 2 && rows[0].includes('31.2') && rows[0].includes('820')
+        && rows[1].includes('26.6') && rows[1].includes('1.4k'), JSON.stringify(rows));
+    guest.push('rate', { session: SESSION, rate: { ...withTree, tree: null, toolActive: false } });
+    await settle();
+    check(`${surface.name}: no subagent working takes the line away and the step carries the headline again`,
+      treeLine.hidden === true
+        && findByClass(guest.rootEl, 'value').textContent === '38.6'
+        && !findByClass(guest.rootEl, 'value').className.includes('stale'),
+      `${treeLine.hidden} / ${findByClass(guest.rootEl, 'value').textContent}`);
+  }
+
+  // A subagent with no speed yet (a cloud model mid-step) still says it is
+  // working: its tokens reach the Subagents line, and the headline keeps the
+  // chat's own figure rather than a sum that does not exist yet.
+  {
+    const now = Date.now();
+    const quiet = {
+      ...RATE, busy: true, turn: { active: true, ttftMs: 800 },
+      running: { tps: 38.6, source: 'estimate', tokens: 1200, durationMs: 30_000 },
+      tree: { total: null, members: [{ id: 'ses_c3', tps: null, tokens: 300 }] },
+      curve: [0, 60, 88, 96], curveAt: now, curveStart: now - 3750,
+    };
+    const guest = runGuest(surface.bundle, surface.url, { locale: 'en', rate: quiet, reduce: true });
+    await settle();
+    guest.push('rate', { session: SESSION, rate: quiet });
+    await settle();
+    findByClass(guest.rootEl, 'hero').click();
+    const treeLine = findLine(guest.rootEl, 'Subagents');
+    check(`${surface.name}: a subagent with no speed yet shows its tokens, and the headline stays the chat's`,
+      treeLine !== null && treeLine.hidden === false
+        && findByClass(treeLine, 'v').textContent === '300'
+        && findByClass(guest.rootEl, 'value').textContent === '38.6',
+      `${treeLine?.hidden} / ${findByClass(guest.rootEl, 'value').textContent}`);
   }
 
   // English is the page's own language until the host says otherwise.

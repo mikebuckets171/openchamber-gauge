@@ -134,6 +134,16 @@ Object.assign(CASES, {
     gauge: CASES.idle.gauge,
     timeline: REPLAY_SLICE,
   }),
+  // The chat waits on its subagent call while two subagents write: the sum is
+  // the headline, live, and the Subagents line says what it is made of.
+  subagents: base({
+    busy: true, toolActive: true, live: { tps: 0 },
+    running: { tps: 38.6, source: 'engine', tokens: 1200, durationMs: 30_000 },
+    turn: { active: true, ttftMs: 2400 }, lastTurn: null,
+    curve: CURVE, cache: LOCAL_CACHE,
+    tree: { total: 96.4, members: [{ id: 'ses_c1', tps: 31.2, tokens: 820 }, { id: 'ses_c2', tps: 26.6, tokens: 1400 }] },
+    gauge: { mac: mac('warning', 44.8, 1.5), prompt: null, render: null, model: MODEL, chatModel: CHAT },
+  }),
   wide: base({
     curve: ZEROS,
     lastTurn: { ...LAST_TURN, endedAt: END, lastStep: { tps: 41, source: 'engine' } },
@@ -239,6 +249,8 @@ const checks = page('Gauge mounted', `
 <div class="grid">${panel('idle', 'folded', { width: 360, touch: true })}${panel('idle', 'opened', { width: 360, touch: true, unfold: true })}</div>
 <h2>the kept windows</h2>
 <div class="grid">${panel('idle', 'settled: the clock rests at zero', { width: 300 })}${panel('replay', 'replay: opened 21 minutes after the chat ended', { width: 300 })}${panel('wide', 'the same chat over one hour', { width: 300, cycle: 2 })}${panel('idle', 'the clock row on a phone', { width: 360, touch: true })}</div>
+<h2>subagents working</h2>
+<div class="grid">${panel('subagents', 'two subagents writing, headline summed', { width: 300, unfold: true })}${panel('subagents', 'Subagents tapped', { width: 300, open: 'Subagents' })}</div>
 <h2>470 px wide</h2>
 <div class="grid">${panel('reading', 'a llama.cpp engine reading the prompt', { width: 470 })}${panel('compacting', 'a prompt being compacted', { width: 470 })}${panel('offmac', 'a machine with no memory reading', { width: 470 })}</div>
 <h2>the refusals</h2>

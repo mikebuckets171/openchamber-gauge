@@ -156,7 +156,7 @@ type ConnectionState = 'idle' | 'connecting' | 'live' | 'error';
 type ErrorKind = 'network' | 'http' | 'closed' | 'access';
 
 /** One streamed fragment, and what the headline said when it arrived (0 when it said nothing). */
-type Sample = { at: number; chars: number; kind: 'text' | 'reasoning' | 'tool' | 'prefill'; tps: number };
+type Sample = { at: number; chars: number; kind: 'text' | 'reasoning' | 'tool' | 'prefill' | 'tree'; tps: number };
 
 type WatchConfig = {
   sessionId: string | null;
@@ -774,6 +774,19 @@ const watched = new Set<string>();
  */
 const sessionParents = new Map<string, string>();
 /**
+ * How many parent links are kept. A long-running service sees every subagent
+ * it ever streamed, and the tree reads these links on every streamed delta:
+ * the oldest go first, and a live tree is always recent.
+ */
+const SESSION_PARENTS_CAP = 4_096;
+const capSessionParents = (): void => {
+  while (sessionParents.size > SESSION_PARENTS_CAP) {
+    const oldest = sessionParents.keys().next();
+    if (oldest.done) break;
+    sessionParents.delete(oldest.value);
+  }
+};
+/**
  * Conversations counted in the background, without a page watching them.
  *
  * `contributes.sessionEvents` wakes the service at the start of every turn,
@@ -910,8 +923,8 @@ const enterSession = (sessionId: string): void => {
   loadState(trackSession(sessionId));
 };
 
-/** Copy the register back into the record it was loaded from. */
-const leaveSession = (): void => {
+/** Copy the register back into the record it was loaded from; the session stays loaded. */
+const saveRegisters = (): void => {
   if (!inSession) return;
   const state = activeSession;
   state.currentModel = currentModel;
@@ -943,6 +956,12 @@ const leaveSession = (): void => {
   state.cache = cache;
   state.pendingPermissions = pendingPermissions;
   state.pendingQuestions = pendingQuestions;
+};
+
+/** Copy the register back into the record it was loaded from, and let go of it. */
+const leaveSession = (): void => {
+  if (!inSession) return;
+  saveRegisters();
   inSession = false;
   activeSessionId = null;
 };
@@ -1197,7 +1216,7 @@ const timelines = new Map<string, Timeline>();
 type TimelineMemory = { first?: number; last: number; r: [number, number][] };
 
 /** 64 bits of the id's hash: collision-free in practice, and the file never names a session. */
-const timelineKey = (sessionId: string): string => createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+const timelineKey = (sessionId: string): string => createHash('sha256').update(`gauge-timeline-v1\0${sessionId}`).digest('hex').slice(0, 16);
 
 /** The timeline file beside the state file, same override and fallback rules. */
 const timelinePaths = (): string[] => {
@@ -1334,7 +1353,11 @@ const writeTimelines = (): void => {
     try {
       // Same overlay as the state file: two services sharing a workspace each
       // keep their own records instead of taking turns overwriting the file.
-      const foreign = Object.entries(readTimelineFile(file)).filter(([hash]) => own[hash] === undefined);
+      // Foreign records past the hour are dead weight: they are not kept.
+      const floor = Date.now() - TIMELINE_SPAN_MS;
+      const foreign = Object.entries(readTimelineFile(file)).filter(
+        ([hash, memory]) => own[hash] === undefined && memory.last * 1000 >= floor,
+      );
       const sessions: Record<string, unknown> = { ...own };
       for (const [hash, memory] of foreign.slice(0, Math.max(0, TIMELINE_FILE_CAP - Object.keys(own).length))) {
         sessions[hash] = memory;
@@ -1412,17 +1435,20 @@ const timelineSlice = (
 /** A reading stretched over more than this is stale, not a prompt being read. */
 const PREFILL_MAX_MS = 3_000;
 
-type PrefillTrack = { processed: number; timeMs: number; at: number };
+type PrefillTrack = { total: number; processed: number; timeMs: number; at: number };
 
 /**
  * Stamp one progress frame into the session mirrored right now: the processed
  * delta over the engine's own reading-time delta is that stretch's rate.
  * The same reading fed to `noteRead` for receipts; this is the picture side.
  */
-const recordPrefillEntry = (state: SessionState, entry: { kind: string; processed: number; timeMs: number; observedAt: number }): void => {
+const recordPrefillEntry = (state: SessionState, entry: { kind: string; total: number; processed: number; timeMs: number; observedAt: number }): void => {
   const track = state.prefills.get(entry.kind);
-  if (!track) {
-    state.prefills.set(entry.kind, { processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+  // A new prompt starts its counters over: its first frame becomes the base,
+  // and no rate spans the reset. Without this a smaller second prompt in the
+  // same chat would never clear the first one's maximum.
+  if (!track || entry.processed < track.processed || entry.timeMs < track.timeMs || entry.total !== track.total) {
+    state.prefills.set(entry.kind, { total: entry.total, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
     return;
   }
   if (entry.observedAt > track.at) {
@@ -1440,14 +1466,14 @@ const recordPrefillEntry = (state: SessionState, entry: { kind: string; processe
         if (state.samples.length > SAMPLE_LIMIT) state.samples.splice(0, state.samples.length - SAMPLE_LIMIT);
       }
     }
+    track.processed = entry.processed;
+    track.timeMs = entry.timeMs;
     track.at = entry.observedAt;
   }
-  track.processed = Math.max(track.processed, entry.processed);
-  track.timeMs = Math.max(track.timeMs, entry.timeMs);
 };
 
 /** Whether progress files are worth reading: some session we know about is mid-turn. */
-const anyBusyForPrefill = (now: number): boolean => {
+const anyBusyForPrefill = (): boolean => {
   for (const state of sessionStates.values()) {
     if (state.busy) return true;
   }
@@ -1455,13 +1481,12 @@ const anyBusyForPrefill = (now: number): boolean => {
     const state = sessionStates.get(id);
     if (state?.busy) return true;
   }
-  void now;
   return false;
 };
 
 /** Stamp readings for every busy session we track: the same claim a page's reading spends. */
 const claimPrefills = (now: number): void => {
-  if (!anyBusyForPrefill(now)) return;
+  if (!anyBusyForPrefill()) return;
   const byKey = new Map<string, SessionState>();
   for (const state of sessionStates.values()) {
     if (!state.busy) continue;
@@ -1483,6 +1508,98 @@ const claimPrefills = (now: number): void => {
     const { sessionKey: _ignored, ...reading } = entry;
     recordPrefillEntry(state, reading);
   }
+};
+
+// --- the subagent tree ----------------------------------------------------------
+//
+// A turn that spawns subagents writes on several sessions at once. The
+// headline says the whole conversation's speed: the sum of every member that
+// has a figure — the chat itself and the subagents below it. The root's curve
+// and kept timeline fold the same sum (stamped from whichever member wrote
+// last, the way a single-session curve already stamps its bucket), and the
+// reading carries the split so the Tree line can show each member's own
+// figure. A subagent's own session keeps its own numbers either way.
+
+type TreeMember = { id: string; tps: number | null; tokens: number };
+type TreeReading = { total: number | null; members: TreeMember[] };
+
+/** Every session below `rootId`, at any depth: a subagent's own subagents are part of the tree too. */
+const treeDescendants = (rootId: string): string[] => {
+  const out: string[] = [];
+  for (const child of sessionParents.keys()) {
+    let cursor = sessionParents.get(child);
+    // Depth-bounded, so a parent link that loops back cannot hang a read.
+    for (let depth = 0; cursor && depth < 32; depth += 1) {
+      if (cursor === rootId) {
+        out.push(child);
+        break;
+      }
+      cursor = sessionParents.get(cursor);
+    }
+  }
+  return out;
+};
+
+/**
+ * Whether a session is writing right now: busy, with no tool call or answer it
+ * is waiting on. A chat waiting on its subagent call is not itself waiting, so
+ * its subagents still count.
+ */
+const streamingNow = (state: SessionState): boolean => (
+  state.busy
+  && state.activeToolIds.size === 0
+  && state.pendingPermissions.size === 0
+  && state.pendingQuestions.size === 0
+);
+
+
+
+/**
+ * Where the tree stands for `rootId` now.
+ *
+ * `total` is the speed of everything writing right now: the chat itself while
+ * it writes, and every subagent below it, at any depth, that has a speed of its
+ * own. It is null until a subagent has one, so a lone chat reads as it always
+ * did. `members` is every busy session below the root, so the Tree line can
+ * show their tokens while they run, even before a speed is known.
+ */
+const treeReading = (rootId: string, now: number): TreeReading | null => {
+  // The register may be the record being read: bring the record up to date first.
+  saveRegisters();
+  const rootState = sessionStates.get(rootId);
+  if (!rootState) return null;
+  const members: TreeMember[] = [];
+  let below = 0;
+  let belowFigures = 0;
+  for (const id of treeDescendants(rootId)) {
+    const state = sessionStates.get(id);
+    if (!state || !state.busy) continue;
+    const figure = streamingNow(state) ? headlineFor(state, now) : null;
+    const tokens = turnTokensFor(state);
+    if (!figure && tokens === 0) continue;
+    members.push({ id, tps: figure ? figure.tps : null, tokens });
+    if (figure) {
+      below += figure.tps;
+      belowFigures += 1;
+    }
+  }
+  if (members.length === 0) return null;
+  // The chat's own speed joins the sum only while the chat itself is writing.
+  const own = streamingNow(rootState) ? headlineFor(rootState, now) : null;
+  const total = belowFigures > 0 ? below + (own?.tps ?? 0) : null;
+  return { total, members };
+};
+
+/** A session's tokens so far in its current turn: settled counts plus what has streamed. */
+const turnTokensFor = (state: SessionState): number => {
+  let tokens = 0;
+  for (const id of state.turnStepOrder) {
+    const step = state.steps.get(id);
+    if (!step) continue;
+    if (step.settled || step.endAt !== null) tokens += step.output + step.reasoning;
+    else if (step.chars > 0) tokens += estimateTokens(step.chars);
+  }
+  return tokens;
 };
 
 const turnTtftMs = (): number | null => (
@@ -1837,9 +1954,10 @@ const openStepEstimate = (step: StepRecord): StepFigure | null => {
  * be told, else the last step of this turn that has a speed. Null before any
  * step of the turn has one; the page then keeps the last reply's number.
  */
-const headlineFigure = (now: number): StepFigure | null => {
-  for (let i = turnStepOrder.length - 1; i >= 0; i -= 1) {
-    const step = steps.get(turnStepOrder[i]);
+/** One session's own headline figure, read straight from its record. */
+const headlineFor = (state: SessionState, now: number): StepFigure | null => {
+  for (let i = state.turnStepOrder.length - 1; i >= 0; i -= 1) {
+    const step = state.steps.get(state.turnStepOrder[i]);
     if (!step) continue;
     // A step whose reply is over reads its engine's figure while its tools run.
     const figure = step.endAt === null && !step.engine ? openStepEstimate(step) : stepFigure(step, now);
@@ -1847,6 +1965,8 @@ const headlineFigure = (now: number): StepFigure | null => {
   }
   return null;
 };
+
+const headlineFigure = (now: number): StepFigure | null => headlineFor(activeSession, now);
 
 /** The turn's speeds: every step that has one, the reply's average over them, and the last. */
 const turnFigures = (now: number): { average: StepFigure; last: StepFigure } | null => {
@@ -2051,6 +2171,24 @@ const recordChars = (messageID: string, partID: string, kind: Sample['kind'], ch
   // The same history kept: this second's rate goes on the session's timeline,
   // which is what the 5-minute, 60-minute and replay windows draw from.
   recordTimeline(activeSessionId, now, sample.tps);
+  // Tree fold: below a watched conversation, the headline says the tree's
+  // sum, so the root's curve and record stamp that sum — from any member's
+  // writing, the way a single-session stamp comes from its own.
+  if (activeSessionId) {
+    const roots = watchedRootsFor(activeSessionId);
+    if (roots.length > 0) {
+      const rootId = roots[0] as string;
+      const total = treeReading(rootId, now)?.total ?? null;
+      if (total !== null) {
+        const rootState = rootId === activeSessionId ? activeSession : sessionStates.get(rootId);
+        if (rootState) {
+          rootState.samples.push({ at: now, chars: 0, kind: 'tree', tps: total });
+          if (rootState.samples.length > SAMPLE_LIMIT) rootState.samples.splice(0, rootState.samples.length - SAMPLE_LIMIT);
+          recordTimeline(rootId, now, total);
+        }
+      }
+    }
+  }
 };
 
 /**
@@ -2894,15 +3032,16 @@ const computeCurve = (now: number): { values: number[]; startAt: number; stepMs:
   pruneSamples(oldest);
   const buckets = new Array<number>(CURVE_BUCKETS).fill(0);
   const said = new Array<number>(CURVE_BUCKETS).fill(0);
-  const read = new Array<boolean>(CURVE_BUCKETS).fill(false);
+  const marked = new Array<boolean>(CURVE_BUCKETS).fill(false);
   for (const sample of samples) {
     if (sample.at < oldest || sample.at >= newest) continue;
     // Every sample before the newest edge falls inside the 24 buckets above;
     // the clamp only guards the index against rounding.
     const b = Math.min(CURVE_BUCKETS - 1, Math.floor((sample.at - oldest) / width));
     buckets[b] += sample.chars;
-    // A prompt-reading sample holds no words: it marks its bucket on its own.
-    if (sample.kind === 'prefill') read[b] = true;
+    // A prompt-reading or tree-fold sample carries no words of its own: it
+    // marks its bucket on its own.
+    if (sample.kind === 'prefill' || sample.kind === 'tree') marked[b] = true;
     if (sample.tps > 0) said[b] = sample.tps;
   }
   const values: number[] = [];
@@ -2912,7 +3051,7 @@ const computeCurve = (now: number): { values: number[]; startAt: number; stepMs:
     // rate of what a bucket held was the old fallback, and on a new chat's
     // first burst it drew a spike the number never showed, which then flattened
     // every point after it.
-    values.push(buckets[b] === 0 && !read[b] ? 0 : said[b]);
+    values.push(buckets[b] === 0 && !marked[b] ? 0 : said[b]);
   }
   return { values, startAt: oldest, stepMs: width };
 };
@@ -2995,6 +3134,7 @@ const claimInBackground = (now: number): void => {
 const pushTick = (): void => {
   const now = Date.now();
   claimInBackground(now);
+  capSessionParents();
   for (const [key, until] of leases) {
     if (until <= now) {
       leases.delete(key);
@@ -3153,6 +3293,9 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
       // The speed of the step writing now, or the last one of this turn that
       // has one: what the headline shows while the turn runs.
       running: busy || turnStepOrder.length > 0 ? headlineFigure(now) : null,
+      // The whole watched conversation's speed and its split, while a subagent
+      // tree is working: the headline sums it, the Tree line shows the split.
+      tree: requested ? treeReading(requested, now) : null,
       // The buckets' own clock travels with them: without it a guest can
       // only place them on an index axis, which is what made the curve
       // deform instead of slide. `curveAt` is the window's right edge.

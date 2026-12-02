@@ -1147,6 +1147,15 @@ var clearTurn = () => {
 var sessionStates = new Map;
 var watched = new Set;
 var sessionParents = new Map;
+var SESSION_PARENTS_CAP = 4096;
+var capSessionParents = () => {
+  while (sessionParents.size > SESSION_PARENTS_CAP) {
+    const oldest = sessionParents.keys().next();
+    if (oldest.done)
+      break;
+    sessionParents.delete(oldest.value);
+  }
+};
 var BACKGROUND_ROOT_CAP = 8;
 var activeRoots = new Map;
 var lookedUp = new Set;
@@ -1258,7 +1267,7 @@ var enterSession = (sessionId) => {
     throw new Error("enterSession called while already inside a session");
   loadState(trackSession(sessionId));
 };
-var leaveSession = () => {
+var saveRegisters = () => {
   if (!inSession)
     return;
   const state = activeSession;
@@ -1291,6 +1300,11 @@ var leaveSession = () => {
   state.cache = cache;
   state.pendingPermissions = pendingPermissions;
   state.pendingQuestions = pendingQuestions;
+};
+var leaveSession = () => {
+  if (!inSession)
+    return;
+  saveRegisters();
   inSession = false;
   activeSessionId = null;
 };
@@ -1447,7 +1461,7 @@ var TIMELINE_FILE_CAP = TIMELINE_SESSIONS_CAP * 2;
 var TIMELINE_WRITE_MS = 15000;
 var TIMELINE_VERSION = 1;
 var timelines = new Map;
-var timelineKey = (sessionId) => createHash2("sha256").update(sessionId).digest("hex").slice(0, 16);
+var timelineKey = (sessionId) => createHash2("sha256").update(`gauge-timeline-v1\x00${sessionId}`).digest("hex").slice(0, 16);
 var timelinePaths = () => {
   const override = process.env.OPENCHAMBER_GAUGE_STATE;
   if (override)
@@ -1588,7 +1602,8 @@ var writeTimelines = () => {
   }
   for (const file of timelinePaths()) {
     try {
-      const foreign = Object.entries(readTimelineFile(file)).filter(([hash]) => own[hash] === undefined);
+      const floor = Date.now() - TIMELINE_SPAN_MS;
+      const foreign = Object.entries(readTimelineFile(file)).filter(([hash, memory]) => own[hash] === undefined && memory.last * 1000 >= floor);
       const sessions = { ...own };
       for (const [hash, memory] of foreign.slice(0, Math.max(0, TIMELINE_FILE_CAP - Object.keys(own).length))) {
         sessions[hash] = memory;
@@ -1643,8 +1658,8 @@ var timelineSlice = (sessionId, buckets, until) => {
 var PREFILL_MAX_MS = 3000;
 var recordPrefillEntry = (state, entry) => {
   const track = state.prefills.get(entry.kind);
-  if (!track) {
-    state.prefills.set(entry.kind, { processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+  if (!track || entry.processed < track.processed || entry.timeMs < track.timeMs || entry.total !== track.total) {
+    state.prefills.set(entry.kind, { total: entry.total, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
     return;
   }
   if (entry.observedAt > track.at) {
@@ -1659,12 +1674,12 @@ var recordPrefillEntry = (state, entry) => {
           state.samples.splice(0, state.samples.length - SAMPLE_LIMIT);
       }
     }
+    track.processed = entry.processed;
+    track.timeMs = entry.timeMs;
     track.at = entry.observedAt;
   }
-  track.processed = Math.max(track.processed, entry.processed);
-  track.timeMs = Math.max(track.timeMs, entry.timeMs);
 };
-var anyBusyForPrefill = (now) => {
+var anyBusyForPrefill = () => {
   for (const state of sessionStates.values()) {
     if (state.busy)
       return true;
@@ -1677,7 +1692,7 @@ var anyBusyForPrefill = (now) => {
   return false;
 };
 var claimPrefills = (now) => {
-  if (!anyBusyForPrefill(now))
+  if (!anyBusyForPrefill())
     return;
   const byKey = new Map;
   for (const state of sessionStates.values()) {
@@ -1706,6 +1721,62 @@ var claimPrefills = (now) => {
     const { sessionKey: _ignored, ...reading } = entry;
     recordPrefillEntry(state, reading);
   }
+};
+var treeDescendants = (rootId) => {
+  const out = [];
+  for (const child of sessionParents.keys()) {
+    let cursor = sessionParents.get(child);
+    for (let depth = 0;cursor && depth < 32; depth += 1) {
+      if (cursor === rootId) {
+        out.push(child);
+        break;
+      }
+      cursor = sessionParents.get(cursor);
+    }
+  }
+  return out;
+};
+var streamingNow = (state) => state.busy && state.activeToolIds.size === 0 && state.pendingPermissions.size === 0 && state.pendingQuestions.size === 0;
+var treeReading = (rootId, now) => {
+  saveRegisters();
+  const rootState = sessionStates.get(rootId);
+  if (!rootState)
+    return null;
+  const members = [];
+  let below = 0;
+  let belowFigures = 0;
+  for (const id of treeDescendants(rootId)) {
+    const state = sessionStates.get(id);
+    if (!state || !state.busy)
+      continue;
+    const figure = streamingNow(state) ? headlineFor(state, now) : null;
+    const tokens = turnTokensFor(state);
+    if (!figure && tokens === 0)
+      continue;
+    members.push({ id, tps: figure ? figure.tps : null, tokens });
+    if (figure) {
+      below += figure.tps;
+      belowFigures += 1;
+    }
+  }
+  if (members.length === 0)
+    return null;
+  const own = streamingNow(rootState) ? headlineFor(rootState, now) : null;
+  const total = belowFigures > 0 ? below + (own?.tps ?? 0) : null;
+  return { total, members };
+};
+var turnTokensFor = (state) => {
+  let tokens = 0;
+  for (const id of state.turnStepOrder) {
+    const step = state.steps.get(id);
+    if (!step)
+      continue;
+    if (step.settled || step.endAt !== null)
+      tokens += step.output + step.reasoning;
+    else if (step.chars > 0)
+      tokens += estimateTokens(step.chars);
+  }
+  return tokens;
 };
 var turnTtftMs = () => turnExecAt !== null && turnStartedAt !== null ? Math.max(0, turnStartedAt - turnExecAt) : null;
 var liveTtftMs = () => {
@@ -1946,9 +2017,9 @@ var openStepEstimate = (step) => {
   const tps = plausibleRate(tokens, span);
   return tps === null ? null : { tps, tokens, source: "estimate" };
 };
-var headlineFigure = (now) => {
-  for (let i = turnStepOrder.length - 1;i >= 0; i -= 1) {
-    const step = steps2.get(turnStepOrder[i]);
+var headlineFor = (state, now) => {
+  for (let i = state.turnStepOrder.length - 1;i >= 0; i -= 1) {
+    const step = state.steps.get(state.turnStepOrder[i]);
     if (!step)
       continue;
     const figure = step.endAt === null && !step.engine ? openStepEstimate(step) : stepFigure(step, now);
@@ -1957,6 +2028,7 @@ var headlineFigure = (now) => {
   }
   return null;
 };
+var headlineFigure = (now) => headlineFor(activeSession, now);
 var turnFigures = (now) => {
   let tokens = 0;
   let ms = 0;
@@ -2124,6 +2196,22 @@ var recordChars = (messageID, partID, kind, chars, now) => {
   }
   sample.tps = headlineFigure(now)?.tps ?? lastTurn?.lastStep?.tps ?? lastTurn?.tokensPerSecond ?? 0;
   recordTimeline(activeSessionId, now, sample.tps);
+  if (activeSessionId) {
+    const roots = watchedRootsFor(activeSessionId);
+    if (roots.length > 0) {
+      const rootId = roots[0];
+      const total = treeReading(rootId, now)?.total ?? null;
+      if (total !== null) {
+        const rootState = rootId === activeSessionId ? activeSession : sessionStates.get(rootId);
+        if (rootState) {
+          rootState.samples.push({ at: now, chars: 0, kind: "tree", tps: total });
+          if (rootState.samples.length > SAMPLE_LIMIT)
+            rootState.samples.splice(0, rootState.samples.length - SAMPLE_LIMIT);
+          recordTimeline(rootId, now, total);
+        }
+      }
+    }
+  }
 };
 var isWatchedSession = (sessionID) => typeof sessionID === "string" && activeSessionId !== null && sessionID === activeSessionId;
 var readString = (value) => typeof value === "string" ? value : "";
@@ -2813,20 +2901,20 @@ var computeCurve = (now) => {
   pruneSamples(oldest);
   const buckets = new Array(CURVE_BUCKETS).fill(0);
   const said = new Array(CURVE_BUCKETS).fill(0);
-  const read = new Array(CURVE_BUCKETS).fill(false);
+  const marked = new Array(CURVE_BUCKETS).fill(false);
   for (const sample of samples) {
     if (sample.at < oldest || sample.at >= newest)
       continue;
     const b = Math.min(CURVE_BUCKETS - 1, Math.floor((sample.at - oldest) / width));
     buckets[b] += sample.chars;
-    if (sample.kind === "prefill")
-      read[b] = true;
+    if (sample.kind === "prefill" || sample.kind === "tree")
+      marked[b] = true;
     if (sample.tps > 0)
       said[b] = sample.tps;
   }
   const values = [];
   for (let b = 0;b < CURVE_BUCKETS; b += 1) {
-    values.push(buckets[b] === 0 && !read[b] ? 0 : said[b]);
+    values.push(buckets[b] === 0 && !marked[b] ? 0 : said[b]);
   }
   return { values, startAt: oldest, stepMs: width };
 };
@@ -2874,6 +2962,7 @@ var claimInBackground = (now) => {
 var pushTick = () => {
   const now = Date.now();
   claimInBackground(now);
+  capSessionParents();
   for (const [key, until] of leases) {
     if (until <= now) {
       leases.delete(key);
@@ -3015,6 +3104,7 @@ var rateBody = (requested, now) => {
       toolActive: toolActive(),
       live: { tps: computeLive(now) },
       running: busy || turnStepOrder.length > 0 ? headlineFigure(now) : null,
+      tree: requested ? treeReading(requested, now) : null,
       curve: curve.values,
       curveStart: curve.startAt,
       curveStep: curve.stepMs,

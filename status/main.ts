@@ -117,6 +117,13 @@ type RateResponse = {
   lastTurn: TurnResult | null;
   /** Conversation-wide cache accounting; null until a step settles. */
   cache?: CacheInfo | null;
+  /**
+   * The conversation's subagent tree while anything below the chat is busy:
+   * the headline shows `total` once a subagent has a speed of its own (null
+   * until then), and the Tree line shows each member's speed and tokens.
+   * Absent from an older service; null when nothing below the chat is busy.
+   */
+  tree?: { total: number | null; members: Array<{ id: string; tps: number | null; tokens: number }> } | null;
   /** Gauge's own readings; absent from an older service. */
   gauge?: GaugeWire;
 };
@@ -181,6 +188,8 @@ const COPY = {
     clockAria: '生成速度时间轴，点按切换窗口',
     step: '单步',
     total: '累计',
+    tree: '子代理',
+    subagent: '子代理',
     engineHolds: '引擎载有',
     thisModel: '当前模型',
     ago: '前',
@@ -230,6 +239,8 @@ const COPY = {
     clockAria: 'Generation clock. Tap to change the window',
     step: 'step',
     total: 'total',
+    tree: 'Subagents',
+    subagent: 'subagent',
     engineHolds: 'Engine holds',
     thisModel: 'this model',
     ago: 'ago',
@@ -314,7 +325,7 @@ let windowSec = 30;
 /** 'live' pins the drawn window to now; 'replay' hangs it on a finished session's last activity. */
 let clockMode: 'live' | 'replay' = 'live';
 /** The kept history for this session and window, as last fetched. */
-let clockTimeline: { slice: TimelineSlice; windowSec: number; lastAt: number | null; fetchedAt: number } | null = null;
+let clockTimeline: { slice: TimelineSlice; windowSec: number; lastAt: number | null; fetchedAt: number; sessionId: string | null } | null = null;
 /** Invalidates in-flight `/timeline` answers when the session or window changes. */
 let clockRevision = 0;
 const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -497,7 +508,14 @@ const itemSwap = makeItem(true);
 const itemPressure = makeItem();
 lineMemory.detail.append(memoryMeters.root, itemTotal.root, itemSwap.root, itemPressure.root);
 
-rows.append(lineReply.root, lineModel.root, lineMemory.root);
+// Subagent tree: how many are writing and their combined speed. Behind it,
+// each member's own rate and tokens. Not a roster of what they are doing —
+// the panel itself already shows each subagent and its current step.
+const lineTree = makeLine('tree');
+const treeList = el('div', 'tree-list');
+lineTree.detail.append(treeList);
+
+rows.append(lineReply.root, lineTree.root, lineModel.root, lineMemory.root);
 
 /** Whether the three lines show. Nothing remembers it: every mount starts folded. */
 let unfolded = false;
@@ -505,11 +523,18 @@ let unfolded = false;
 let memoryKnown = true;
 /** Amber or red memory is the one line that shows itself on a folded section. */
 let memoryAlarm = false;
+/** Whether a subagent tree is working at all; a line for nothing would just be clutter. */
+let treeQuiet = true;
 
 const applyFold = (): void => {
   hero.setAttribute('aria-expanded', unfolded ? 'true' : 'false');
-  const next = [!unfolded, !unfolded, !memoryKnown || !(unfolded || memoryAlarm)];
-  [lineReply, lineModel, lineMemory].forEach((line, i) => {
+  const next = [
+    !unfolded,
+    !unfolded || treeQuiet,
+    !unfolded,
+    !memoryKnown || !(unfolded || memoryAlarm),
+  ];
+  [lineReply, lineTree, lineModel, lineMemory].forEach((line, i) => {
     if (line.root.hidden === next[i]) return;
     line.root.hidden = next[i];
   });
@@ -553,6 +578,15 @@ const formatSecs = (ms: number | null): string => {
 const formatGb = (bytes: number | null | undefined): string => {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
   return `${(bytes / 1024 ** 3).toFixed(1)}`;
+};
+
+/** A token count reads as a size, not as a digit run: 940, 1.2k, 34k, 1.2M. */
+const compactTokens = (n: number): string => {
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n < 1_000) return `${Math.round(n)}`;
+  if (n < 100_000) return `${(n / 1_000).toFixed(1)}k`;
+  if (n < 1_000_000) return `${Math.round(n / 1_000)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
 };
 
 const barWidth = (value: number | null | undefined): string => (
@@ -615,7 +649,8 @@ const clockFrameFor = (rate: RateResponse | null): { frame: SparkFrame; timeline
     return { frame: sparkFrameFrom(rate), timeline: false };
   }
   const kept = clockTimeline;
-  if (!kept || kept.windowSec !== windowSec) return null;
+  // A record kept for another session is never drawn under this one.
+  if (!kept || kept.windowSec !== windowSec || kept.sessionId !== (session?.id ?? null)) return null;
   if (flatFrame(kept.slice.rates)) return null;
   return { frame: aggregateSlice(kept.slice), timeline: true };
 };
@@ -629,7 +664,7 @@ const clockFrameFor = (rate: RateResponse | null): { frame: SparkFrame; timeline
 const restingCandidate = (rate: RateResponse | null): boolean => (
   !!rate
   && rate.sessionId !== null
-  && (rate.lastTurn !== null || clockTimeline !== null)
+  && (rate.lastTurn !== null || (clockTimeline !== null && clockTimeline.sessionId === (session?.id ?? null)))
 );
 
 /**
@@ -664,7 +699,12 @@ const requestTimeline = async (sessionId: string, windowAt: number, until: numbe
  * plus a short tail so the decay to zero is inside the axis, instead of
  * showing the flat nothing the reader already sees elsewhere.
  */
-const loadClock = async (): Promise<void> => {
+/**
+ * Load the clock for the current session and window. Only a choice of session
+ * or window (`decide`) can turn a live clock into a replay: a page that stays
+ * open keeps its live clock, however long the session has been quiet.
+ */
+const loadClock = async (decide = true): Promise<void> => {
   const wanted = session?.id ?? null;
   const windowAt = windowSec;
   const revision = ++clockRevision;
@@ -679,7 +719,7 @@ const loadClock = async (): Promise<void> => {
   const now = Date.now();
   const lastAt = first?.lastAt ?? null;
   const idle = !lastRate || (!lastRate.busy && !lastRate.toolActive && !lastRate.turn.active);
-  const replay = !!lastAt && idle && now - lastAt > windowAt * 1000 && now - lastAt <= REPLAY_MAX_AGE_MS;
+  const replay = decide && !!lastAt && idle && now - lastAt > windowAt * 1000 && now - lastAt <= REPLAY_MAX_AGE_MS;
   clockMode = replay ? 'replay' : 'live';
   let slice = first;
   if (replay && lastAt !== null) {
@@ -688,7 +728,7 @@ const loadClock = async (): Promise<void> => {
     if (revision !== clockRevision || stopped || wanted !== (session?.id ?? null)) return;
   }
   clockTimeline = slice && slice.rates.length > 0
-    ? { slice, windowSec: windowAt, lastAt, fetchedAt: Date.now() }
+    ? { slice, windowSec: windowAt, lastAt, fetchedAt: Date.now(), sessionId: wanted }
     : null;
   if (clockTimeline === null || clockTimeline.lastAt === null) clockMode = 'live';
   if (revision === clockRevision && (lastRate || lastNotice)) render(lastRate, lastNotice);
@@ -841,6 +881,15 @@ const fitHeight = (): void => {
     void host.setHeight(h).catch(() => undefined);
   }
 };
+
+// A line that slides open or shut reads its start height until the slide has
+// landed. A fit taken at the tap is therefore short by the lines still
+// opening, and nothing refits the frame until the next reading. Each slide
+// that lands fits the frame again.
+root.addEventListener('transitionend', (event: Event) => {
+  const { propertyName } = event as TransitionEvent;
+  if (propertyName === 'height' || propertyName === 'grid-template-rows') fitHeight();
+});
 
 const fadeIn = (node: HTMLElement): Animation | undefined =>
   canAnimate() ? node.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: OPEN_MS, easing: 'ease-out' }) : undefined;
@@ -1018,6 +1067,45 @@ const paintReply = (rate: RateResponse | null): void => {
 };
 
 /**
+ * The Tree line: the conversation's subagents while any of them is working.
+ * The line's own value is their token total; behind it, each member's speed
+ * and tokens. The headline already shows the summed rate, so the line says
+ * what the sum is made of — not a roster of what each one is doing.
+ */
+let treeSignature = '';
+const paintTree = (rate: RateResponse | null): void => {
+  lineTree.label.textContent = copy.tree;
+  const tree = rate?.tree ?? null;
+  const members = tree?.members ?? [];
+  treeQuiet = members.length === 0;
+  const tokens = members.reduce((sum, member) => sum + member.tokens, 0);
+  lineTree.value.textContent = tokens > 0 ? compactTokens(tokens) : '—';
+  if (treeQuiet && openKey === 'tree') {
+    openKey = null;
+    applyOpen();
+  }
+  const sig = members.map((member) => `${member.id}:${member.tps ?? '-'}:${member.tokens}`).join(';');
+  if (sig !== treeSignature) {
+    treeSignature = sig;
+    treeList.replaceChildren();
+    for (const [i, member] of members.slice(0, 8).entries()) {
+      const row = el('div', 'sub');
+      const parts = [`${copy.subagent} ${i + 1}`];
+      if (member.tps !== null && member.tps > 0) parts.push(`${formatTps(member.tps)} ${copy.unit}`);
+      if (member.tokens > 0) parts.push(compactTokens(member.tokens));
+      row.textContent = parts.join(' · ');
+      treeList.append(row);
+    }
+    if (members.length > 8) {
+      const more = el('div', 'sub');
+      more.textContent = `+${members.length - 8}`;
+      treeList.append(more);
+    }
+  }
+  applyFold();
+};
+
+/**
  * The model line: the model in play, by name.
  *
  * The line never names a model the chat is not using. What the local engine
@@ -1153,15 +1241,21 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   // The headline's number, its unit and its caption come first: they decide
   // how much room the state has beside them, and the state is placed after
   // them so that fit is judged on the room there really is.
-  const live = rate.live.tps;
+  // While subagents write, the headline is the conversation's live sum, and
+  // the chat's wait on its subagent call is no reason to grey it.
+  const treeTotal = rate.tree?.total ?? null;
+  const live = treeTotal ?? rate.live.tps;
   const streaming = rate.connection === 'live' && rate.busy && rate.waiting === null
-    && !rate.toolActive && !job && !notice && !!rate.running && live > 0.05;
+    && (treeTotal !== null || (!rate.toolActive && !!rate.running))
+    && !job && !notice && live > 0.05;
   // The headline is the speed of the step writing now, else of the last step
   // that has one, and once the reply is over the speed it ended at: so it
   // never jumps when a reply ends, and never averages hours or two models.
-  const shown = rate.running
-    ? rate.running.tps
-    : (rate.lastTurn?.lastStep?.tps ?? rate.lastTurn?.tokensPerSecond ?? NaN);
+  const shown = treeTotal !== null
+    ? treeTotal
+    : rate.running
+      ? rate.running.tps
+      : (rate.lastTurn?.lastStep?.tps ?? rate.lastTurn?.tokensPerSecond ?? NaN);
   const hasValue = Number.isFinite(shown) && shown > 0;
   setHero(hasValue ? shown : null);
   // Grey whenever tokens are not arriving, so the number does not read as a
@@ -1204,7 +1298,7 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
     // The chat is waiting on this, so it outranks everything but a question.
     dot.className = 'dot live';
     present(rate.gauge?.prompt?.kind ?? 'prompt', job.text);
-  } else if (rate.toolActive) {
+  } else if (rate.toolActive && treeTotal === null) {
     dot.className = 'dot live';
     present('tool', copy.toolRunning);
   } else {
@@ -1242,6 +1336,7 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   }
 
   paintReply(rate);
+  paintTree(rate);
   paintModel(rate.gauge, rate.cache);
   paintMemory(rate.gauge);
   fitHeight();
@@ -1279,6 +1374,7 @@ const withoutSession = (rate: RateResponse): RateResponse => ({
   turn: { active: false, ttftMs: null },
   lastTurn: null,
   cache: null,
+  tree: null,
   // What the machine itself says is not another chat's number: the Mac's memory
   // keeps its reading — and with it the knowledge that this machine has none to
   // wait for — while everything that belongs to a chat goes blank.
@@ -1439,7 +1535,7 @@ const mount = (): void => {
       // and the 30 s glance is already carried by every reading.
       if (session?.id && clockMode === 'live' && windowSec > 30
         && Date.now() - (clockTimeline?.fetchedAt ?? 0) >= TIMELINE_FETCH_MS) {
-        void loadClock();
+        void loadClock(false);
       }
       loop();
     }, document.hidden ? 1000 : 250);
