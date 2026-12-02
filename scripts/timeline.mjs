@@ -18,11 +18,15 @@ import { once } from 'node:events';
 
 const ROOT = 'ses_timeline_root';
 const CHILD = 'ses_timeline_child';
+const PREFILL = 'ses_timeline_prefill';
 const SERVICE_TOKEN = 'timeline-test-token';
 const STATE_FILE = path.join(os.tmpdir(), `gauge-timeline-state-${process.pid}.json`);
 const TIMELINE_FILE = `${STATE_FILE}.timelines.json`;
+const PROGRESS_DIR = path.join(os.tmpdir(), `gauge-timeline-progress-${process.pid}`);
 fs.rmSync(STATE_FILE, { force: true });
 fs.rmSync(TIMELINE_FILE, { force: true });
+fs.rmSync(PROGRESS_DIR, { recursive: true, force: true });
+fs.mkdirSync(PROGRESS_DIR, { recursive: true, mode: 0o700 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failures = 0;
@@ -94,6 +98,7 @@ const startService = async () => {
       OPENCHAMBER_SERVICE_TOKEN: SERVICE_TOKEN,
       OPENCHAMBER_GAUGE_STATE: STATE_FILE,
       OPENCHAMBER_OPENCODE_URL: FEED_URL,
+      GAUGE_PROGRESS_DIR: PROGRESS_DIR,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -245,6 +250,40 @@ try {
   check('1.6 milestone 1 keeps each session\'s curve its own (tree summing is milestone 3)',
     rootTail.every((v) => v === 0), JSON.stringify(rootTail));
 
+  // --- prompt reading stamps the record too --------------------------------------
+  // The helper's progress files, written the way bridge/opencode/store.js
+  // writes them: an engine reading 8 000 tokens in 2 s reads as 4 000 tok/s
+  // on the same scale the headline uses for writing.
+  const helperKey = (id) => createHash('sha256').update(`gauge-session-v1\0${id}`).digest('hex');
+  const progressFile = path.join(PROGRESS_DIR, 'test-writer.json');
+  const writeProgress = (processed, timeMs) => {
+    const at = Date.now();
+    fs.writeFileSync(progressFile, JSON.stringify({
+      schemaVersion: 1, writerID: 'test-writer', updatedAtMs: at, expiresAtMs: at + 15_000,
+      entries: [{
+        requestID: 'req-1', sessionKey: helperKey(PREFILL), kind: 'primary',
+        total: 22_000, cache: 1_000, processed, timeMs,
+        observedAtMs: at, expiresAtMs: at + 15_000,
+      }],
+    }), 'utf8');
+  };
+  await watch(PREFILL);
+  emit('session.execution.started', { sessionID: PREFILL });
+  writeProgress(4_000, 1_000);
+  await sleep(1_200);
+  writeProgress(12_000, 3_000);
+  await sleep(1_600);
+  let prefillSlice = await request(`/timeline?sessionId=${PREFILL}&window=30`);
+  const readRates = prefillSlice.rates.filter((v) => v > 0);
+  check('the read seconds land on the kept record', readRates.length >= 1, JSON.stringify(readRates));
+  check('the read rate is tokens per second on the headline scale',
+    readRates.every((v) => v > 3_000 && v < 5_000), JSON.stringify(readRates));
+  const rateBody = await request('/rate');
+  check('the live 30 s glance draws the reading too',
+    (rateBody.curve ?? []).some((v) => v > 3_000), JSON.stringify((rateBody.curve ?? []).filter((v) => v > 0)));
+  emit('session.execution.succeeded', { sessionID: PREFILL });
+  fs.rmSync(progressFile, { force: true });
+
   // --- disk: hashed ids, pairs, no plaintext session name ------------------------
   // Force a write: the recorder flushes at most every 15 s; wait past one interval.
   const wroteIn = Date.now();
@@ -329,6 +368,7 @@ try {
   sseServer.close();
   fs.rmSync(STATE_FILE, { force: true });
   fs.rmSync(TIMELINE_FILE, { force: true });
+  fs.rmSync(PROGRESS_DIR, { recursive: true, force: true });
 }
 
 console.log(failures === 0 ? '\nALL TIMELINE TESTS PASSED' : `\n${failures} FAILURES`);

@@ -459,17 +459,21 @@ var engineFigures = (now, fresh = false) => {
   return engineCache.entries;
 };
 var progressCache = null;
-var promptFor = (sessionIds, now) => {
-  if (sessionIds.length === 0)
-    return null;
+var progressEntries = (now) => {
   if (!progressCache || now - progressCache.at >= PROGRESS_EVERY_MS) {
     progressCache = { at: now, entries: readProgressEntries(PROGRESS_DIR, now) };
     for (const entry of progressCache.entries)
       noteRead(entry);
   }
+  return progressCache.entries;
+};
+var promptFor = (sessionIds, now) => {
+  if (sessionIds.length === 0)
+    return null;
+  const entries = progressEntries(now);
   const keys = new Set(sessionIds.map(sessionKey));
   let best = null;
-  for (const entry of progressCache.entries) {
+  for (const entry of entries) {
     if (!keys.has(entry.sessionKey))
       continue;
     if (!best || entry.observedAt > best.observedAt) {
@@ -1173,6 +1177,7 @@ var createSessionState = (sessionId) => ({
   steps: new Map,
   turnStepOrder: [],
   pendingToolStep: new Map,
+  prefills: new Map,
   fbChars: -1,
   fbTps: NaN,
   lastTurn: null,
@@ -1634,6 +1639,73 @@ var timelineSlice = (sessionId, buckets, until) => {
     firstAt: timeline && timeline.firstAt > 0 ? timeline.firstAt : null,
     lastAt: timeline && timeline.lastAt > 0 ? timeline.lastAt : null
   };
+};
+var PREFILL_MAX_MS = 3000;
+var recordPrefillEntry = (state, entry) => {
+  const track = state.prefills.get(entry.kind);
+  if (!track) {
+    state.prefills.set(entry.kind, { processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+    return;
+  }
+  if (entry.observedAt > track.at) {
+    const processedDelta = entry.processed - track.processed;
+    const ms = entry.timeMs - track.timeMs;
+    if (processedDelta > 0 && ms > 0 && ms <= PREFILL_MAX_MS) {
+      const rate = processedDelta / ms * 1000;
+      if (Number.isFinite(rate) && rate > 0 && rate <= 1e5) {
+        recordTimeline(state.sessionId, entry.observedAt, rate);
+        state.samples.push({ at: entry.observedAt, chars: 0, kind: "prefill", tps: rate });
+        if (state.samples.length > SAMPLE_LIMIT)
+          state.samples.splice(0, state.samples.length - SAMPLE_LIMIT);
+      }
+    }
+    track.at = entry.observedAt;
+  }
+  track.processed = Math.max(track.processed, entry.processed);
+  track.timeMs = Math.max(track.timeMs, entry.timeMs);
+};
+var anyBusyForPrefill = (now) => {
+  for (const state of sessionStates.values()) {
+    if (state.busy)
+      return true;
+  }
+  for (const id of watched) {
+    const state = sessionStates.get(id);
+    if (state?.busy)
+      return true;
+  }
+  return false;
+};
+var claimPrefills = (now) => {
+  if (!anyBusyForPrefill(now))
+    return;
+  const byKey = new Map;
+  for (const state of sessionStates.values()) {
+    if (!state.busy)
+      continue;
+    byKey.set(sessionKey(state.sessionId), state);
+  }
+  for (const id of watched) {
+    if (id === activeSessionId || !id)
+      continue;
+    const state = sessionStates.get(id);
+    if (state)
+      byKey.set(sessionKey(id), state);
+  }
+  if (activeSessionId) {
+    const state = sessionStates.get(activeSessionId);
+    if (state)
+      byKey.set(sessionKey(activeSessionId), state);
+  }
+  if (byKey.size === 0)
+    return;
+  for (const entry of progressEntries(now)) {
+    const state = byKey.get(entry.sessionKey);
+    if (!state)
+      continue;
+    const { sessionKey: _ignored, ...reading } = entry;
+    recordPrefillEntry(state, reading);
+  }
 };
 var turnTtftMs = () => turnExecAt !== null && turnStartedAt !== null ? Math.max(0, turnStartedAt - turnExecAt) : null;
 var liveTtftMs = () => {
@@ -2741,17 +2813,20 @@ var computeCurve = (now) => {
   pruneSamples(oldest);
   const buckets = new Array(CURVE_BUCKETS).fill(0);
   const said = new Array(CURVE_BUCKETS).fill(0);
+  const read = new Array(CURVE_BUCKETS).fill(false);
   for (const sample of samples) {
     if (sample.at < oldest || sample.at >= newest)
       continue;
     const b = Math.min(CURVE_BUCKETS - 1, Math.floor((sample.at - oldest) / width));
     buckets[b] += sample.chars;
+    if (sample.kind === "prefill")
+      read[b] = true;
     if (sample.tps > 0)
       said[b] = sample.tps;
   }
   const values = [];
   for (let b = 0;b < CURVE_BUCKETS; b += 1) {
-    values.push(buckets[b] === 0 ? 0 : said[b]);
+    values.push(buckets[b] === 0 && !read[b] ? 0 : said[b]);
   }
   return { values, startAt: oldest, stepMs: width };
 };
@@ -2781,6 +2856,7 @@ var signature = (body) => {
 var claimInBackground = (now) => {
   if (inSession)
     return;
+  claimPrefills(now);
   for (const [id, state] of sessionStates) {
     const newest = state.steps.get(state.turnStepOrder[state.turnStepOrder.length - 1] ?? "");
     if (!newest || newest.engine || !engineModels.has(newest.model))
@@ -2927,6 +3003,7 @@ var rateBody = (requested, now) => {
     loadState(blankSession);
   try {
     claimEngineFigures(now);
+    claimPrefills(now);
     const curve = computeCurve(now);
     return {
       connection,

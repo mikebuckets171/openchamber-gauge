@@ -29,7 +29,7 @@ import { createServiceHost } from '@openchamber/sdk';
 import { modelDisplayName } from '../shared/models';
 import { splitTurn, type TurnSplit } from '../shared/receipt';
 import { tokensFromChars } from '../shared/tokens';
-import { engineFigures, gaugeWire, modelKey, noteDemand, sessionKey, takeReadMs, type EngineFigure } from './gauge';
+import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -156,7 +156,7 @@ type ConnectionState = 'idle' | 'connecting' | 'live' | 'error';
 type ErrorKind = 'network' | 'http' | 'closed' | 'access';
 
 /** One streamed fragment, and what the headline said when it arrived (0 when it said nothing). */
-type Sample = { at: number; chars: number; kind: 'text' | 'reasoning' | 'tool'; tps: number };
+type Sample = { at: number; chars: number; kind: 'text' | 'reasoning' | 'tool' | 'prefill'; tps: number };
 
 type WatchConfig = {
   sessionId: string | null;
@@ -749,6 +749,8 @@ type SessionState = {
   steps: Map<string, StepRecord>;
   turnStepOrder: string[];
   pendingToolStep: Map<string, string>;
+  /** Per-kind prompt-reading state: the counters of the last progress frame, so the next frame's delta is the reading. */
+  prefills: Map<string, PrefillTrack>;
   fbChars: number;
   fbTps: number;
   lastTurn: TurnResult | null;
@@ -817,6 +819,7 @@ const createSessionState = (sessionId: string): SessionState => ({
   steps: new Map(),
   turnStepOrder: [],
   pendingToolStep: new Map(),
+  prefills: new Map(),
   fbChars: -1,
   fbTps: NaN,
   lastTurn: null,
@@ -1395,6 +1398,91 @@ const timelineSlice = (
     firstAt: timeline && timeline.firstAt > 0 ? timeline.firstAt : null,
     lastAt: timeline && timeline.lastAt > 0 ? timeline.lastAt : null,
   };
+};
+
+// --- prompt reading on the curve ----------------------------------------------
+//
+// A local engine says how far it has gotten through the prompt (the helper's
+// progress files, `service/gauge.ts`). The jump between two frames is what the
+// engine read in that stretch, in the same tokens-per-second the headline
+// uses for writing: stamped into the curve and the kept timeline, prompt
+// processing becomes visible on the clock instead of only a progress bar —
+// live, and in a replay of a chat that finished.
+
+/** A reading stretched over more than this is stale, not a prompt being read. */
+const PREFILL_MAX_MS = 3_000;
+
+type PrefillTrack = { processed: number; timeMs: number; at: number };
+
+/**
+ * Stamp one progress frame into the session mirrored right now: the processed
+ * delta over the engine's own reading-time delta is that stretch's rate.
+ * The same reading fed to `noteRead` for receipts; this is the picture side.
+ */
+const recordPrefillEntry = (state: SessionState, entry: { kind: string; processed: number; timeMs: number; observedAt: number }): void => {
+  const track = state.prefills.get(entry.kind);
+  if (!track) {
+    state.prefills.set(entry.kind, { processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+    return;
+  }
+  if (entry.observedAt > track.at) {
+    const processedDelta = entry.processed - track.processed;
+    const ms = entry.timeMs - track.timeMs;
+    // A counter that started over belongs to the next prompt: no rate spans it.
+    if (processedDelta > 0 && ms > 0 && ms <= PREFILL_MAX_MS) {
+      const rate = (processedDelta / ms) * 1_000;
+      if (Number.isFinite(rate) && rate > 0 && rate <= 100_000) {
+        recordTimeline(state.sessionId, entry.observedAt, rate);
+        // The reading is part of this session's own history: pushed into its
+        // samples, which `computeCurve` draws whether or not the session is
+        // mirrored right now.
+        state.samples.push({ at: entry.observedAt, chars: 0, kind: 'prefill', tps: rate });
+        if (state.samples.length > SAMPLE_LIMIT) state.samples.splice(0, state.samples.length - SAMPLE_LIMIT);
+      }
+    }
+    track.at = entry.observedAt;
+  }
+  track.processed = Math.max(track.processed, entry.processed);
+  track.timeMs = Math.max(track.timeMs, entry.timeMs);
+};
+
+/** Whether progress files are worth reading: some session we know about is mid-turn. */
+const anyBusyForPrefill = (now: number): boolean => {
+  for (const state of sessionStates.values()) {
+    if (state.busy) return true;
+  }
+  for (const id of watched) {
+    const state = sessionStates.get(id);
+    if (state?.busy) return true;
+  }
+  void now;
+  return false;
+};
+
+/** Stamp readings for every busy session we track: the same claim a page's reading spends. */
+const claimPrefills = (now: number): void => {
+  if (!anyBusyForPrefill(now)) return;
+  const byKey = new Map<string, SessionState>();
+  for (const state of sessionStates.values()) {
+    if (!state.busy) continue;
+    byKey.set(sessionKey(state.sessionId), state);
+  }
+  for (const id of watched) {
+    if (id === activeSessionId || !id) continue;
+    const state = sessionStates.get(id);
+    if (state) byKey.set(sessionKey(id), state);
+  }
+  if (activeSessionId) {
+    const state = sessionStates.get(activeSessionId);
+    if (state) byKey.set(sessionKey(activeSessionId), state);
+  }
+  if (byKey.size === 0) return;
+  for (const entry of progressEntries(now)) {
+    const state = byKey.get(entry.sessionKey);
+    if (!state) continue;
+    const { sessionKey: _ignored, ...reading } = entry;
+    recordPrefillEntry(state, reading);
+  }
 };
 
 const turnTtftMs = (): number | null => (
@@ -2806,12 +2894,15 @@ const computeCurve = (now: number): { values: number[]; startAt: number; stepMs:
   pruneSamples(oldest);
   const buckets = new Array<number>(CURVE_BUCKETS).fill(0);
   const said = new Array<number>(CURVE_BUCKETS).fill(0);
+  const read = new Array<boolean>(CURVE_BUCKETS).fill(false);
   for (const sample of samples) {
     if (sample.at < oldest || sample.at >= newest) continue;
     // Every sample before the newest edge falls inside the 24 buckets above;
     // the clamp only guards the index against rounding.
     const b = Math.min(CURVE_BUCKETS - 1, Math.floor((sample.at - oldest) / width));
     buckets[b] += sample.chars;
+    // A prompt-reading sample holds no words: it marks its bucket on its own.
+    if (sample.kind === 'prefill') read[b] = true;
     if (sample.tps > 0) said[b] = sample.tps;
   }
   const values: number[] = [];
@@ -2821,7 +2912,7 @@ const computeCurve = (now: number): { values: number[]; startAt: number; stepMs:
     // rate of what a bucket held was the old fallback, and on a new chat's
     // first burst it drew a spike the number never showed, which then flattened
     // every point after it.
-    values.push(buckets[b] === 0 ? 0 : said[b]);
+    values.push(buckets[b] === 0 && !read[b] ? 0 : said[b]);
   }
   return { values, startAt: oldest, stepMs: width };
 };
@@ -2887,6 +2978,7 @@ const signature = (body: Record<string, unknown>): string => {
  */
 const claimInBackground = (now: number): void => {
   if (inSession) return;
+  claimPrefills(now);
   for (const [id, state] of sessionStates) {
     const newest = state.steps.get(state.turnStepOrder[state.turnStepOrder.length - 1] ?? '');
     if (!newest || newest.engine || !engineModels.has(newest.model)) continue;
@@ -3041,6 +3133,9 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
   else loadState(blankSession);
   try {
     claimEngineFigures(now);
+    // Prompt tokens this session read over the last few seconds belong on the
+    // curve it is about to answer with.
+    claimPrefills(now);
     const curve = computeCurve(now);
     return {
       connection,

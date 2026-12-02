@@ -123,6 +123,10 @@
   .sparkrow:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
   /* The settled line sits along the floor in the panel's quiet colour. */
   .sparkrow[data-resting] { color: var(--oc-muted, #888); }
+  /* A curve made of prompt reading, not of written words: the panel's quiet
+     colour, so "the engine is working" and "the model is writing" look
+     different even before the words beside the number say so. */
+  .band[data-prefill] .sparkrow { color: var(--oc-muted, #888); }
   /* The window label: the row's only text. */
   .win {
     position: absolute; right: 0; bottom: .125rem;

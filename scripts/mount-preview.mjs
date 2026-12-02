@@ -88,8 +88,10 @@ const CASES = {
     turn: { active: true, ttftMs: 2400 }, lastTurn: null, curve: CURVE, cache: LOCAL_CACHE,
     gauge: { mac: mac('warning', 44.8, 1.5), prompt: null, render: null, model: MODEL, chatModel: CHAT },
   }),
-  // A llama.cpp engine's own prefill counters, mid-prompt.
+  // A llama.cpp engine's own prefill counters, mid-prompt: 1.6 draws this
+  // reading on the clock (a flat plateau at the read rate) instead of a bar.
   reading: base({
+    busy: true, curve: [0, 0, 0, 0, 0, 0, 0, 0, 0, 340, 345, 338, 342, 340, 344, 339], curveStart: NOW - 20_000, curveStep: 1250,
     cache: LOCAL_CACHE,
     gauge: { mac: mac('normal', 41.2), render: null, model: MODEL, chatModel: CHAT, prompt: { kind: 'primary', total: 22056, cache: 8192, processed: 12000, timeMs: 5200, observedAt: NOW } },
   }),

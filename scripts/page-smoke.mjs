@@ -1286,7 +1286,13 @@ for (const surface of SURFACES) {
     const ink = () => findByClass(guest.rootEl, 'spark-line').getAttribute('d');
     findByClass(guest.rootEl, 'hero').click();
     findByClass(findLine(guest.rootEl, 'Took'), 'line').click();
-    check(`${surface.name}: the local prompt takes the strip away from old speed history`, view() === 'progress' && label().includes('40%'));
+    check(`${surface.name}: a local prompt draws its reading on the clock, not a strip`,
+      view() === 'curve' && findByClass(guest.rootEl, 'band').dataset.prefill === '' && label().includes('40%'));
+    // The honest fallback: an engine that says nothing about prefill (a cloud
+    // chat, or a reading whose seconds have not been polled yet) keeps the
+    // bar. A flat invented curve would be a lie about the shape.
+    send({ ...live, curve: new Array(24).fill(0), gauge: { prompt: { kind: 'primary', total: 100, processed: 40, timeMs: 4000 }, render } });
+    check(`${surface.name}: a reading with no recorded seconds keeps the strip`, view() === 'progress' && label().includes('40%'));
     send({ ...live, gauge: { render } });
     const original = ink();
     check(`${surface.name}: writing takes the strip from a background render`, view() === 'curve' && original?.startsWith('M') && !label().includes('render'));

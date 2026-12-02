@@ -632,6 +632,17 @@ const restingCandidate = (rate: RateResponse | null): boolean => (
   && (rate.lastTurn !== null || clockTimeline !== null)
 );
 
+/**
+ * Whether a prompt being read draws its reading on the curve instead of the
+ * progress bar: the curve already carries the reading's own seconds. A chat
+ * whose engine says nothing about prefill (a cloud one) keeps the bar — the
+ * curve there would be an invented flat, and a gap is not a shape.
+ */
+const prefillCurveCandidate = (rate: RateResponse): boolean => {
+  if (windowSec !== 30 || clockMode !== 'live') return false;
+  return rate.curve.length > 0 && !flatFrame(rate.curve);
+};
+
 /** One window from the service's kept history; null when there is none to read. */
 const requestTimeline = async (sessionId: string, windowAt: number, until: number | null): Promise<TimelineSlice | null> => {
   try {
@@ -786,7 +797,7 @@ type BandView = 'none' | 'progress' | 'curve' | 'resting';
 /** The resting line: full width along the floor, the same stroke the curve uses. */
 const REST_PATH = `M1,${SPARK_H - 1} L${SPARK_W - 1},${SPARK_H - 1}`;
 
-const showBand = (view: BandView, frame: SparkFrame | null = null, percent: number | null = null, fromTimeline = false): void => {
+const showBand = (view: BandView, frame: SparkFrame | null = null, percent: number | null = null, fromTimeline = false, prefill = false): void => {
   const showing = view === 'curve' || view === 'resting';
   if (view === 'curve' && frame) {
     const entering = !sparkFrame;
@@ -806,6 +817,8 @@ const showBand = (view: BandView, frame: SparkFrame | null = null, percent: numb
     sparkFrame = null;
   }
   band.dataset.view = view;
+  if (view === 'curve' && prefill) band.dataset.prefill = '';
+  else delete band.dataset.prefill;
   sparkEl.className = showing ? 'sparkrow clock' : 'sparkrow clock tight';
   if (view === 'resting') {
     sparkEl.dataset.resting = '';
@@ -1211,8 +1224,12 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
   }
   applyClockLabel();
   const blocked = rate.connection !== 'live' || rate.waiting !== null || !!notice || !noticeEl.hidden;
-  const clock = blocked || (job !== null && job.percent !== null) ? null : clockFrameFor(rate);
-  if (job && job.percent !== null) {
+  const reading = !blocked && job?.kind === 'prompt' && job.percent !== null && prefillCurveCandidate(rate);
+  const clock = blocked || (job !== null && job.percent !== null && !reading) ? null : clockFrameFor(rate);
+  if (reading && clock) {
+    // The engine's own reading, drawn: prompt processing on the clock.
+    showBand('curve', clock.frame, null, clock.timeline, true);
+  } else if (job && job.percent !== null) {
     showBand('progress', null, job.percent);
   } else if (clock) {
     showBand('curve', clock.frame, null, clock.timeline);

@@ -291,16 +291,26 @@ export const engineFigures = (now: number, fresh = false): EngineFigure[] => {
 
 let progressCache: { at: number; entries: Array<PromptReading & { sessionKey: string }> } | null = null;
 
-/** The newest prompt being read by one of these sessions (the chat and its subagents), or null. */
-const promptFor = (sessionIds: string[], now: number): PromptReading | null => {
-  if (sessionIds.length === 0) return null;
+/**
+ * The helper's live prompt readings, read at most `PROGRESS_EVERY_MS` apart.
+ * Each fresh entry also feeds the receipt ledger (`noteRead`), so whoever asks
+ * first — a page's reading or the background prefill claim — records it once.
+ */
+export const progressEntries = (now: number): Array<PromptReading & { sessionKey: string }> => {
   if (!progressCache || now - progressCache.at >= PROGRESS_EVERY_MS) {
     progressCache = { at: now, entries: readProgressEntries(PROGRESS_DIR, now) };
     for (const entry of progressCache.entries) noteRead(entry);
   }
+  return progressCache.entries;
+};
+
+/** The newest prompt being read by one of these sessions (the chat and its subagents), or null. */
+const promptFor = (sessionIds: string[], now: number): PromptReading | null => {
+  if (sessionIds.length === 0) return null;
+  const entries = progressEntries(now);
   const keys = new Set(sessionIds.map(sessionKey));
   let best: PromptReading | null = null;
-  for (const entry of progressCache.entries) {
+  for (const entry of entries) {
     if (!keys.has(entry.sessionKey)) continue;
     if (!best || entry.observedAt > best.observedAt) {
       const { sessionKey: _ignored, ...reading } = entry;
