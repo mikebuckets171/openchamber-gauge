@@ -105,13 +105,38 @@
     transition: height var(--t) var(--e), margin var(--t) var(--e);
   }
   .band[data-view="progress"] { height: .5rem; margin: .125rem 0 .25rem; }
-  .band[data-view="curve"] { height: 1.5714rem; margin: .125rem 0 .25rem; }
+  .band[data-view="curve"], .band[data-view="resting"] { height: 1.5714rem; margin: .125rem 0 .25rem; }
+  /* The clock row is the drawn window and the window control at once: a flat
+     button with no chrome, the spark its content. */
   .sparkrow {
-    position: absolute; inset: auto 0 0;
+    position: absolute; inset: 0;
+    display: grid; align-content: center;
+    margin: 0; padding: 0; border: 0; background: none;
     color: var(--oc-primary, #888);
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
     transition: opacity var(--t) ease;
   }
-  .sparkrow.tight { opacity: 0; }
+  .sparkrow.tight { opacity: 0; pointer-events: none; }
+  .sparkrow:active { opacity: .6; }
+  .sparkrow:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
+  /* The settled line sits along the floor in the panel's quiet colour. */
+  .sparkrow[data-resting] { color: var(--oc-muted, #888); }
+  /* The window label: the row's only text. */
+  .win {
+    position: absolute; right: 0; bottom: .125rem;
+    max-width: 45%;
+    color: var(--oc-muted, #888);
+    font-size: .75rem;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  @media (hover: hover) {
+    .sparkrow:hover .win { color: var(--oc-fg, inherit); }
+  }
   /* A notice too long for the headline is read here, in full, on its own lines. */
   .notice-slot { height: 0; overflow: hidden; transition: height var(--t) var(--e); }
   .notice {
@@ -124,7 +149,7 @@
   }
   .sparkrow svg {
     display: block;
-    width: 100%;
+    width: calc(100% - 2.75rem);
     height: 1.5714rem;
     -webkit-mask-image: linear-gradient(90deg, transparent, #000 35%);
     mask-image: linear-gradient(90deg, transparent, #000 35%);
@@ -213,9 +238,13 @@
   /* A finger gets lines it can hit: 44 px, as the host asks for a coarse pointer. */
   [data-pointer="coarse"] .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
   [data-pointer="coarse"] .row:not([hidden]) .line { height: max(44px, 2.75rem); }
+  /* The clock row too: the strip itself is the tap that changes the window. */
+  [data-pointer="coarse"] .band[data-view="curve"],
+  [data-pointer="coarse"] .band[data-view="resting"] { height: max(44px, 2.75rem); }
   @media (pointer: coarse) {
     .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
     .row:not([hidden]) .line { height: max(44px, 2.75rem); }
+    .band[data-view="curve"], .band[data-view="resting"] { height: max(44px, 2.75rem); }
   }
   .line .v { transition: color var(--t) ease; }
   .row.warning .line .v { color: var(--oc-warning, #fb0); }

@@ -121,6 +121,24 @@ type RateResponse = {
   gauge?: GaugeWire;
 };
 
+/**
+ * One window from the service's kept history (`GET /timeline`): whole
+ * 1-second buckets ending at a bucket edge, oldest first. Absent from a
+ * service older than 1.6, which is what "no kept history" looks like.
+ */
+type TimelineSlice = {
+  sessionId: string | null;
+  window: number;
+  stepMs: number;
+  /** Epoch ms the window's right edge was anchored to. */
+  until: number;
+  startAt: number;
+  at: number;
+  rates: number[];
+  firstAt: number | null;
+  lastAt: number | null;
+};
+
 type HostSession = { id: string; title: string; busy: boolean; model?: string } | null;
 
 const COPY = {
@@ -157,6 +175,10 @@ const COPY = {
     model: '模型',
     cost: '本对话费用',
     cacheHit: '缓存命中',
+    clock30: '30秒',
+    clock5: '5分钟',
+    clock60: '1小时',
+    clockAria: '生成速度时间轴，点按切换窗口',
     step: '单步',
     total: '累计',
     engineHolds: '引擎载有',
@@ -202,6 +224,10 @@ const COPY = {
     model: 'Model',
     cost: 'Cost this chat',
     cacheHit: 'Cache hit',
+    clock30: '30s',
+    clock5: '5m',
+    clock60: '1h',
+    clockAria: 'Generation clock. Tap to change the window',
     step: 'step',
     total: 'total',
     engineHolds: 'Engine holds',
@@ -240,6 +266,18 @@ const PUSH_STALE_MS = 3_000;
 const GLIDE_MS = 140;
 /** Match the stylesheet's `--t`. */
 const OPEN_MS = 200;
+/**
+ * The clock row's windows, cycled by a tap: a glance, a coffee break, an
+ * hour of work. The service keeps an hour of history, so this is also the
+ * longest window it can answer.
+ */
+const WINDOW_STEPS = [30, 300, 3_600];
+/** A wide window is aggregated to at most this many drawn points. */
+const CLOCK_MAX_POINTS = 120;
+/** How often a live wide window re-fetches its history; the pan between fetches is local. */
+const TIMELINE_FETCH_MS = 10_000;
+/** A session quieter than this has no kept history left to replay: the service's record is an hour long. */
+const REPLAY_MAX_AGE_MS = 3_600_000;
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -267,6 +305,18 @@ let sparkFrameAt = 0;
 let sparkScale = 1;
 let sparkPaintedAt = -Infinity;
 let frameId: number | null = null;
+/** True while the drawn frame is a slice of the kept history, not the pushed curve. */
+let sparkFromTimeline = false;
+/** A replay frame hangs still on its axis: it does not advance with the clock. */
+let sparkStatic = false;
+/** The clock row's window, in seconds; a tap cycles it. Fresh every mount, like the fold. */
+let windowSec = 30;
+/** 'live' pins the drawn window to now; 'replay' hangs it on a finished session's last activity. */
+let clockMode: 'live' | 'replay' = 'live';
+/** The kept history for this session and window, as last fetched. */
+let clockTimeline: { slice: TimelineSlice; windowSec: number; lastAt: number | null; fetchedAt: number } | null = null;
+/** Invalidates in-flight `/timeline` answers when the session or window changes. */
+let clockRevision = 0;
 const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 const canAnimate = (): boolean => !firstReading && !motion?.matches && !document.hidden;
 root.setAttribute('data-still', '');
@@ -299,10 +349,23 @@ measure.append(valueEl, unitEl, captionEl);
 hero.append(dot, measure, stateEl, heroChevron);
 
 const band = el('div', 'band');
-band.setAttribute('aria-hidden', 'true');
-const sparkEl = el('div', 'sparkrow tight');
+// The clock row: the drawn window, and a tap on it cycles to the next one.
+// Flat like the rest of the section; the only text it carries is the window
+// it shows. It is the same element the curve, the resting line and the
+// progress bar hand off through.
+const sparkEl = el('button', 'sparkrow clock tight') as HTMLButtonElement;
+sparkEl.setAttribute('type', 'button');
+sparkEl.disabled = true;
 const sparkParts = makeSparkSvg(SPARK_W, SPARK_H);
-sparkEl.append(sparkParts.svg);
+const clockWindowEl = el('span', 'win');
+clockWindowEl.setAttribute('aria-hidden', 'true');
+sparkEl.append(sparkParts.svg, clockWindowEl);
+sparkEl.addEventListener('click', () => {
+  const index = WINDOW_STEPS.indexOf(windowSec);
+  windowSec = WINDOW_STEPS[(index + 1) % WINDOW_STEPS.length] ?? 30;
+  applyClockLabel();
+  void loadClock();
+});
 
 // What a notice too long for the headline says, in the curve's spot: the whole
 // sentence, wrapped, instead of an ellipsis next to the number.
@@ -314,6 +377,7 @@ noticeSlot.append(noticeEl);
 // The progress bar of the job in the headline, right under it: drawn only
 // while a prompt is read or a render runs.
 const rule = el('div', 'rule');
+rule.setAttribute('aria-hidden', 'true');
 const ruleFill = el('i', 'fill');
 rule.append(ruleFill);
 rule.hidden = true;
@@ -517,6 +581,121 @@ const sparkFrameFrom = (rate: RateResponse): SparkFrame => {
   return { values: rate.curve, startAt, stepMs: step, at };
 };
 
+/** The window label: the one piece of text the clock row carries. */
+const windowLabel = (sec: number): string => (sec === 30 ? copy.clock30 : sec === 300 ? copy.clock5 : copy.clock60);
+
+/**
+ * Cut a slice of 1-second buckets down to `CLOCK_MAX_POINTS` drawn buckets,
+ * each showing its window's peak: over a coarse window the shape a reader
+ * would have seen is the spikes themselves, not their averages diluted by
+ * the silent seconds between them.
+ */
+const aggregateSlice = (slice: TimelineSlice): SparkFrame => {
+  const step = Math.max(1, Math.ceil(slice.rates.length / CLOCK_MAX_POINTS));
+  const values: number[] = [];
+  for (let i = 0; i < slice.rates.length; i += step) {
+    let peak = 0;
+    for (let j = i; j < Math.min(i + step, slice.rates.length); j += 1) peak = Math.max(peak, slice.rates[j] ?? 0);
+    values.push(peak);
+  }
+  return { values, startAt: slice.startAt, stepMs: step * slice.stepMs, at: slice.at };
+};
+
+const flatFrame = (values: number[]): boolean => values.every((value) => value <= 0.05);
+
+/**
+ * The frame the clock row draws for the current window: the service's pushed
+ * curve for a live 30 s glance, otherwise the kept history. A flat slice is
+ * not a frame — the resting line draws it, without a clock to advance.
+ */
+const clockFrameFor = (rate: RateResponse | null): { frame: SparkFrame; timeline: boolean } | null => {
+  if (!rate) return null;
+  if (windowSec === 30 && clockMode === 'live') {
+    if (rate.curve.length === 0 || flatFrame(rate.curve)) return null;
+    return { frame: sparkFrameFrom(rate), timeline: false };
+  }
+  const kept = clockTimeline;
+  if (!kept || kept.windowSec !== windowSec) return null;
+  if (flatFrame(kept.slice.rates)) return null;
+  return { frame: aggregateSlice(kept.slice), timeline: true };
+};
+
+/**
+ * Whether this session gets the resting line: a watched chat with history
+ * keeps its clock at rest — the settled line is honest, nothing is arriving.
+ * A chat that has never answered, and whose record says nothing either,
+ * shows nothing.
+ */
+const restingCandidate = (rate: RateResponse | null): boolean => (
+  !!rate
+  && rate.sessionId !== null
+  && (rate.lastTurn !== null || clockTimeline !== null)
+);
+
+/** One window from the service's kept history; null when there is none to read. */
+const requestTimeline = async (sessionId: string, windowAt: number, until: number | null): Promise<TimelineSlice | null> => {
+  try {
+    const params = new URLSearchParams({ sessionId, window: String(windowAt) });
+    if (until !== null) params.set('until', String(Math.round(until)));
+    const result = await host.serviceRequest({ method: 'GET', path: `/timeline?${params.toString()}` });
+    if (result.status >= 400) return null;
+    const parsed = JSON.parse(result.body) as TimelineSlice;
+    if (!Array.isArray(parsed.rates) || parsed.rates.length === 0 || parsed.stepMs !== 1000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Load the clock for the current session and window. A session quieter than
+ * its window is replayed: the window hangs on the session's last activity,
+ * plus a short tail so the decay to zero is inside the axis, instead of
+ * showing the flat nothing the reader already sees elsewhere.
+ */
+const loadClock = async (): Promise<void> => {
+  const wanted = session?.id ?? null;
+  const windowAt = windowSec;
+  const revision = ++clockRevision;
+  if (!wanted) {
+    clockTimeline = null;
+    clockMode = 'live';
+    if (revision === clockRevision && (lastRate || lastNotice)) render(lastRate, lastNotice);
+    return;
+  }
+  const first = await requestTimeline(wanted, windowAt, null);
+  if (revision !== clockRevision || stopped || wanted !== (session?.id ?? null)) return;
+  const now = Date.now();
+  const lastAt = first?.lastAt ?? null;
+  const idle = !lastRate || (!lastRate.busy && !lastRate.toolActive && !lastRate.turn.active);
+  const replay = !!lastAt && idle && now - lastAt > windowAt * 1000 && now - lastAt <= REPLAY_MAX_AGE_MS;
+  clockMode = replay ? 'replay' : 'live';
+  let slice = first;
+  if (replay && lastAt !== null) {
+    const tail = Math.min(15_000, (windowAt * 1000) / 4);
+    slice = await requestTimeline(wanted, windowAt, Math.min(now, lastAt + tail));
+    if (revision !== clockRevision || stopped || wanted !== (session?.id ?? null)) return;
+  }
+  clockTimeline = slice && slice.rates.length > 0
+    ? { slice, windowSec: windowAt, lastAt, fetchedAt: Date.now() }
+    : null;
+  if (clockTimeline === null || clockTimeline.lastAt === null) clockMode = 'live';
+  if (revision === clockRevision && (lastRate || lastNotice)) render(lastRate, lastNotice);
+};
+
+/** The clock row's own text: the window it draws, and when a replay ends. */
+const applyClockLabel = (): void => {
+  let text = windowLabel(windowSec);
+  const kept = clockTimeline;
+  if (clockMode === 'replay' && kept && kept.lastAt !== null) {
+    const ago = Date.now() - kept.lastAt;
+    if (ago > 5_000) text += ` · ${formatSecs(ago)} ${copy.ago}`;
+  }
+  if (clockWindowEl.textContent !== text) clockWindowEl.textContent = text;
+  sparkEl.setAttribute('aria-label', `${copy.clockAria}: ${text}`);
+  sparkEl.title = text;
+};
+
 /**
  * The headline number glides to a new value instead of snapping to it. The
  * first value, and every value for a reader who asked for less motion, is
@@ -575,9 +754,11 @@ const drawSnapshot = (frame: SparkFrame): void => {
 
 const schedulePaint = (): void => {
   if (frameId !== null || !canAnimate() || stopped) return;
-  if (heroShown !== heroTarget || (sparkFrame && performance.now() - sparkFrameAt < 2_000)) {
-    frameId = requestAnimationFrame(paintFrame);
-  }
+  // A static frame (a replay, the resting line) has nothing to advance: only
+  // a gliding headline keeps the frame loop alive.
+  const panning = sparkFrame !== null && !sparkStatic
+    && performance.now() - sparkFrameAt < (sparkFromTimeline ? 11_000 : 2_000);
+  if (heroShown !== heroTarget || panning) frameId = requestAnimationFrame(paintFrame);
 };
 
 function paintFrame(at: number): void {
@@ -590,31 +771,52 @@ function paintFrame(at: number): void {
   }
   if (!canAnimate() || stopped) return;
   glideHero(at);
-  if (sparkFrame && at - sparkPaintedAt >= 30) {
+  // A kept-history frame redraws five times a second, not sixty: it pans a
+  // window a minute or more wide, where a faster sweep is invisible anyway.
+  if (sparkFrame && !sparkStatic && at - sparkPaintedAt >= (sparkFromTimeline ? 200 : 30)) {
     sparkPaintedAt = at;
     sparkScale = nextScale(sparkScale, sparkFrame.values);
-    ink(sparkFrame, sparkFrame.at + Math.max(0, Math.min(2_000, at - sparkFrameAt)));
+    const cap = sparkFromTimeline ? 11_000 : 2_000;
+    ink(sparkFrame, sparkFrame.at + Math.max(0, Math.min(cap, at - sparkFrameAt)));
   }
   schedulePaint();
 }
 
-type BandView = 'none' | 'progress' | 'curve';
-const showBand = (view: BandView, frame: SparkFrame | null = null, percent: number | null = null): void => {
+type BandView = 'none' | 'progress' | 'curve' | 'resting';
+/** The resting line: full width along the floor, the same stroke the curve uses. */
+const REST_PATH = `M1,${SPARK_H - 1} L${SPARK_W - 1},${SPARK_H - 1}`;
+
+const showBand = (view: BandView, frame: SparkFrame | null = null, percent: number | null = null, fromTimeline = false): void => {
+  const showing = view === 'curve' || view === 'resting';
   if (view === 'curve' && frame) {
     const entering = !sparkFrame;
     if (entering || sparkFrame?.at !== frame.at) sparkFrameAt = performance.now();
     sparkFrame = frame;
+    sparkFromTimeline = fromTimeline;
+    // A replay answers one static slice of a finished session's record;
+    // advancing its axis would pretend the session is still running.
+    sparkStatic = fromTimeline && clockMode === 'replay';
     if (motion?.matches) drawSnapshot(frame);
-    else if (entering || !canAnimate()) {
+    else if (entering || !canAnimate() || sparkStatic) {
       sparkScale = Math.max(1, ...frame.values);
-      ink(frame, frame.at);
+      ink(frame, sparkStatic ? frame.startAt + frame.stepMs * frame.values.length : frame.at);
     }
   } else {
     // Keep the last ink only for the outgoing fade; don't keep drawing it.
     sparkFrame = null;
   }
   band.dataset.view = view;
-  sparkEl.className = view === 'curve' ? 'sparkrow' : 'sparkrow tight';
+  sparkEl.className = showing ? 'sparkrow clock' : 'sparkrow clock tight';
+  if (view === 'resting') {
+    sparkEl.dataset.resting = '';
+    if (sparkParts.line.getAttribute('d') !== REST_PATH) sparkParts.line.setAttribute('d', REST_PATH);
+    if (sparkParts.area.getAttribute('d') !== '') sparkParts.area.setAttribute('d', '');
+  } else {
+    delete sparkEl.dataset.resting;
+  }
+  // A band the reader is not looking at is not a control either: a faded-out
+  // row must not sit in the tab order.
+  sparkEl.disabled = !showing;
   rule.hidden = view !== 'progress';
   ruleFill.style.width = barWidth(percent);
 };
@@ -1001,11 +1203,23 @@ const render = (rate: RateResponse | null, notice: string | null = null): void =
     const empty = !active && !job && !rate.lastTurn && rate.sessionId !== null;
     present(job ? 'render' : 'empty', job ? job.text : (empty ? copy.noReplyYet : ''));
   }
+  // A replayed session that starts moving again goes live: the replay exists
+  // for sessions that ended, not for one that merely pauses mid-page.
+  if (active && clockMode === 'replay') {
+    clockMode = 'live';
+    void loadClock();
+  }
+  applyClockLabel();
+  const blocked = rate.connection !== 'live' || rate.waiting !== null || !!notice || !noticeEl.hidden;
+  const clock = blocked || (job !== null && job.percent !== null) ? null : clockFrameFor(rate);
   if (job && job.percent !== null) {
     showBand('progress', null, job.percent);
-  } else if (active && !job && !notice && rate.connection === 'live' && rate.waiting === null
-    && noticeEl.hidden && rate.curve.some((v) => v > 0.05)) {
-    showBand('curve', sparkFrameFrom(rate));
+  } else if (clock) {
+    showBand('curve', clock.frame, null, clock.timeline);
+  } else if (!blocked && restingCandidate(rate)) {
+    // The settled clock: a watched chat with history keeps its line at rest
+    // rather than hiding the fact that nothing is arriving.
+    showBand('resting');
   } else {
     showBand('none');
   }
@@ -1196,6 +1410,7 @@ const mount = (): void => {
   void configure(session?.id ?? null);
   // The first reading is asked for: the service sends the next ones.
   void poll();
+  void loadClock();
   const loop = () => {
     if (stopped) return;
     window.setTimeout(async () => {
@@ -1203,6 +1418,12 @@ const mount = (): void => {
       await configure(session?.id ?? null);
       // Asking is the fallback for a host whose events never reach us.
       if (!hostPushes || Date.now() - lastPushAt > PUSH_STALE_MS) await poll();
+      // A live wide window keeps its history fresh; a replay hangs still,
+      // and the 30 s glance is already carried by every reading.
+      if (session?.id && clockMode === 'live' && windowSec > 30
+        && Date.now() - (clockTimeline?.fetchedAt ?? 0) >= TIMELINE_FETCH_MS) {
+        void loadClock();
+      }
       loop();
     }, document.hidden ? 1000 : 250);
   };
@@ -1224,6 +1445,7 @@ const selectSession = (next: HostSession): void => {
   sparkParts.area.setAttribute('d', '');
   render(null);
   void poll();
+  void loadClock();
 };
 
 host.onReady((next) => {

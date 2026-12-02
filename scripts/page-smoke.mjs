@@ -896,9 +896,10 @@ for (const surface of SURFACES) {
     });
     await settle();
     check(
-      `${surface.name}: a finished reply folds even with nonzero history in the window`,
-      String(findByClass(written.rootEl, 'sparkrow').className).split(/\s+/).includes('tight'),
-      findByClass(written.rootEl, 'sparkrow').className,
+      `${surface.name}: a finished reply keeps its window open while the history is in it`,
+      !String(findByClass(written.rootEl, 'sparkrow').className).split(/\s+/).includes('tight')
+        && findByClass(written.rootEl, 'band').dataset.view === 'curve',
+      `${findByClass(written.rootEl, 'sparkrow').className} / ${findByClass(written.rootEl, 'band').dataset.view}`,
     );
     const writtenValue = findByClass(written.rootEl, 'value');
     check(
@@ -932,16 +933,20 @@ for (const surface of SURFACES) {
     );
 
     // What the service actually answers when a chat is quiet: all 24 buckets
-    // present and zero, not an empty list. The band must still close.
+    // present and zero, not an empty list. The window settles to its resting
+    // line: the clock stays on show, it just reads zero.
     const quiet = runGuest(surface.bundle, surface.url, {
       locale: 'en',
       rate: { ...RATE, running: null, curve: new Array(24).fill(0), lastTurn: LAST_TURN },
     });
     await settle();
     check(
-      `${surface.name}: a window of zero buckets closes the band`,
-      String(findByClass(quiet.rootEl, 'sparkrow').className).split(/\s+/).includes('tight'),
-      findByClass(quiet.rootEl, 'sparkrow').className,
+      `${surface.name}: a window of zero buckets settles to the resting line`,
+      !String(findByClass(quiet.rootEl, 'sparkrow').className).split(/\s+/).includes('tight')
+        && findByClass(quiet.rootEl, 'band').dataset.view === 'resting'
+        && 'resting' in findByClass(quiet.rootEl, 'sparkrow').dataset
+        && quiet.pendingFrames() === 0,
+      `${findByClass(quiet.rootEl, 'sparkrow').className} / ${findByClass(quiet.rootEl, 'band').dataset.view}`,
     );
 
     // A notice read in the curve's spot and the band cannot both have it.
@@ -1300,7 +1305,12 @@ for (const surface of SURFACES) {
     check(`${surface.name}: permission suppresses the underlying job bar`, view() === 'none' && label() === 'waiting for permission');
     send({ ...RATE, running: null, lastTurn: { ...LAST_TURN, lastStep: { tps: 46, source: 'engine' } }, curve: live.curve });
     check(`${surface.name}: the last step settles with its detail still open and no idle frames`,
-      view() === 'none' && findByClass(guest.rootEl, 'value').textContent === '46.0' && isOpen(findLine(guest.rootEl, 'Took')) && guest.pendingFrames() === 0);
+      view() === 'curve' && findByClass(guest.rootEl, 'value').textContent === '46.0' && isOpen(findLine(guest.rootEl, 'Took')) && guest.pendingFrames() === 0);
+    // The settled clock then rests: a flat window draws the line once, and a
+    // reduced-motion reader never sees the pan in the first place.
+    send({ ...RATE, running: null, lastTurn: { ...LAST_TURN, lastStep: { tps: 46, source: 'engine' } }, curve: new Array(24).fill(0) });
+    check(`${surface.name}: the settled window rests on the floor line, drawn once`,
+      view() === 'resting' && guest.pendingFrames() === 0 && findByClass(guest.rootEl, 'spark-line').getAttribute('d') === 'M1,17 L119,17');
     const delayed = runGuest(surface.bundle, surface.url, { locale: 'en', rate: reading, holdPoll: true });
     await settle();
     delayed.push('rate', { session: SESSION, rate: live });

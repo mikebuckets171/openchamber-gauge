@@ -3,6 +3,7 @@ import http from "node:http";
 import fs2 from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
+import { createHash as createHash2 } from "node:crypto";
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
@@ -1434,6 +1435,206 @@ var resetInFlight = () => {
     leaveSession();
   }
 };
+var TIMELINE_STEP_MS = 1000;
+var TIMELINE_SPAN_MS = 3600000;
+var TIMELINE_SESSIONS_CAP = 50;
+var TIMELINE_FILE_CAP = TIMELINE_SESSIONS_CAP * 2;
+var TIMELINE_WRITE_MS = 15000;
+var TIMELINE_VERSION = 1;
+var timelines = new Map;
+var timelineKey = (sessionId) => createHash2("sha256").update(sessionId).digest("hex").slice(0, 16);
+var timelinePaths = () => {
+  const override = process.env.OPENCHAMBER_GAUGE_STATE;
+  if (override)
+    return [`${override}.timelines.json`];
+  const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR;
+  const fallback = path2.join(os2.tmpdir(), "openchamber-gauge-timelines.json");
+  return dataDir ? [path2.join(dataDir, "timelines.json"), fallback] : [fallback];
+};
+var timelineFor = (sessionId) => {
+  const key = timelineKey(sessionId);
+  const existing = timelines.get(key);
+  const now = Date.now();
+  if (existing) {
+    if (!existing.id)
+      existing.id = sessionId;
+    existing.seenAt = now;
+    return existing;
+  }
+  const created = { id: sessionId, rates: new Map, firstAt: 0, lastAt: 0, seenAt: now };
+  timelines.set(key, created);
+  while (timelines.size > TIMELINE_SESSIONS_CAP) {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [hash, timeline] of timelines) {
+      const live = timeline.id !== "" && (sessionStates.has(timeline.id) || watched.has(timeline.id) || timeline.id === watch?.sessionId || timeline.id === activeSessionId);
+      if (live)
+        continue;
+      if (timeline.seenAt < oldestAt) {
+        oldestAt = timeline.seenAt;
+        oldestKey = hash;
+      }
+    }
+    if (oldestKey === null)
+      break;
+    timelines.delete(oldestKey);
+  }
+  return created;
+};
+var recordTimeline = (sessionId, at, tps) => {
+  if (!sessionId || !Number.isFinite(at) || at <= 0)
+    return;
+  const timeline = timelineFor(sessionId);
+  if (tps > 0 && Number.isFinite(tps)) {
+    timeline.rates.set(Math.floor(at / TIMELINE_STEP_MS), Math.round(tps * 10) / 10);
+  }
+  if (at > timeline.lastAt)
+    timeline.lastAt = at;
+  if (timeline.firstAt === 0 || at < timeline.firstAt)
+    timeline.firstAt = at;
+  if (at > timeline.seenAt)
+    timeline.seenAt = at;
+  timelineDirty = true;
+  scheduleTimelineWrite();
+};
+var timelineDirty = false;
+var timelineTimer = null;
+var sweepTimelines = (now) => {
+  const cutoff = Math.floor((now - TIMELINE_SPAN_MS) / TIMELINE_STEP_MS);
+  for (const [hash, timeline] of timelines) {
+    for (const bucket of timeline.rates.keys()) {
+      if (bucket <= cutoff)
+        timeline.rates.delete(bucket);
+    }
+    if (timeline.rates.size === 0 && timeline.lastAt <= now - TIMELINE_SPAN_MS)
+      timelines.delete(hash);
+  }
+};
+var readTimelineFile = (file) => {
+  try {
+    const parsed = JSON.parse(fs2.readFileSync(file, "utf8"));
+    if (!parsed || parsed.version !== TIMELINE_VERSION || !parsed.sessions || typeof parsed.sessions !== "object")
+      return {};
+    const out = {};
+    for (const [hash, raw] of Object.entries(parsed.sessions)) {
+      if (!/^[0-9a-f]{16}$/.test(hash))
+        continue;
+      const entry = raw;
+      if (!entry || typeof entry.last !== "number" || !Number.isFinite(entry.last) || entry.last <= 0)
+        continue;
+      const pairs = [];
+      for (const pair of Array.isArray(entry.r) ? entry.r : []) {
+        if (!Array.isArray(pair))
+          continue;
+        const [at, rate] = pair;
+        if (typeof at !== "number" || !Number.isFinite(at) || at <= 0)
+          continue;
+        if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0)
+          continue;
+        pairs.push([Math.floor(at), Math.min(rate, 1e5)]);
+        if (pairs.length > TIMELINE_SPAN_MS / TIMELINE_STEP_MS)
+          break;
+      }
+      out[hash] = { last: Math.round(entry.last), r: pairs };
+      if (Object.keys(out).length >= TIMELINE_FILE_CAP)
+        break;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+};
+var readPersistedTimelines = () => {
+  const now = Date.now();
+  for (const file of timelinePaths()) {
+    const stored = readTimelineFile(file);
+    const hashes = Object.keys(stored);
+    if (hashes.length === 0)
+      return;
+    for (const hash of hashes) {
+      const entry = stored[hash];
+      const lastAt = entry.last * 1000;
+      if (lastAt < now - TIMELINE_SPAN_MS)
+        continue;
+      const rates = new Map;
+      let firstAt = lastAt;
+      for (const [bucket, rate] of entry.r) {
+        if (bucket * 1000 < now - TIMELINE_SPAN_MS)
+          continue;
+        rates.set(bucket, rate);
+        if (bucket * 1000 < firstAt)
+          firstAt = bucket * 1000;
+      }
+      timelines.set(hash, { id: "", rates, firstAt, lastAt, seenAt: lastAt });
+    }
+    return;
+  }
+};
+var writeTimelines = () => {
+  const own = {};
+  for (const [hash, timeline] of timelines) {
+    const pairs = [];
+    for (const [bucket, rate] of timeline.rates)
+      pairs.push([bucket, rate]);
+    pairs.sort((a, b) => a[0] - b[0]);
+    if (pairs.length === 0)
+      continue;
+    own[hash] = { first: pairs[0][0], last: Math.round(timeline.lastAt / 1000), r: pairs };
+  }
+  for (const file of timelinePaths()) {
+    try {
+      const foreign = Object.entries(readTimelineFile(file)).filter(([hash]) => own[hash] === undefined);
+      const sessions = { ...own };
+      for (const [hash, memory] of foreign.slice(0, Math.max(0, TIMELINE_FILE_CAP - Object.keys(own).length))) {
+        sessions[hash] = memory;
+      }
+      const payload = JSON.stringify({ version: TIMELINE_VERSION, savedAt: Date.now(), sessions });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs2.mkdirSync(path2.dirname(file), { recursive: true });
+      fs2.writeFileSync(tmp, payload, "utf8");
+      fs2.renameSync(tmp, file);
+      return;
+    } catch {}
+  }
+};
+var flushTimelines = () => {
+  if (timelineTimer) {
+    clearTimeout(timelineTimer);
+    timelineTimer = null;
+  }
+  if (!timelineDirty)
+    return;
+  timelineDirty = false;
+  sweepTimelines(Date.now());
+  writeTimelines();
+};
+var scheduleTimelineWrite = () => {
+  if (timelineTimer)
+    return;
+  timelineTimer = setTimeout(() => {
+    timelineTimer = null;
+    flushTimelines();
+  }, TIMELINE_WRITE_MS);
+  timelineTimer.unref?.();
+};
+var timelineSlice = (sessionId, buckets, until) => {
+  const timeline = sessionId ? timelines.get(timelineKey(sessionId)) ?? null : null;
+  const edge = Math.floor(until / TIMELINE_STEP_MS);
+  const rates = new Array(buckets).fill(0);
+  if (timeline) {
+    for (const [bucket, rate] of timeline.rates) {
+      if (bucket >= edge - buckets && bucket < edge)
+        rates[bucket - (edge - buckets)] = rate;
+    }
+  }
+  return {
+    startAt: (edge - buckets) * TIMELINE_STEP_MS,
+    at: edge * TIMELINE_STEP_MS,
+    rates,
+    firstAt: timeline && timeline.firstAt > 0 ? timeline.firstAt : null,
+    lastAt: timeline && timeline.lastAt > 0 ? timeline.lastAt : null
+  };
+};
 var turnTtftMs = () => turnExecAt !== null && turnStartedAt !== null ? Math.max(0, turnStartedAt - turnExecAt) : null;
 var liveTtftMs = () => {
   const ttfts = [];
@@ -1850,6 +2051,7 @@ var recordChars = (messageID, partID, kind, chars, now) => {
       step.sawReasoning = true;
   }
   sample.tps = headlineFigure(now)?.tps ?? lastTurn?.lastStep?.tps ?? lastTurn?.tokensPerSecond ?? 0;
+  recordTimeline(activeSessionId, now, sample.tps);
 };
 var isWatchedSession = (sessionID) => typeof sessionID === "string" && activeSessionId !== null && sessionID === activeSessionId;
 var readString = (value) => typeof value === "string" ? value : "";
@@ -2797,14 +2999,37 @@ var server = http.createServer((req, res) => {
     json(res, 200, rateBody(requested, now));
     return;
   }
+  if (url.pathname === "/timeline") {
+    const now = Date.now();
+    const requested = readString(url.searchParams.get("sessionId")) || watch?.sessionId || null;
+    const windowRaw = Number(url.searchParams.get("window"));
+    const windowSec = Number.isFinite(windowRaw) ? Math.min(TIMELINE_SPAN_MS / 1000, Math.max(30, Math.round(windowRaw))) : 30;
+    const untilRaw = Number(url.searchParams.get("until"));
+    const until = Number.isFinite(untilRaw) && untilRaw > 0 ? Math.min(untilRaw, now) : now;
+    const slice = timelineSlice(requested, windowSec, until);
+    json(res, 200, {
+      sessionId: requested,
+      window: windowSec,
+      stepMs: TIMELINE_STEP_MS,
+      until,
+      startAt: slice.startAt,
+      at: slice.at,
+      rates: slice.rates,
+      firstAt: slice.firstAt,
+      lastAt: slice.lastAt
+    });
+    return;
+  }
   json(res, 404, { error: "not-found" });
 });
 readPersisted();
+readPersistedTimelines();
 server.listen(port, "127.0.0.1", () => {
   ensureStream();
 });
 var shutdown = () => {
   flushPersist();
+  flushTimelines();
   stopStream();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();

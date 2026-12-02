@@ -52,6 +52,29 @@ const base = (over) => ({
   ...over,
 });
 
+// What the kept record looks like when it comes back: the same numbers the
+// service answers from its timeline file. `END` is a chat that stopped 21
+// minutes ago; the hour fixture replays this machine's own afternoon.
+const END = NOW - 1_250_000;
+const REPLAY_SLICE = {
+  sessionId: 'ses_mount', window: 30, stepMs: 1000,
+  until: END + 7_500, startAt: END - 22_500, at: END + 7_500,
+  rates: [14, 22, 26, 24, 27, 25, 26, 24, 25, 26, 23, 19, 0, 0, 0, 0],
+  firstAt: END - 15_000, lastAt: END,
+};
+const hourRates = new Array(3_600).fill(0);
+for (let s = 1_100; s < 1_500; s += 1) {
+  const v = s < 1_260 ? 20 + 10 * Math.sin((s - 1_100) / 40)
+    : s < 1_360 ? 0
+      : 30 + 8 * Math.sin((s - 1_360) / 30);
+  hourRates[s] = Math.round(Math.max(0, v) * 10) / 10;
+}
+const HOUR_SLICE = {
+  sessionId: 'ses_mount', window: 3_600, stepMs: 1000,
+  until: END, startAt: END - 3_600_000, at: END,
+  rates: hourRates, firstAt: END - 2_500_000, lastAt: END,
+};
+
 const CASES = {
   // Exactly what the service answers when a watched chat has gone quiet.
   // The local engine holds its model while the chat is on a cloud one.
@@ -102,6 +125,19 @@ Object.assign(CASES, {
   rendering: base({ gauge: { ...words.gauge, render: job } }),
   permission: { ...words, waiting: 'permission', gauge: { ...words.gauge, render: job } },
   cloud: { ...words, running: null, curve: ZEROS, lastTurn: CLOUD_TURN, gauge: CASES.idle.gauge },
+  // The kept windows from 1.6: a quiet chat whose record still answers.
+  replay: base({
+    curve: ZEROS,
+    lastTurn: { ...LAST_TURN, endedAt: END, lastStep: { tps: 41, source: 'engine' } },
+    gauge: CASES.idle.gauge,
+    timeline: REPLAY_SLICE,
+  }),
+  wide: base({
+    curve: ZEROS,
+    lastTurn: { ...LAST_TURN, endedAt: END, lastStep: { tps: 41, source: 'engine' } },
+    gauge: CASES.idle.gauge,
+    timeline: HOUR_SLICE,
+  }),
 });
 
 const THEME = JSON.stringify({ mode: 'dark', tokens: { background: '#101114', elevated: '#1b1d21', foreground: '#f4f4f5', muted: '#9a9aa0', subtle: '#2a2c31', border: '#3a3d42', hover: '#3a3a3a', active: '#4a4a4a', selection: '#555', selectionForeground: '#fff', focus: '#6af', primary: '#6af', primaryForeground: '#08111a', primaryText: '#cfe3ff', successText: '#4ade80', warningText: '#eab308', errorText: '#f87171', infoText: '#60a5fa', success: '#4ade80', warning: '#eab308', error: '#f87171', info: '#60a5fa', font: 'system-ui', mono: 'ui-monospace', radius: '9px' } });
@@ -116,8 +152,9 @@ fs.writeFileSync(path.join(OUT_DIR, 'section.html'), sectionHtml);
  * sits behind a line. The shipped page is not touched: this is the harness's
  * own copy, and the tap is one a person would make.
  */
-const tappedPage = (label, { unfold = true, touch = false } = {}) => {
-  const file = `section-${String(label ?? 'none').replace(/[^a-z]/gi, '').toLowerCase()}${unfold ? '-open' : ''}${touch ? '-touch' : ''}.html`;
+const tappedPage = (label, { unfold = true, touch = false, cycle = 0 } = {}) => {
+  const file = `section-${String(label ?? 'none').replace(/[^a-z]/gi, '').toLowerCase()}${unfold ? '-open' : ''}${touch ? '-touch' : ''}${cycle ? `-cycle${cycle}` : ''}.html`;
+  const taps = Array.from({ length: cycle }, () => "document.querySelector('.sparkrow')?.click();").join('\n  ');
   const tap = `<script>/* harness only: tap the headline, then "${label}", the way a person does */
 addEventListener('load', () => setTimeout(() => {
   ${touch ? "document.documentElement.setAttribute('data-pointer', 'coarse');" : ''}
@@ -125,6 +162,7 @@ addEventListener('load', () => setTimeout(() => {
   const button = [...document.querySelectorAll('.row .line')]
     .find((line) => line.querySelector('.k')?.textContent === ${JSON.stringify(label)});
   button?.click();
+  ${taps}
 }, 600));</script>`;
   fs.writeFileSync(path.join(OUT_DIR, file), sectionHtml.replace('</body>', `${tap}</body>`));
   return file;
@@ -133,11 +171,11 @@ addEventListener('load', () => setTimeout(() => {
 /**
  * One mounted section. `unfold` taps the headline so the three lines show;
  * `open` then names a line to tap, so its detail shows too; `touch` marks the
- * frame the way a phone host does.
+ * frame the way a phone host does; `cycle` taps the clock row that many times.
  */
-const panel = (name, title, { width, open, unfold, touch } = {}) => `
+const panel = (name, title, { width, open, unfold, touch, cycle } = {}) => `
   <figure class="shot"><figcaption>${title}</figcaption>
-  <div class="surface"><iframe style="width:${width}px" src="${open || unfold || touch ? tappedPage(open ?? null, { unfold: !!(unfold || open), touch: !!touch }) : 'section.html'}" data-case="${name}" loading="eager"></iframe></div></figure>`;
+  <div class="surface"><iframe style="width:${width}px" src="${open || unfold || touch || cycle ? tappedPage(open ?? null, { unfold: !!(unfold || open), touch: !!touch, cycle: cycle ?? 0 }) : 'section.html'}" data-case="${name}" loading="eager"></iframe></div></figure>`;
 
 // What a host does: answer hello, answer the service's routes, and take the
 // section's height report and size the frame to it.
@@ -165,7 +203,15 @@ window.addEventListener('message', (event) => {
     send({ type: 'result', id: data.id, ok: false, code: fixture.rejected.code, error: fixture.rejected.error });
     return;
   }
-  const body = data.payload?.path === '/watch' ? { ok: true, connection: 'live', sessionId: 'ses_mount', push: true } : fixture;
+  const route = String(data.payload?.path ?? '');
+  if (route.startsWith('/timeline')) {
+    // The kept record: what 1.6's longer windows and replays read from.
+    const now = Date.now();
+    const blank = { sessionId: 'ses_mount', window: 30, stepMs: 1000, until: now, startAt: now - 30_000, at: now, rates: new Array(30).fill(0), firstAt: null, lastAt: null };
+    send({ type: 'result', id: data.id, ok: true, payload: { status: 200, body: JSON.stringify(fixture.timeline ?? blank) } });
+    return;
+  }
+  const body = route === '/watch' ? { ok: true, connection: 'live', sessionId: 'ses_mount', push: true } : fixture;
   send({ type: 'result', id: data.id, ok: true, payload: { status: 200, body: JSON.stringify(body) } });
 });
 `;
@@ -189,6 +235,8 @@ const checks = page('Gauge mounted', `
 <div class="grid">${panel('idle', 'idle, headline tapped', { width: 300, unfold: true })}${panel('idle', 'Took tapped', { width: 300, open: 'Took' })}${panel('idle', 'Model tapped', { width: 300, open: 'Model' })}${panel('writing', 'writing, Memory tapped', { width: 300, open: 'Memory' })}</div>
 <h2>a phone, 360 px, for a finger</h2>
 <div class="grid">${panel('idle', 'folded', { width: 360, touch: true })}${panel('idle', 'opened', { width: 360, touch: true, unfold: true })}</div>
+<h2>the kept windows</h2>
+<div class="grid">${panel('idle', 'settled: the clock rests at zero', { width: 300 })}${panel('replay', 'replay: opened 21 minutes after the chat ended', { width: 300 })}${panel('wide', 'the same chat over one hour', { width: 300, cycle: 2 })}${panel('idle', 'the clock row on a phone', { width: 360, touch: true })}</div>
 <h2>470 px wide</h2>
 <div class="grid">${panel('reading', 'a llama.cpp engine reading the prompt', { width: 470 })}${panel('compacting', 'a prompt being compacted', { width: 470 })}${panel('offmac', 'a machine with no memory reading', { width: 470 })}</div>
 <h2>the refusals</h2>

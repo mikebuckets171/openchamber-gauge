@@ -24,6 +24,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { createServiceHost } from '@openchamber/sdk';
 import { modelDisplayName } from '../shared/models';
 import { splitTurn, type TurnSplit } from '../shared/receipt';
@@ -1145,6 +1146,257 @@ const resetInFlight = (): void => {
   }
 };
 
+// --- timeline -----------------------------------------------------------------
+//
+// A session's own curve kept for an hour: for every second it was doing
+// something, what the headline said at that moment — the same per-bucket
+// "last said" the live curve reads off its samples. The timeline is what lets
+// a page widen its window to 5 or 60 minutes, keep drawing the flat tail a
+// finished turn leaves behind, and replay a session opened after it ended.
+// It stores hashed session ids, times and rate samples only — never text,
+// never a title — bounded: an hour per session, 50 sessions.
+//
+// The live map is keyed by the hash so a record read back from disk reaches
+// its session again: hashing the requested id finds it. The plaintext id rides
+// on the record only while this process is tracking it, to decide what must
+// not be evicted.
+
+/** One recorded second. Coarser than the live curve's buckets, finer than anything a longer window draws. */
+const TIMELINE_STEP_MS = 1_000;
+/** How far back one session's record reaches; 60 minutes is the longest window a page asks for. */
+const TIMELINE_SPAN_MS = 3_600_000;
+/** Sessions whose records are kept; a timeline is a handful of numbers, so this sits well above the live record map. */
+const TIMELINE_SESSIONS_CAP = 50;
+/** Room for a second service sharing the folder, same reasoning as `STATE_FILE_CAP`. */
+const TIMELINE_FILE_CAP = TIMELINE_SESSIONS_CAP * 2;
+/** Disk sees the recorder at most this often while a busy afternoon streams. */
+const TIMELINE_WRITE_MS = 15_000;
+/** Timeline file schema; a mismatch discards the file instead of guessing. */
+const TIMELINE_VERSION = 1;
+
+type Timeline = {
+  /** The session id while this process tracks it; empty for a record read back that nothing has re-attached to. */
+  id: string;
+  /** Bucket start (epoch second) to the rate the headline said then. Silent seconds are absent; absent reads as 0. */
+  rates: Map<number, number>;
+  /** Epoch ms of the earliest recorded activity, 0 until something was recorded. */
+  firstAt: number;
+  /** Epoch ms of the latest activity; the anchor a replay hangs its axis on. */
+  lastAt: number;
+  /** Eviction bookkeeping: a record nothing has entered goes first. */
+  seenAt: number;
+};
+
+/** Hashed session id -> its hour of record. */
+const timelines = new Map<string, Timeline>();
+
+/** What one session looks like on disk: [epoch second, rate] pairs, sparse because a silent second stores nothing. */
+type TimelineMemory = { first?: number; last: number; r: [number, number][] };
+
+/** 64 bits of the id's hash: collision-free in practice, and the file never names a session. */
+const timelineKey = (sessionId: string): string => createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+
+/** The timeline file beside the state file, same override and fallback rules. */
+const timelinePaths = (): string[] => {
+  const override = process.env.OPENCHAMBER_GAUGE_STATE;
+  if (override) return [`${override}.timelines.json`];
+  const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR;
+  const fallback = path.join(os.tmpdir(), 'openchamber-gauge-timelines.json');
+  return dataDir ? [path.join(dataDir, 'timelines.json'), fallback] : [fallback];
+};
+
+const timelineFor = (sessionId: string): Timeline => {
+  const key = timelineKey(sessionId);
+  const existing = timelines.get(key);
+  const now = Date.now();
+  if (existing) {
+    if (!existing.id) existing.id = sessionId;
+    existing.seenAt = now;
+    return existing;
+  }
+  const created: Timeline = { id: sessionId, rates: new Map(), firstAt: 0, lastAt: 0, seenAt: now };
+  timelines.set(key, created);
+  while (timelines.size > TIMELINE_SESSIONS_CAP) {
+    let oldestKey: string | null = null;
+    let oldestAt = Infinity;
+    for (const [hash, timeline] of timelines) {
+      const live = timeline.id !== ''
+        && (sessionStates.has(timeline.id) || watched.has(timeline.id) || timeline.id === watch?.sessionId || timeline.id === activeSessionId);
+      if (live) continue;
+      if (timeline.seenAt < oldestAt) {
+        oldestAt = timeline.seenAt;
+        oldestKey = hash;
+      }
+    }
+    if (oldestKey === null) break;
+    timelines.delete(oldestKey);
+  }
+  return created;
+};
+
+/**
+ * Stamp the second `at` with what the headline said, the way `computeCurve`
+ * stamps its bucket: only a rate above zero marks the bucket, so a silent
+ * second stays absent and reads as 0 without a number of its own.
+ */
+const recordTimeline = (sessionId: string | null, at: number, tps: number): void => {
+  if (!sessionId || !Number.isFinite(at) || at <= 0) return;
+  const timeline = timelineFor(sessionId);
+  if (tps > 0 && Number.isFinite(tps)) {
+    timeline.rates.set(Math.floor(at / TIMELINE_STEP_MS), Math.round(tps * 10) / 10);
+  }
+  if (at > timeline.lastAt) timeline.lastAt = at;
+  if (timeline.firstAt === 0 || at < timeline.firstAt) timeline.firstAt = at;
+  if (at > timeline.seenAt) timeline.seenAt = at;
+  timelineDirty = true;
+  scheduleTimelineWrite();
+};
+
+let timelineDirty = false;
+let timelineTimer: NodeJS.Timeout | null = null;
+
+/** Drop buckets past the hour, and records whose activity is entirely past it. */
+const sweepTimelines = (now: number): void => {
+  const cutoff = Math.floor((now - TIMELINE_SPAN_MS) / TIMELINE_STEP_MS);
+  for (const [hash, timeline] of timelines) {
+    for (const bucket of timeline.rates.keys()) {
+      if (bucket <= cutoff) timeline.rates.delete(bucket);
+    }
+    if (timeline.rates.size === 0 && timeline.lastAt <= now - TIMELINE_SPAN_MS) timelines.delete(hash);
+  }
+};
+
+/** Read one timeline file; anything unreadable is just empty. */
+const readTimelineFile = (file: string): Record<string, TimelineMemory> => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: unknown; sessions?: unknown };
+    if (!parsed || parsed.version !== TIMELINE_VERSION || !parsed.sessions || typeof parsed.sessions !== 'object') return {};
+    const out: Record<string, TimelineMemory> = {};
+    for (const [hash, raw] of Object.entries(parsed.sessions as Record<string, unknown>)) {
+      if (!/^[0-9a-f]{16}$/.test(hash)) continue;
+      const entry = raw as Partial<TimelineMemory> | null;
+      if (!entry || typeof entry.last !== 'number' || !Number.isFinite(entry.last) || entry.last <= 0) continue;
+      const pairs: [number, number][] = [];
+      for (const pair of Array.isArray(entry.r) ? entry.r : []) {
+        if (!Array.isArray(pair)) continue;
+        const [at, rate] = pair as [unknown, unknown];
+        if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) continue;
+        if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) continue;
+        pairs.push([Math.floor(at), Math.min(rate, 100_000)]);
+        if (pairs.length > TIMELINE_SPAN_MS / TIMELINE_STEP_MS) break;
+      }
+      out[hash] = { last: Math.round(entry.last), r: pairs };
+      if (Object.keys(out).length >= TIMELINE_FILE_CAP) break;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+};
+
+/** Restore records so a restarted service can answer long windows at once; anything past the hour is dropped. */
+const readPersistedTimelines = (): void => {
+  const now = Date.now();
+  for (const file of timelinePaths()) {
+    const stored = readTimelineFile(file);
+    const hashes = Object.keys(stored);
+    if (hashes.length === 0) return;
+    for (const hash of hashes) {
+      const entry = stored[hash]!;
+      const lastAt = entry.last * 1000;
+      if (lastAt < now - TIMELINE_SPAN_MS) continue;
+      const rates = new Map<number, number>();
+      let firstAt = lastAt;
+      for (const [bucket, rate] of entry.r) {
+        if (bucket * 1000 < now - TIMELINE_SPAN_MS) continue;
+        rates.set(bucket, rate);
+        if (bucket * 1000 < firstAt) firstAt = bucket * 1000;
+      }
+      timelines.set(hash, { id: '', rates, firstAt, lastAt, seenAt: lastAt });
+    }
+    return;
+  }
+};
+
+const writeTimelines = (): void => {
+  const own: Record<string, TimelineMemory> = {};
+  for (const [hash, timeline] of timelines) {
+    const pairs: [number, number][] = [];
+    for (const [bucket, rate] of timeline.rates) pairs.push([bucket, rate]);
+    pairs.sort((a, b) => a[0] - b[0]);
+    if (pairs.length === 0) continue;
+    own[hash] = { first: pairs[0]![0], last: Math.round(timeline.lastAt / 1000), r: pairs };
+  }
+  for (const file of timelinePaths()) {
+    try {
+      // Same overlay as the state file: two services sharing a workspace each
+      // keep their own records instead of taking turns overwriting the file.
+      const foreign = Object.entries(readTimelineFile(file)).filter(([hash]) => own[hash] === undefined);
+      const sessions: Record<string, unknown> = { ...own };
+      for (const [hash, memory] of foreign.slice(0, Math.max(0, TIMELINE_FILE_CAP - Object.keys(own).length))) {
+        sessions[hash] = memory;
+      }
+      const payload = JSON.stringify({ version: TIMELINE_VERSION, savedAt: Date.now(), sessions });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmp, payload, 'utf8');
+      fs.renameSync(tmp, file);
+      return;
+    } catch {
+      // A folder that cannot be written: the longer windows simply start fresh next time.
+    }
+  }
+};
+
+const flushTimelines = (): void => {
+  if (timelineTimer) {
+    clearTimeout(timelineTimer);
+    timelineTimer = null;
+  }
+  if (!timelineDirty) return;
+  timelineDirty = false;
+  sweepTimelines(Date.now());
+  writeTimelines();
+};
+
+/** Recording is continuous; disk is not. A busy turn's seconds land together. */
+const scheduleTimelineWrite = (): void => {
+  if (timelineTimer) return;
+  timelineTimer = setTimeout(() => {
+    timelineTimer = null;
+    flushTimelines();
+  }, TIMELINE_WRITE_MS);
+  timelineTimer.unref?.();
+};
+
+/**
+ * One drawn window from the record: `buckets` whole seconds ending at the
+ * bucket edge at or before `until`, oldest first. A session with no record
+ * answers all zeros and no times: the page draws its resting line, not a
+ * phantom shape.
+ */
+const timelineSlice = (
+  sessionId: string | null,
+  buckets: number,
+  until: number,
+): { startAt: number; at: number; rates: number[]; firstAt: number | null; lastAt: number | null } => {
+  const timeline = sessionId ? timelines.get(timelineKey(sessionId)) ?? null : null;
+  const edge = Math.floor(until / TIMELINE_STEP_MS);
+  const rates = new Array<number>(buckets).fill(0);
+  if (timeline) {
+    for (const [bucket, rate] of timeline.rates) {
+      if (bucket >= edge - buckets && bucket < edge) rates[bucket - (edge - buckets)] = rate;
+    }
+  }
+  return {
+    startAt: (edge - buckets) * TIMELINE_STEP_MS,
+    at: edge * TIMELINE_STEP_MS,
+    rates,
+    firstAt: timeline && timeline.firstAt > 0 ? timeline.firstAt : null,
+    lastAt: timeline && timeline.lastAt > 0 ? timeline.lastAt : null,
+  };
+};
+
 const turnTtftMs = (): number | null => (
   turnExecAt !== null && turnStartedAt !== null
     ? Math.max(0, turnStartedAt - turnExecAt)
@@ -1708,6 +1960,9 @@ const recordChars = (messageID: string, partID: string, kind: Sample['kind'], ch
   // Before this turn has a speed of its own the headline still shows the last
   // reply's, and so does the curve.
   sample.tps = headlineFigure(now)?.tps ?? lastTurn?.lastStep?.tps ?? lastTurn?.tokensPerSecond ?? 0;
+  // The same history kept: this second's rate goes on the session's timeline,
+  // which is what the 5-minute, 60-minute and replay windows draw from.
+  recordTimeline(activeSessionId, now, sample.tps);
 };
 
 /**
@@ -2896,10 +3151,37 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === '/timeline') {
+    // The kept history behind the drawn window: whole 1-second buckets, so a
+    // page can widen its window or anchor it on a finished session's end.
+    const now = Date.now();
+    const requested = readString(url.searchParams.get('sessionId')) || watch?.sessionId || null;
+    const windowRaw = Number(url.searchParams.get('window'));
+    const windowSec = Number.isFinite(windowRaw)
+      ? Math.min(TIMELINE_SPAN_MS / 1000, Math.max(30, Math.round(windowRaw)))
+      : 30;
+    const untilRaw = Number(url.searchParams.get('until'));
+    const until = Number.isFinite(untilRaw) && untilRaw > 0 ? Math.min(untilRaw, now) : now;
+    const slice = timelineSlice(requested, windowSec, until);
+    json(res, 200, {
+      sessionId: requested,
+      window: windowSec,
+      stepMs: TIMELINE_STEP_MS,
+      until,
+      startAt: slice.startAt,
+      at: slice.at,
+      rates: slice.rates,
+      firstAt: slice.firstAt,
+      lastAt: slice.lastAt,
+    });
+    return;
+  }
+
   json(res, 404, { error: 'not-found' });
 });
 
 readPersisted();
+readPersistedTimelines();
 server.listen(port, '127.0.0.1', () => {
   // `service.keepRunning` starts this process with the host, not with a page.
   // Subscribe immediately so background counting begins before anyone opens
@@ -2909,6 +3191,7 @@ server.listen(port, '127.0.0.1', () => {
 
 const shutdown = (): void => {
   flushPersist();
+  flushTimelines();
   stopStream();
   server.close(() => process.exit(0));
   // A connection a page left open must not hold a process that was told to go.
