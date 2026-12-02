@@ -772,6 +772,47 @@ for (const surface of SURFACES) {
     JSON.stringify(localLine && localLine.textContent),
   );
 
+  // The value row: the same steps at published list prices, beside the billed
+  // cost and never in place of it. No published price says so and guesses
+  // nothing; the notes name the steps the figure leaves out; an older service
+  // says nothing about value at all.
+  {
+    const priced = runGuest(surface.bundle, surface.url, {
+      locale: 'en',
+      rate: { ...RATE, cache: { ...RATE.cache, value: 1.1876, unpriced: 0, unvalued: 0 } },
+    });
+    await settle();
+    const pricedLine = findLine(priced.rootEl, 'Model');
+    check(`${surface.name}: the value is at list price, beside the billed cost`,
+      pricedLine !== null && pricedLine.textContent.includes('Cost this chat$0.42At list price$1.19'),
+      JSON.stringify(pricedLine && pricedLine.textContent));
+    const unknown = runGuest(surface.bundle, surface.url, {
+      locale: 'en',
+      rate: { ...RATE, cache: { ...RATE.cache, value: null, unpriced: 8, unvalued: 0 } },
+    });
+    await settle();
+    const unknownLine = findLine(unknown.rootEl, 'Model');
+    check(`${surface.name}: a model with no published price says so and guesses nothing`,
+      unknownLine !== null && unknownLine.textContent.includes('At list priceno published price'),
+      JSON.stringify(unknownLine && unknownLine.textContent));
+    const partial = runGuest(surface.bundle, surface.url, {
+      locale: 'en',
+      rate: { ...RATE, cache: { ...RATE.cache, value: 0.5, unpriced: 2, unvalued: 3 } },
+    });
+    await settle();
+    const partialLine = findLine(partial.rootEl, 'Model');
+    check(`${surface.name}: the value names the steps it leaves out`,
+      partialLine !== null && partialLine.textContent.includes('At list price$0.50 · 2 with no published price · older steps not priced'),
+      JSON.stringify(partialLine && partialLine.textContent));
+    // RATE's cache carries no value fields at all: an older service's answer.
+    const older = runGuest(surface.bundle, surface.url, { locale: 'en', rate: RATE });
+    await settle();
+    const olderLine = findLine(older.rootEl, 'Model');
+    check(`${surface.name}: an older service's cache says nothing about value`,
+      olderLine !== null && olderLine.textContent.includes('At list price—'),
+      JSON.stringify(olderLine && olderLine.textContent));
+  }
+
   // The page tells the service which model the chat is on. The service needs
   // it to say which model is in play, which is not the model the engine holds.
   const withModel = runGuest(surface.bundle, surface.url, {
@@ -1336,7 +1377,7 @@ for (const surface of SURFACES) {
     const withTree = {
       ...RATE, busy: true, toolActive: true, turn: { active: true, ttftMs: 800 },
       running: { tps: 38.6, source: 'estimate', tokens: 1200, durationMs: 30_000 },
-      tree: { total: 96.4, members: [{ id: 'ses_c1', tps: 31.2, tokens: 820 }, { id: 'ses_c2', tps: 26.6, tokens: 1400 }] },
+      tree: { total: 96.4, members: [{ id: 'ses_c1', tps: 31.2, tokens: 820, value: 0.0123 }, { id: 'ses_c2', tps: 26.6, tokens: 1400, value: null }] },
       curve: [0, 60, 88, 96], curveAt: now, curveStart: now - 3750,
     };
     const guest = runGuest(surface.bundle, surface.url, { locale: 'en', rate: withTree, reduce: true });
@@ -1361,6 +1402,8 @@ for (const surface of SURFACES) {
     check(`${surface.name}: the line splits the tree into each member's own speed and tokens`,
       rows.length === 2 && rows[0].includes('31.2') && rows[0].includes('820')
         && rows[1].includes('26.6') && rows[1].includes('1.4k'), JSON.stringify(rows));
+    check(`${surface.name}: a member's own list value is on its row, and a member with no price has none`,
+      rows[0].includes('$0.01') && !rows[1].includes('$'), JSON.stringify(rows));
     guest.push('rate', { session: SESSION, rate: { ...withTree, tree: null, toolActive: false } });
     await settle();
     check(`${surface.name}: no subagent working takes the line away and the step carries the headline again`,

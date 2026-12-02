@@ -30,6 +30,7 @@ import { modelDisplayName } from '../shared/models';
 import { splitTurn, type TurnSplit } from '../shared/receipt';
 import { tokensFromChars } from '../shared/tokens';
 import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
+import { listValue, resolveListPrice } from './prices';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -217,6 +218,8 @@ type StepUsage = {
   cost: number;
   /** Whether the provider sent a `tokens.cache` block at all. */
   hasCache: boolean;
+  /** The step's list value in USD; null when its model has no published price. */
+  list: number | null;
 };
 
 /** One settled step as the two hit rates remember it. */
@@ -261,6 +264,12 @@ type CacheTotals = {
   reasoning: number;
   cost: number;
   last: StepCachePoint | null;
+  /** Σ list value of the priced steps, USD: what the tokens would cost at published prices. */
+  list: number;
+  /** Steps that went through value accounting (every step since Gauge began counting it). */
+  valued: number;
+  /** Of those, the steps whose model has a published price. */
+  priced: number;
   /** Rate of the step before `last`; a retry needs it to recompute the delta. */
   prevHitRate: number | null;
   /** Totals already folded into a finished turn: the base of the next snapshot. */
@@ -282,6 +291,10 @@ type StepFolded = {
   miss: number;
   input: number;
   write: number;
+  /** Its list value, and whether it was counted in the value totals at all. */
+  list: number;
+  valued: boolean;
+  priced: boolean;
 };
 
 /** A session's durable numbers, as written to disk and read back on startup. */
@@ -323,6 +336,9 @@ function emptyCache(): CacheTotals {
     reasoning: 0,
     cost: 0,
     last: null,
+    list: 0,
+    valued: 0,
+    priced: 0,
     prevHitRate: null,
     turnBase: null,
     lastStep: null,
@@ -330,7 +346,7 @@ function emptyCache(): CacheTotals {
 }
 
 /** One settled step's provider usage; a missing `cache` block means "not reported". */
-const stepUsageFrom = (tokens: Record<string, unknown>, cost: number): StepUsage => {
+const stepUsageFrom = (tokens: Record<string, unknown>, cost: number, list: number | null): StepUsage => {
   const block = readRecord(tokens.cache);
   return {
     input: readNumber(tokens.input),
@@ -340,7 +356,26 @@ const stepUsageFrom = (tokens: Record<string, unknown>, cost: number): StepUsage
     reasoning: readNumber(tokens.reasoning),
     cost,
     hasCache: block !== null,
+    list,
   };
+};
+
+/**
+ * What a settled step's tokens are worth at its model's published price, in
+ * USD; null when no price is known for the model it ran on.
+ */
+const stepListValue = (step: StepRecord, tokens: Record<string, unknown>): number | null => {
+  const price = resolveListPrice(step.provider, step.model);
+  if (!price) return null;
+  const block = readRecord(tokens.cache);
+  const value = listValue(price, {
+    input: readNumber(tokens.input),
+    cacheRead: block ? readNumber(block.read) : 0,
+    cacheWrite: block ? readNumber(block.write) : 0,
+    output: readNumber(tokens.output),
+    reasoning: readNumber(tokens.reasoning),
+  });
+  return Number.isFinite(value) ? value : null;
 };
 
 /**
@@ -368,6 +403,9 @@ const foldCacheStep = (
     agg.output -= before.output;
     agg.reasoning -= before.reasoning;
     agg.cost -= before.cost;
+    agg.list -= before.list;
+    if (before.valued) agg.valued = Math.max(0, agg.valued - 1);
+    if (before.priced) agg.priced = Math.max(0, agg.priced - 1);
     agg.steps = Math.max(0, agg.steps - 1);
     if (before.cached) {
       agg.hit -= before.hit;
@@ -382,12 +420,20 @@ const foldCacheStep = (
   agg.output += usage.output;
   agg.reasoning += usage.reasoning;
   agg.cost += usage.cost;
+  agg.valued += 1;
+  if (usage.list !== null) {
+    agg.list += usage.list;
+    agg.priced += 1;
+  }
   const hit = usage.cacheRead;
   const miss = usage.input + usage.cacheWrite;
   agg.lastStep = {
     sessionId,
     messageID,
     cost: usage.cost,
+    list: usage.list ?? 0,
+    valued: true,
+    priced: usage.list !== null,
     output: usage.output,
     reasoning: usage.reasoning,
     cached: usage.hasCache,
@@ -429,10 +475,17 @@ const foldCacheStep = (
 /** Record a settled step into every watched conversation it belongs to. */
 const recordCacheStep = (sessionId: string, messageID: string, usage: StepUsage, now: number): void => {
   if (!sessionId) return;
+  let folded = false;
   for (const root of watchedRootsFor(sessionId)) {
     const state = sessionStates.get(root);
-    if (state) foldCacheStep(state.cache, sessionId, messageID, usage, now);
+    if (state) {
+      foldCacheStep(state.cache, sessionId, messageID, usage, now);
+      folded = true;
+    }
   }
+  // The totals are what a restart must keep. A step with no text (a tool-only
+  // step) never reaches the turn's own save, so the fold asks for one itself.
+  if (folded) schedulePersist();
 };
 
 /**
@@ -488,6 +541,12 @@ type CacheWire = {
   cost: number;
   last: StepCachePoint | null;
   prevHitRate: number | null;
+  /** USD at published list prices, over the steps that have one; null when none does. */
+  value: number | null;
+  /** Steps counted in the value whose model has no published price. */
+  unpriced: number;
+  /** Steps from before value counting began (an older Gauge's record). */
+  unvalued: number;
 };
 
 /** What both surfaces receive; null until a step settles. */
@@ -506,6 +565,9 @@ const cacheWire = (agg: CacheTotals): CacheWire | null => (
     cost: agg.cost,
     last: agg.last,
     prevHitRate: agg.prevHitRate,
+    value: agg.priced > 0 ? agg.list : null,
+    unpriced: Math.max(0, agg.valued - agg.priced),
+    unvalued: Math.max(0, agg.steps - agg.valued),
   }
 );
 
@@ -531,6 +593,10 @@ const restoreCache = (raw: unknown): CacheTotals => {
   agg.output = readNumber(rec.output);
   agg.reasoning = readNumber(rec.reasoning);
   agg.cost = readNumber(rec.cost);
+  // A record from before value counting has none of these: it reads as unvalued.
+  agg.list = readNumber(rec.list);
+  agg.valued = readNumber(rec.valued);
+  agg.priced = readNumber(rec.priced);
   const last = readRecord(rec.last);
   if (last && typeof last.sessionId === 'string') {
     agg.last = {
@@ -563,6 +629,9 @@ const restoreCache = (raw: unknown): CacheTotals => {
       sessionId: step.sessionId,
       messageID: step.messageID,
       cost: readNumber(step.cost),
+      list: readNumber(step.list),
+      valued: step.valued === true,
+      priced: step.priced === true,
       output: readNumber(step.output),
       reasoning: readNumber(step.reasoning),
       cached: step.cached === true,
@@ -657,6 +726,10 @@ type StepRecord = {
   toolSince: number | null;
   /** The model this step ran on. */
   model: string;
+  /** The provider the model was reached through (`model.providerID`), when the step names one. */
+  provider: string | null;
+  /** The step's list value in USD, once it has settled; null when its model has no published price. */
+  list: number | null;
   /** The local engine's own figures for this step's reply, once claimed. */
   engine: { tps: number; tokens: number } | null;
 };
@@ -1520,7 +1593,7 @@ const claimPrefills = (now: number): void => {
 // reading carries the split so the Tree line can show each member's own
 // figure. A subagent's own session keeps its own numbers either way.
 
-type TreeMember = { id: string; tps: number | null; tokens: number };
+type TreeMember = { id: string; tps: number | null; tokens: number; value: number | null };
 type TreeReading = { total: number | null; members: TreeMember[] };
 
 /** Every session below `rootId`, at any depth: a subagent's own subagents are part of the tree too. */
@@ -1577,7 +1650,7 @@ const treeReading = (rootId: string, now: number): TreeReading | null => {
     const figure = streamingNow(state) ? headlineFor(state, now) : null;
     const tokens = turnTokensFor(state);
     if (!figure && tokens === 0) continue;
-    members.push({ id, tps: figure ? figure.tps : null, tokens });
+    members.push({ id, tps: figure ? figure.tps : null, tokens, value: turnValueFor(state) });
     if (figure) {
       below += figure.tps;
       belowFigures += 1;
@@ -1588,6 +1661,23 @@ const treeReading = (rootId: string, now: number): TreeReading | null => {
   const own = streamingNow(rootState) ? headlineFor(rootState, now) : null;
   const total = belowFigures > 0 ? below + (own?.tps ?? 0) : null;
   return { total, members };
+};
+
+/**
+ * A session's list value so far in its current turn: the settled steps that
+ * have a published price, in USD. Null when none of them does, so a subagent
+ * on a model without a price reads "no published price", not $0.
+ */
+const turnValueFor = (state: SessionState): number | null => {
+  let value = 0;
+  let priced = false;
+  for (const id of state.turnStepOrder) {
+    const step = state.steps.get(id);
+    if (!step || step.list === null) continue;
+    value += step.list;
+    priced = true;
+  }
+  return priced ? value : null;
 };
 
 /** A session's tokens so far in its current turn: settled counts plus what has streamed. */
@@ -1672,6 +1762,8 @@ const stepFor = (messageID: string, now: number): StepRecord => {
       toolOpen: 0,
       toolSince: null,
       model: currentModel,
+      provider: null,
+      list: null,
       engine: null,
     };
     steps.set(messageID, step);
@@ -2582,6 +2674,7 @@ const dispatchEvent = (event: RawEvent, now: number): void => {
     step.startAt = Math.min(step.startAt, startAt);
     step.startObserved = true;
     step.model = currentModel;
+    step.provider = readString(readRecord(payload.model)?.providerID) || step.provider;
     return;
   }
 
@@ -2596,10 +2689,15 @@ const dispatchEvent = (event: RawEvent, now: number): void => {
     // steps with no generated tokens, while a tool-only step can still carry
     // a whole prompt's worth of cache hits.
     const messageID = readString(payload.assistantMessageID);
+    // The step's list value is what its tokens cost at its model's published
+    // price. It is kept on the step too, for the subagent tree's own sum.
+    const record = messageID ? steps.get(messageID) : undefined;
+    const list = record ? stepListValue(record, tokens) : null;
+    if (record) record.list = list;
     recordCacheStep(
       readString(payload.sessionID),
       messageID || `step@${now}`,
-      stepUsageFrom(tokens, readNumber(payload.cost)),
+      stepUsageFrom(tokens, readNumber(payload.cost), list),
       now,
     );
     settleStep(

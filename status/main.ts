@@ -48,6 +48,12 @@ type CacheInfo = {
   cost: number;
   last: CachePoint | null;
   prevHitRate: number | null;
+  /** The same steps at published list prices, USD; null when no counted step has a price. Absent from an older service. */
+  value?: number | null;
+  /** Counted steps whose model has no published price. */
+  unpriced?: number;
+  /** Steps from before value counting began, which the value does not include. */
+  unvalued?: number;
 };
 
 type GaugeWire = {
@@ -123,7 +129,7 @@ type RateResponse = {
    * until then), and the Tree line shows each member's speed and tokens.
    * Absent from an older service; null when nothing below the chat is busy.
    */
-  tree?: { total: number | null; members: Array<{ id: string; tps: number | null; tokens: number }> } | null;
+  tree?: { total: number | null; members: Array<{ id: string; tps: number | null; tokens: number; value?: number | null }> } | null;
   /** Gauge's own readings; absent from an older service. */
   gauge?: GaugeWire;
 };
@@ -181,6 +187,10 @@ const COPY = {
     left: '剩余',
     model: '模型',
     cost: '本对话费用',
+    listValue: '按表价计',
+    noPrice: '无公开价格',
+    unpricedSteps: '无公开价格',
+    olderNotPriced: '更早的步骤未计价',
     cacheHit: '缓存命中',
     clock30: '30秒',
     clock5: '5分钟',
@@ -232,6 +242,10 @@ const COPY = {
     left: 'left',
     model: 'Model',
     cost: 'Cost this chat',
+    listValue: 'At list price',
+    noPrice: 'no published price',
+    unpricedSteps: 'with no published price',
+    olderNotPriced: 'older steps not priced',
     cacheHit: 'Cache hit',
     clock30: '30s',
     clock5: '5m',
@@ -493,11 +507,14 @@ lineReply.detail.append(segs, receiptCaption, itemMostly.root, itemSpeed.root, i
 // rates, the local engine's reading with its quantization, and the full name.
 const lineModel = makeLine('model');
 const itemCost = makeItem(true);
+// What the same tokens cost at published list prices. Kept apart from what the
+// provider billed: a subscription bills nothing and still has a list value.
+const itemValue = makeItem(true);
 const itemCache = makeItem();
 const cacheMeters = makeMeters(2);
 const itemEngine = makeItem();
 const modelId = el('div', 'sub id');
-lineModel.detail.append(itemCost.root, itemCache.root, cacheMeters.root, itemEngine.root, modelId);
+lineModel.detail.append(itemCost.root, itemValue.root, itemCache.root, cacheMeters.root, itemEngine.root, modelId);
 
 // Memory: what the Mac is using. Behind it, the meter, the swap and the
 // kernel's own pressure level.
@@ -598,6 +615,12 @@ const formatPct = (value: number | null | undefined): string => (
 );
 
 /** What the provider charged, or a dash when it reported nothing. */
+/** A list value: dollars and cents, with a floor so a small value does not read as zero. */
+const formatValue = (usd: number): string => {
+  if (usd <= 0) return '$0.00';
+  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+};
+
 const formatCost = (cost: number | null | undefined): string => {
   if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) return '—';
   return cost < 0.01 ? '<$0.01' : `$${cost.toFixed(2)}`;
@@ -1084,7 +1107,7 @@ const paintTree = (rate: RateResponse | null): void => {
     openKey = null;
     applyOpen();
   }
-  const sig = members.map((member) => `${member.id}:${member.tps ?? '-'}:${member.tokens}`).join(';');
+  const sig = members.map((member) => `${member.id}:${member.tps ?? '-'}:${member.tokens}:${member.value ?? '-'}`).join(';');
   if (sig !== treeSignature) {
     treeSignature = sig;
     treeList.replaceChildren();
@@ -1093,6 +1116,7 @@ const paintTree = (rate: RateResponse | null): void => {
       const parts = [`${copy.subagent} ${i + 1}`];
       if (member.tps !== null && member.tps > 0) parts.push(`${formatTps(member.tps)} ${copy.unit}`);
       if (member.tokens > 0) parts.push(compactTokens(member.tokens));
+      if (typeof member.value === 'number') parts.push(formatValue(member.value));
       row.textContent = parts.join(' · ');
       treeList.append(row);
     }
@@ -1121,6 +1145,20 @@ const paintModel = (gauge: GaugeWire | null | undefined, info: CacheInfo | null 
 
   const cost = formatCost(info?.cost);
   itemCost.value.textContent = cost;
+
+  // The value line: the same steps at list price. "No published price" when
+  // no counted step has one; the notes say which steps are not in the figure.
+  itemValue.label.textContent = copy.listValue;
+  // An older service sends no value at all: that is "not known", not "no price".
+  if (!info || info.steps === 0 || info.value === undefined) {
+    itemValue.value.textContent = '—';
+  } else {
+    const parts: string[] = [];
+    parts.push(typeof info.value === 'number' ? formatValue(info.value) : copy.noPrice);
+    if (typeof info.value === 'number' && (info.unpriced ?? 0) > 0) parts.push(`${info.unpriced} ${copy.unpricedSteps}`);
+    if ((info.unvalued ?? 0) > 0) parts.push(copy.olderNotPriced);
+    itemValue.value.textContent = parts.join(' · ');
+  }
 
   // The cache: the last settled step's hit rate and the conversation's.
   const cached = !!info && info.steps > 0 && info.hit + info.miss > 0;

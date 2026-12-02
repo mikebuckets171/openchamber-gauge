@@ -37,11 +37,15 @@ const CLOUD_TURN = {
 const CACHE = {
   startedAt: NOW - 600_000, steps: 8, sessions: 2, hit: 192_000, miss: 38_000, hitRate: 83.5,
   write: 0, output: 110, reasoning: 0, cost: 0.4234,
+  // What the same tokens cost at published list prices: more than the billed
+  // $0.42, and every counted step has a price.
+  value: 1.1876, unpriced: 0, unvalued: 0,
   last: { at: NOW, sessionId: 'ses_mount', messageID: 'm', hit: 1600, miss: 100, hitRate: 94.1, delta: 1.2 },
   prevHitRate: 92.9,
 };
 // A local engine bills nothing, so its chat has no cost to show.
-const LOCAL_CACHE = { ...CACHE, cost: 0 };
+// A local engine bills nothing and has no published price either.
+const LOCAL_CACHE = { ...CACHE, cost: 0, value: null, unpriced: 8, unvalued: 0 };
 const mac = (pressure, used, swap = 0) => ({ pressure, usedBytes: used * GB, totalBytes: 48 * GB, swapUsedBytes: swap * GB, at: NOW });
 const base = (over) => ({
   connection: 'live', error: null, errorKind: null, sessionId: 'ses_mount', busy: false, waiting: null,

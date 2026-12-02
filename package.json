@@ -71,7 +71,8 @@
     "build:status": "bunx openchamber-guest-bundle status/main.ts status/main.js",
     "build:service": "bunx openchamber-guest-bundle --node service/main.ts service/main.js",
     "type-check": "tsc --noEmit",
-    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node --test bridge/opencode/*.test.js",
+    "sync-prices": "node scripts/sync-prices.mjs",
+    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node scripts/prices.mjs && node --test bridge/opencode/*.test.js",
     "test:bridge": "node --test bridge/opencode/*.test.js"
   },
   "dependencies": {
