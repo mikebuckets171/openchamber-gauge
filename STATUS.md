@@ -1,11 +1,11 @@
 # Gauge
 
-Published: **1.6.0**. Installed on the Mac: **2.0.0-dev.2** (build `29d2175`),
-from `feature/token-meter-base`, built on Token Meter v2.1.0 (`4732904`).
+Release: **2.0.0**, built on Token Meter v2.1.0 (`4732904`).
+The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
 and time marks; the output graph, replay and step history remain Token Meter's.
 Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
-Billed and list prices are separate; the offline book covers 969 models.
+Billed and list prices are separate; the offline book covers 967 models.
 
 Work Status shows current speed, the clock or progress bar, and eight usage
 counters before any tap. The rail starts with output history, session totals

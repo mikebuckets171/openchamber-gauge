@@ -1,9 +1,9 @@
 # Gauge
 
 Gauge shows how fast an OpenChamber chat is writing, where the reply spent its
-time, and what the tokens cost. This branch builds the next Gauge on
+time, and what the tokens cost. [Gauge 2.0.0](https://github.com/mikebuckets171/openchamber-gauge/tree/v2.0.0)
+uses the output meter and step history from
 [Token Meter v2.1.0](https://github.com/omkardamame/openchamber-token-meter/tree/v2.1.0).
-The published release is [Gauge 1.6.0](https://github.com/mikebuckets171/openchamber-gauge/tree/v1.6.0).
 
 Gauge reads; it never sends inference, starts a render or changes a setting.
 
@@ -163,8 +163,9 @@ an earlier Gauge again keeps its numbers — 1.0 reads the file the earlier one
 wrote and moves them where 1.0 keeps them. The built JavaScript files are in the
 repository, so a Git install needs no dependency install and no build.
 
-Then turn **Gauge** on under **Work Status → Choose sections**. The preview
-branch also contributes the **Gauge** rail panel.
+Then turn **Gauge** on under **Work Status → Choose sections**. Select
+**Gauge** in the rail to open the full meter. Existing installs receive 2.0
+through the same repository.
 
 ## Verify
 

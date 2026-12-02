@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0
+
+- Work Status shows live output and eight usage counters without a tap. When
+  writing stops, the headline returns to zero; **Last step** shows the finished
+  speed. Tap the headline for **Took**, **Model** and **Memory**.
+- The new **Gauge** rail panel opens with the output graph, session totals and
+  per-step history. Zoom the graphs, filter steps by subagent, or reopen a saved
+  recording on its **ended** axis.
+- Both views use Token Meter's output samples. Prompt processing gets its own
+  progress bar and time marks; it never counts as generated output. An engine's
+  measured speed stays with the step that produced it.
+- **Billed** and **At list price** stay separate. The bundled price book covers
+  967 models from 21 providers. Models without a published price are identified.
+  The update uses the same extension ID, saved data folder and permissions as 1.6.
+
 ## 1.6.0
 
 A clock that keeps its place, subagents in the total, and what the tokens cost
