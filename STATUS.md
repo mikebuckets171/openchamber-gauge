@@ -1,9 +1,9 @@
 # Gauge
 
-The 1.6.0 release commit (`15219b1`) is staged in the installed clone for final
-checks, but not published. All four milestones and the look-round picks are in;
-the price book was refreshed from models.dev on 2026-12-02. `npm test`,
-`bunx tsc --noEmit`, `against-engine-log.mjs` (4/4), and
+1.6.0 is published: annotated tag `v1.6.0` points to `15219b1`; CI passed on
+`main` through `4103dd5`. The installed clone is updated to 1.6.0 and its
+service is running. The price book was refreshed from models.dev on 2026-12-02.
+`npm test`, `bunx tsc --noEmit`, `against-engine-log.mjs` (4/4), and
 `bunx openchamber-guest-check` pass.
 
 - The clock keeps one hour of each watched chat's speed history. Tap to switch
@@ -18,13 +18,10 @@ the price book was refreshed from models.dev on 2026-12-02. `npm test`,
 
 ## Next
 
-- Before publishing, verify `/timeline` and the value fields through a live
-  OpenChamber Status panel, with a session actually watched, and inspect the
-  Status tab on the physical iPhone during a live reply. The live Gauge service
-  returns HTTP 200 for `/timeline` and `/rate`, but has no watched session yet;
-  iPhone Mirroring is closed, so neither live check is complete.
-- Then push `main`, create annotated tag `v1.6.0`, watch CI, update the installed
-  clone with `git pull --ff-only`, and reload the Work Status panel. The listing
-  email remains on hold.
+- Live `/timeline` through a watched Status panel and the physical iPhone
+  Status-tab appearance were not checked before release, per Michael's direction
+  to deploy. The service's direct endpoints returned HTTP 200 without a watched
+  session. Verify during a future live reply.
+- The listing email remains on hold.
 - Known limits: a subagent's prompt reading is not drawn on the chat's curve;
   Claude Agent routes need a catalogue model name to get a list value.
