@@ -731,7 +731,7 @@ for (const surface of SURFACES) {
   );
   check(
     `${surface.name}: the cost has its own entry behind the line`,
-    cloudLine !== null && cloudLine.textContent.includes('Cost this chat$0.42'),
+    cloudLine !== null && cloudLine.textContent.includes('Billed$0.42'),
     JSON.stringify(cloudLine && cloudLine.textContent),
   );
   check(
@@ -767,7 +767,7 @@ for (const surface of SURFACES) {
   check(
     `${surface.name}: a local chat names the model, its quantization behind the line and no cost`,
     localLine !== null && findByClass(localLine, 'v').textContent === 'Qwen3.8-Flash-Next-GSQ-RCO'
-      && localLine.textContent.includes('Cost this chat—')
+      && localLine.textContent.includes('Billed—')
       && localLine.textContent.includes('Engine holdsthis model · IQ3_XXS'),
     JSON.stringify(localLine && localLine.textContent),
   );
@@ -784,7 +784,7 @@ for (const surface of SURFACES) {
     await settle();
     const pricedLine = findLine(priced.rootEl, 'Model');
     check(`${surface.name}: the value is at list price, beside the billed cost`,
-      pricedLine !== null && pricedLine.textContent.includes('Cost this chat$0.42At list price$1.19'),
+      pricedLine !== null && pricedLine.textContent.includes('Billed$0.42At list price$1.19'),
       JSON.stringify(pricedLine && pricedLine.textContent));
     const unknown = runGuest(surface.bundle, surface.url, {
       locale: 'en',

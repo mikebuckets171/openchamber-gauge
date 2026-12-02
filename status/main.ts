@@ -186,7 +186,8 @@ const COPY = {
     queued: '排队',
     left: '剩余',
     model: '模型',
-    cost: '本对话费用',
+    cost: '已计费',
+    tokens: 'tokens',
     listValue: '按表价计',
     noPrice: '无公开价格',
     unpricedSteps: '无公开价格',
@@ -241,7 +242,8 @@ const COPY = {
     queued: 'queued',
     left: 'left',
     model: 'Model',
-    cost: 'Cost this chat',
+    cost: 'Billed',
+    tokens: 'tokens',
     listValue: 'At list price',
     noPrice: 'no published price',
     unpricedSteps: 'with no published price',
@@ -1115,7 +1117,7 @@ const paintTree = (rate: RateResponse | null): void => {
       const row = el('div', 'sub');
       const parts = [`${copy.subagent} ${i + 1}`];
       if (member.tps !== null && member.tps > 0) parts.push(`${formatTps(member.tps)} ${copy.unit}`);
-      if (member.tokens > 0) parts.push(compactTokens(member.tokens));
+      if (member.tokens > 0) parts.push(`${compactTokens(member.tokens)} ${copy.tokens}`);
       if (typeof member.value === 'number') parts.push(formatValue(member.value));
       row.textContent = parts.join(' · ');
       treeList.append(row);
