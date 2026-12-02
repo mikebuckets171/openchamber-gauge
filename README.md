@@ -8,10 +8,13 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
 
 ## What it shows
 
-![The opened section after a cloud reply, the live speed trace above a memory warning, and the same strip showing prompt progress](docs/gauge.jpg)
+![The opened section after a cloud reply, the live speed trace above a memory warning, and a local engine's prompt reading drawn on the clock](docs/gauge.jpg)
 
-At rest Gauge is one line: the speed, and the state beside it. While a reply is
-written the last 30 seconds of speed draw under it. A tap on that line opens
+At rest Gauge is one line: the speed, and the state beside it. Under it is the
+clock: the last 30 seconds of speed, and a tap on it cycles 5 minutes and an
+hour. Once a reply is over the clock rests flat on the floor at zero, and a chat
+that has been quiet for a while replays its last reply, ending where it ended. A
+tap on the top line opens
 three more, each with one value; a tap on one of those opens what is behind it,
 one at a time. A second tap on the top line folds everything away, and the
 section always starts folded. The one line that shows itself on a folded section
@@ -19,11 +22,12 @@ is Memory, when the Mac's memory is under amber or red pressure.
 
 | | |
 |---|---|
-| headline | the speed of the step being written (one model call), or of the last step that has one; once the reply is over, the speed it ended at, greyed and labelled `Last reply`. The dot is lit while the chat works and stays steady. The state sits on the right: `running tool`, `waiting for permission`, the prompt a local llama.cpp chat is reading (`reading prompt 40% · 6.0s left`), `compacting` while the chat rewrites its own history, or the ComfyUI render running now (`render 8 / 20 · 30s · 1 queued`). A watched chat with nothing to report says `no reply yet`, and the dot goes quiet when the chat has nothing to say |
-| curve | a thin full-width chart with a light flat fill, like the panel's own resource charts, showing the last 30 s of what the headline said while words were arriving. The line drops to the floor during a tool pause and folds away when the reply finishes, even if the window still holds earlier speed |
-| progress bar | shares the curve’s spot. Prompt reading gets the bar until writing starts. A separate ComfyUI render can show its progress when the chat is quiet; it never takes the curve away from a writing chat |
+| headline | the speed of the step being written (one model call), or of the last step that has one, or while subagents write, the sum of the chat's and its subagents' speeds; once the reply is over, the speed it ended at, greyed and labelled `Last reply`. The dot is lit while the chat works and stays steady. The state sits on the right: `running tool`, `waiting for permission`, the prompt a local llama.cpp chat is reading (`reading prompt 40% · 6.0s left`), `compacting` while the chat rewrites its own history, or the ComfyUI render running now (`render 8 / 20 · 30s · 1 queued`). A watched chat with nothing to report says `no reply yet`, and the dot goes quiet when the chat has nothing to say |
+| curve | a thin full-width chart with a light flat fill, like the panel's own resource charts, showing the last 30 s of what the headline said while words were arriving, and a local engine's prompt reading as a flat grey plateau. The line drops to the floor during a tool pause and folds away when the reply finishes, even if the window still holds earlier speed |
+| progress bar | shares the curve’s spot. Prompt reading gets the curve on the 30-second window, and the bar on the other windows or when the engine reports nothing. A separate ComfyUI render can show its progress when the chat is quiet; it never takes the curve away from a writing chat |
 | `Took` | how long the last reply took (`48s`). Behind it: the receipt, a bar cut into `reading`, `waiting`, `writing` and `tools` that add up to the whole reply; what most of the time was (`writing`); the reply's average speed over its steps (`measured` when the engine or the provider reported token counts, `estimated` otherwise); and the time to the first word |
-| `Model` | the name of the model the chat is on (`MiniMax-M3.1-Flash`). Behind it: what the chat has cost, the cache hit rate of the last settled step and of the whole conversation, the model the local engine holds with its quantization (`this model · IQ3_XXS` when it is the chat's own), and the full identifier |
+| `Model` | the name of the model the chat is on (`MiniMax-M3.1-Flash`). Behind it: what the chat has cost (`Billed`), what the same tokens cost at published list prices (`At list price`, with any step left out of the figure named), the cache hit rate of the last settled step and of the whole conversation, the model the local engine holds with its quantization (`this model · IQ3_XXS` when it is the chat's own), and the full identifier |
+| `Subagents` | while a subagent below the chat is busy, the tokens the chat's subagents have written so far. Behind it: each one's speed, its tokens and its list value |
 | `Memory` | the Mac's memory in use (`41.2 GB`); amber at a kernel warning, red at a critical level. Behind it: the meter, the total, the swap in use and the pressure level. A machine that is not a Mac gets no Memory line at all |
 
 A reading that is missing is a dash. A job never adds a line: it is said in the
@@ -149,8 +153,10 @@ token or a UI password, never scans for a port to guess at, and sends nothing to
 an address OpenChamber did not name. Redirects are not followed.
 
 Gauge keeps its own numbers — bounded session IDs, model names, token counts,
-cache totals and speed history — in a `state.json` inside the data folder
-OpenChamber creates for this extension. That folder survives restarts and updates
+cache totals and list values — in a `state.json` inside the data folder
+OpenChamber creates for this extension. An hour of speed per watched chat sits
+beside it in `timelines.json` (hashed session IDs, times and speed numbers
+only). That folder survives restarts and updates
 and is deleted with the extension. A service whose own file changes on disk
 leaves so OpenChamber starts the new one, which is what keeps a folder updated
 by hand from running an old service behind a new page. Before 1.0 the file sat beside the service,
@@ -193,6 +199,10 @@ smoke suite is running makes its service exit through the normal update watcher.
 npm test          # smoke, regressions, page smoke, cache and the OpenCode plugin
 bun test service  # the parsers behind the readings, and the receipt's arithmetic
 ```
+
+`npm run sync-prices` renews the list prices from models.dev before a release (MIT
+License; the snapshot ships in `shared/price-book.ts`, and nothing is fetched at
+runtime).
 
 `node scripts/mount-preview.mjs` writes a scratch page, to a temporary file by
 default, that mounts the real built page in frames of a fake host answering the

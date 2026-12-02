@@ -1,14 +1,28 @@
 # Gauge
 
-1.5.1 is published and installed. 1.6.0 is in development on `main`, four milestones in and tested:
+1.5.1 is installed. The 1.6.0 release commit is prepared locally, not published.
+All four milestones and the look-round picks are in; the price book was refreshed
+from models.dev on 2026-12-02. `npm test`, `bunx tsc --noEmit`,
+`against-engine-log.mjs` (4/4), and `bunx openchamber-guest-check` pass.
 
-- Kept timeline and clock windows: the service keeps each watched chat's per-second rate for an hour. The clock row cycles 30 s → 5 m → 1 h when tapped, rests flat at zero after a reply, and a finished chat replays anchored on its end.
-- Prompt reading on the clock: a local engine's prompt reading is drawn as a plateau on the same curve. Engines that report nothing keep the progress bar.
-- Subagent tree: the headline sums every session below the chat that is writing (any depth). The Subagents line shows each member's speed, tokens and list value.
-- Value at list price: each settled step's tokens are priced from the bundled models.dev snapshot (`shared/price-book.ts`), shown beside the billed cost. A subscription route is valued at its native provider; a model with no published price says so.
+- The clock keeps one hour of each watched chat's speed history. Tap to switch
+  between 30 s, 5 m and 1 h; completed replies rest at zero and replay anchored
+  on their end.
+- Prompt reading draws a quiet-grey plateau on the 30-second clock.
+- The headline sums the chat and every busy descendant subagent. Each Subagents
+  row shows speed, tokens and list value.
+- The Model panel separates Billed from At list price, using the bundled price
+  snapshot. Unknown models say “no published price”; nothing is fetched at
+  runtime.
 
 ## Next
 
-- Look round before release: panel-faithful mockups for Michael's picks (labels "Cost this chat" / "At list price", the plateau colour, the member rows' wording).
-- Release: `npm run sync-prices` first (renews the price snapshot), then version, CHANGELOG, push, tag, pull into the installed copy, restart the service.
-- Still open: the live iPhone Status-tab look (1.5.1's check, re-run on 1.6); `/timeline` and the value fields through a live host (tests use a fake host); a subagent's own prompt reading is not on the chat's curve yet; a Claude chat through the agent route has no list price unless its model name matches the catalogue.
+- Before publishing, verify `/timeline` and the value fields through a live
+  OpenChamber host, and inspect the Status tab on the physical iPhone during a
+  live reply. No Gauge service was active and iPhone Mirroring was closed here,
+  so neither live check is verified yet.
+- Then push `main`, create annotated tag `v1.6.0`, watch CI, update the installed
+  clone with `git pull --ff-only`, and reload the Work Status panel. The listing
+  email remains on hold.
+- Known limits: a subagent's prompt reading is not drawn on the chat's curve;
+  Claude Agent routes need a catalogue model name to get a list value.

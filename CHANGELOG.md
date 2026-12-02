@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.6.0
+
+A clock that keeps its place, subagents in the total, and what the tokens cost
+at list price.
+
+- The clock row stays under the speed. Tap it to change the window: 30 seconds,
+  5 minutes or an hour. After a reply it rests flat on the floor at zero. Open a
+  chat that has been quiet for a while and it replays its last reply, ending
+  where that reply ended.
+- Gauge keeps an hour of speed history for each chat it watches, in
+  `timelines.json` in its data folder: hashed session IDs, times and speed
+  numbers only.
+- A local engine's prompt reading is drawn on the clock as a flat grey plateau,
+  not only as the progress bar. An engine that reports no reading keeps the bar.
+- While subagents write, the headline is the total speed of the chat and every
+  subagent below it. The Subagents line shows each one's speed, tokens and list
+  value.
+- Model shows what the chat cost, Billed, and what the same tokens cost at
+  published list prices, At list price. A subscription bills nothing and still
+  has a value. A model with no published price says so, and a step left out of
+  the value is named.
+- The list prices are a snapshot from models.dev (MIT License), taken at
+  release. Gauge fetches nothing at runtime; `npm run sync-prices` renews it.
+- Fixed: a second prompt in the same chat is recorded; a line that slides open
+  no longer leaves the panel short until the next reading; totals are saved
+  after a step that has no text.
+- Changed: the subagent line is called Subagents, and the billed cost is called
+  Billed.
+
 ## 1.5.1
 
 Gauge fits in with the rest of Work Status again.
