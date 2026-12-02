@@ -144,6 +144,15 @@ try {
   assert.equal(finished.cost.lastTurn, null);
   assert.equal(finished.cost.lowerBound, true);
   assert.equal(finished.cost.unpriced[0].model, model.id);
+  const compact = await ask('&surface=status&window=30');
+  assert.equal(compact.live.lastStep.id, finished.live.lastStep.id);
+  assert.equal(compact.gauge.engineTps, finished.gauge.engineTps);
+  assert.equal(compact.cost.billed.total, finished.cost.billed.total);
+  assert.equal(compact.cost.total, finished.cost.total);
+  assert.equal(compact.cost.lowerBound, finished.cost.lowerBound);
+  assert.equal(compact.subagents.running, finished.subagents.running);
+  assert.equal(compact.steps, undefined);
+  assert.equal(compact.seriesWide, undefined);
   assert.equal(finished.series.v.at(-1), 0);
   assert.ok(finished.series.v.some(v => v > 0));
   assert.equal((await ask(`&steps=${finished.stepsSeq}`)).steps, undefined);

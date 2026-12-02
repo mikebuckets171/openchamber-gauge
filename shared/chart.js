@@ -2,16 +2,6 @@
 // Ported from the idea in openchamber-live-tps (MIT, wwwzzzxxx) that a curve
 // should pan instead of jumping: grow the scale at once, let it shrink slowly.
 
-/**
- * Where a value sits in the plot, as a fraction from 0 (baseline) to 1 (top).
- *
- * The first `LINEAR_SHARE` of the height is linear up to the ceiling; anything
- * above it is squeezed into the rest. One 1,000 t/s burst above a 10 t/s
- * stream therefore stays visible near the top instead of being cut off at it,
- * and the stream keeps its shape.
- */
-export const LINEAR_SHARE = 0.76;
-
 // Panel axes: the first 100 t/s get 35% of the plot and bursts share the
 // logarithmic remainder. The ceiling is the actual peak: a session under
 // 100 t/s is drawn linearly at full height so its peak is the top edge, never
@@ -67,14 +57,6 @@ export function rateTicks(maximum, height, minGap = 22) {
   while (ticks.length && labelYAt(ticks[ticks.length - 1].share) - labelYAt(1) < minGap) ticks.pop();
   ticks.push(ceiling);
   return ticks;
-}
-
-export function compress(value, ceiling) {
-  if (!(ceiling > 0)) return 0;
-  const v = Math.max(0, value);
-  if (v <= ceiling) return (v / ceiling) * LINEAR_SHARE;
-  const over = (v - ceiling) / ceiling;
-  return LINEAR_SHARE + (1 - LINEAR_SHARE) * (1 - 1 / (1 + over * 2));
 }
 
 /**
@@ -166,10 +148,11 @@ export function nextScale(previous, values, dt = 100) {
  * t0 (`d`, in ms). An older service sends only the values; those are placed on
  * its nominal cadence, which then is the best the frame can know.
  */
-export function seriesPoints(data) {
-  const series = data.series;
+export function seriesPoints(data, key = 'series') {
+  const series = data[key];
   if (!series || !Array.isArray(series.v)) return [];
-  const step = series.step > 0 ? series.step : 250;
+  const nominal = key === 'seriesWide' ? 10_000 : key === 'seriesLong' ? 1000 : 250;
+  const step = series.step > 0 ? series.step : nominal;
   const offsets = Array.isArray(series.d) && series.d.length === series.v.length ? series.d : null;
   return series.v.map((value, index) => ({ t: series.t0 + (offsets ? offsets[index] : index * step), v: value }));
 }

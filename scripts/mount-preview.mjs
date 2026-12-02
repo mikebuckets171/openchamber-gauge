@@ -67,7 +67,8 @@ export function example(phase, now = Date.now(), phaseAt = now) {
       ...(phase === 'prompt' ? [[ended - 3400, now]] : [])],
     lastTurn: {
       split: { totalMs: 48_000, readMs: 5400, waitMs: 3600, writeMs: 29_000, toolMs: 10_000 },
-      askMs: 0,
+      endedAt: root.turnActive ? ended - 65_000 : ended,
+      askMs: 0, tokensPerSecond: 45.9, source: 'tokens', ttftMs: 420,
       lastStep: { source: 'engine', tps: root.turnActive ? 43.6 : 47.8 },
     },
     mac: { usedBytes: 39.6 * 2 ** 30, totalBytes: 48 * 2 ** 30, swapUsedBytes: 2 ** 29, pressure: phase === 'render' ? 'warning' : 'normal' },
@@ -99,7 +100,7 @@ function page() {
   article{padding:11px 14px;border-bottom:1px solid #303135}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
   dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:0}dd{text-align:right;margin:0}
   .bar{display:inline-block;vertical-align:middle;width:36%;height:4px;margin-right:8px;background:linear-gradient(to right,#8cae8a 39%,#313439 39%);border-radius:2px}
-  iframe{display:block;background:transparent;width:100%;border:0}#status{height:148px}#panel{height:680px}
+   iframe{display:block;background:transparent;width:100%;border:0}#status{height:48px}#panel{height:680px}
   footer{margin-top:15px;font-size:12px} @media(max-width:690px){.panes{grid-template-columns:minmax(0,420px)}main{padding:12px 8px}}
   </style></head><body><main><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
   <nav aria-label="Sample reply state"><button type="button" id="play">Play reply</button>${Object.entries(phases).map(([k,v]) => `<button type="button" data-phase="${k}" aria-pressed="${k === 'prompt'}">${v}</button>`).join('')}</nav>
@@ -108,7 +109,7 @@ function page() {
   <article><h3>Gauge</h3><iframe id="status" title="Gauge Work Status strip"></iframe></article>
   <article><h3>Resources</h3><dl><dt>Memory</dt><dd>39.6 / 48 GiB</dd></dl></article></section>
   <section><h2>Gauge · rail panel</h2><iframe id="panel" title="Gauge rail panel"></iframe></section></div>
-  <footer>The frames run the branch build. Pick a state, open Engine &amp; machine, or scroll the rail graph to zoom.</footer></main>
+   <footer>Tap the speed for Took, Model and Memory. Tap the thin clock to change its window, or open Output history in the rail to zoom the graph.</footer></main>
   <script>
   const frames = [...document.querySelectorAll('iframe')], buttons = [...document.querySelectorAll('[data-phase]')];
   let phase = 'prompt', phaseAt = Date.now(), playback = [];

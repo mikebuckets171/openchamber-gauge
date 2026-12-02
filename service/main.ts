@@ -3450,7 +3450,8 @@ const meterState = async (session: string, url: URL) => {
   const model = url.searchParams.get('model');
   if (model && model.length <= MODEL_NAME_MAX) state.chatModel = model;
   noteDemand(Date.now());
-  const body = await meter.read(session, url.searchParams.get('surface') === 'status', url.searchParams.get('steps'));
+  const body = await meter.read(session, url.searchParams.get('surface') === 'status',
+    url.searchParams.get('steps'), url.searchParams.get('window'));
   if (!('live' in body)) return body;
   const now = Date.now();
   // Only label a meter step "engine" when the measurement belongs to its

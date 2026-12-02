@@ -9,19 +9,22 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
 
 ## What it shows
 
-- **Work Status** shows live output speed, a minute of output history, and
-  Token Meter's input, output, reasoning, cache and first-token counters.
-  `0 t/s · Reading prompt · 62%` means the engine is processing input. The
-  narrow grey marks on the graph show *when* that happened. Prompt tokens
-  never raise the output curve or the generated-token total.
-- **The Gauge rail panel** adds a graph you can zoom out to an hour, step
-  history, a subagent breakdown, and pricing. Select a subagent to filter the
-  steps. A recording settles at zero. After a minute of silence its axis ends
-  at the recorded end, including when you reopen it after a service restart.
-- **Engine & machine** opens on either surface. It shows the matching local
-  step's engine speed, the last reply's time breakdown, model, Mac memory
-  pressure and ComfyUI job progress, as available. Memory warnings remain
-  visible with the details closed.
+- **Work Status** opens on Gauge's 1.6 headline and thin clock. Tap the speed
+  to unfold **Took**, **Model** and **Memory**; tap a row to see its details.
+  Took has the reply's time breakdown and the matching step's engine speed.
+  Model has billing, cache and session token counts. A Mac pressure warning
+  can show its row while the rest stays folded.
+- **The clock** cycles through **30s → 5m → 1h**. Writing uses Token Meter's
+  live output samples, including subagents. While a prompt is being read,
+  the percentage and progress bar show what the engine is doing. On the
+  output curve, grey marks show *when* it happened; prompt tokens never
+  raise the curve. ComfyUI progress uses the same space when the chat is idle.
+- **The rail** has the same face. Open **Output history** for the larger zoomable
+  graph, **Session details** for usage and subagents, **Cost** for billed and
+  list-price amounts, or **Step history** for the individual steps. Selecting
+  a subagent opens its step chart. A finished recording settles at zero; an
+  older recording reopens on its own **ended** axis. The grey headline holds
+  the latest measured step and labels it **Last reply**.
 
 The Work Status strip uses the host's type, surface and colours. The speed
 and graph stay in place as the caption changes; the dot stays steady. A change

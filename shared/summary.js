@@ -28,6 +28,15 @@ export function seconds(ms) {
   return `${(n / 1_000).toFixed(n < 10_000 ? 1 : 0)} s`;
 }
 
+// Preserve cents on a large total and small fractions on an individual turn.
+export function moneyValue(value) {
+  if (!Number.isFinite(value)) return '—';
+  if (Math.abs(value) >= 1000) {
+    return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`;
+  }
+  return `$${value.toFixed(Math.abs(value) >= 10 ? 2 : 4)}`;
+}
+
 /**
  * Elapsed time for a turn timer: "42s", "1m 03s", "1h 02m". The smaller unit is
  * zero-padded so the label keeps one width while it counts, and anything under

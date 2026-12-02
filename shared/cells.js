@@ -1,5 +1,4 @@
-// The eight numbers both surfaces show, in one place: the panel and the Work
-// Status section are the same grid at different sizes.
+// The eight usage counters: behind Model in Work Status and Session details in the rail.
 import { el } from './dom.js';
 import { compact, percent, seconds } from './summary.js';
 

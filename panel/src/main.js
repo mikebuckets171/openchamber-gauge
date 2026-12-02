@@ -1,11 +1,11 @@
 import { HostRequestError, connectHost } from '@openchamber/sdk';
 import { applyHostReady, mountBanner, mountButton, mountEmpty, mountTextField } from '@openchamber/sdk/ui';
-import { compact, duration, percent, seconds } from '../../shared/summary.js';
-import { createCurveMotion, drawDue, easeToward, rateCeiling, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
+import { compact, duration, moneyValue, percent, seconds } from '../../shared/summary.js';
+import { createCurveMotion, drawDue, rateCeiling, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
 import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
-import { speedTier } from '../../shared/speed-color.js';
-import { drawPromptBands, mountActivity, mountReadings, reducedMotion, replayEnd } from '../../shared/readings.js';
+import { mountFace } from '../../shared/face.js';
+import { drawPromptBands, reducedMotion, replayEnd } from '../../shared/readings.js';
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -26,11 +26,7 @@ let rowNodes = new Map();
 let receivedAt = 0;
 let lastSteps = [];
 let lastStepsSeq = -1;
-let targetTps = 0;
-let shownTps = 0;
-let lastRounded = -1;
 let streamingNow = false;
-let lastTier = '';
 let modelLabel = '';
 let liveHoverX = null;
 // How much history the live chart draws. The wheel widens it; the service keeps
@@ -108,38 +104,6 @@ let liveDrawnAt = 0;
 let liveDrawnWidth = 0;
 const animateCurve = createCurveMotion();
 
-/**
- * Move the headline towards the measured rate instead of snapping to it. The
- * value stays the service's 3 s average; only the way it is drawn is eased, so
- * a 300 ms poll reads as a continuous needle. The colour follows the number on
- * screen, not the target, so the two never disagree.
- */
-function animateSpeed(dt) {
-  if (!current?.ok) return;
-  shownTps = reducedMotion.matches ? targetTps : easeToward(shownTps, targetTps, dt);
-  const rounded = Math.round(shownTps);
-  if (rounded !== lastRounded) {
-    lastRounded = rounded;
-    ui.tpsValue.textContent = String(rounded);
-  }
-  paintTier();
-}
-
-/**
- * Colour the headline by its tier. This runs on every animation frame, so it
- * writes the attribute only when the tier changes. It classifies the rounded
- * number, the digits on screen, so colour and value turn together at 20/50/90/
- * 150. A quiet or idle rate carries no tier and keeps the neutral text colour:
- * a resting 0 is not a slow stream.
- */
-function paintTier() {
-  const tier = ui && streamingNow && lastRounded >= 0 ? speedTier(lastRounded) : '';
-  if (tier === lastTier) return;
-  lastTier = tier;
-  if (tier) ui.tpsValue.dataset.tier = tier;
-  else delete ui.tpsValue.dataset.tier;
-}
-
 /** The host's clock at the last answer, advanced by the time since it arrived. */
 function projectedNow(data) {
   return replayEnd(data.recording, data.generatedAt)
@@ -161,65 +125,66 @@ function build() {
 
   const app = el('div', 'meter');
   app.innerHTML = `
-    <div class="head">
-      <span class="eyebrow"></span>
-      <span class="status"><i class="dot"></i><span class="status-label">idle</span></span>
-    </div>
-
-    <section class="live">
-      <div class="speed">
-        <span class="stat-label" title="Estimated from streamed characters; the latest value is held to now between updates">live</span>
-        <span class="speed-value" title="the session and every streaming subagent, added together"><b class="tps-value">0</b><i>t/s</i></span>
-        <span class="speed-note tps-sub">no generation right now</span>
-        <span class="gauge-track" aria-hidden="true"></span>
+    <div class="gauge-face"></div>
+    <details class="rail-section live">
+      <summary>Output history<span class="block-meta status-label"></span></summary>
+      <div class="block">
+        <span class="tps-sub"></span>
         <span class="speed-last last-line"><span class="last-rate"></span><span class="last-rest"></span></span>
+        <div class="chart-wrap"><svg class="chart" data-chart="live" aria-hidden="true"></svg></div>
+        <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
       </div>
-      <div class="chart-wrap"><svg class="chart" data-chart="live" aria-hidden="true"></svg></div>
-      <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
-    </section>
+    </details>
 
-    <section class="block subagents" hidden>
-      <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
-      <div class="subs-list"></div>
-    </section>
-
-    <section class="block">
-      <section class="block subs-detail" hidden>
-        <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
-        <div class="subs-detail-list"></div>
-      </section>
-      <div class="block-head" title="Every step since the session started, not one turn"><span>Session details</span><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
-      <div class="grid totals-grid"></div>
-    </section>
-
-    <details class="gauge-readings" hidden></details>
-
-    <section class="block cost">
-      <div class="block-head"><span title="This session and its subagents">Cost</span><button type="button" class="chip budget-chip" disabled>set budget</button></div>
-      <div class="budget-form" hidden></div>
-      <div class="grid cost-grid">
-        <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
-        <div class="cell"><span class="cell-label">Billed</span><span class="cell-value cost-billed">—</span></div>
-        <div class="cell"><span class="cell-label">Last turn at list</span><span class="cell-value cost-turn">—</span></div>
-        <div class="cell"><span class="cell-label">Model</span><span class="cell-value cost-model">—</span></div>
-        <div class="cell"><span class="cell-label">Effective</span><span class="cell-value cost-rate">—</span></div>
+    <details class="rail-section session-details">
+      <summary>Session details<span class="block-meta session-count"></span></summary>
+      <div class="block subagents" hidden>
+        <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
+        <div class="subs-list"></div>
       </div>
-      <div class="price-note" hidden></div>
-      <div class="cost-rates"></div>
-      <div class="custom-rates" hidden></div>
-    </section>
 
-    <section class="block models" hidden>
-      <div class="block-head" title="Every model this tree ran, with its own value"><span>Models</span><span class="block-meta models-meta"></span></div>
-      <div class="models-list"></div>
-    </section>
+      <div class="block">
+        <section class="block subs-detail" hidden>
+          <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
+          <div class="subs-detail-list"></div>
+        </section>
+        <div class="block-head" title="Every step since the session started, not one turn"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
+        <div class="grid totals-grid"></div>
+      </div>
+    </details>
 
-    <section class="block steps">
-      <div class="block-head"><span>Per step <small>linear/log</small></span><span class="block-meta"><span class="steps-count"></span> <span class="steps-avg"></span> <span class="steps-peak"></span></span></div>
-      <div class="chart-wrap"><svg class="chart" data-chart="steps" aria-hidden="true"></svg></div>
-      <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
-      <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
-    </section>
+    <details class="rail-section cost">
+      <summary>Cost<span class="block-meta cost-summary"></span></summary>
+      <div class="block">
+        <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>set budget</button></div>
+        <div class="budget-form" hidden></div>
+        <div class="grid cost-grid">
+          <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
+          <div class="cell"><span class="cell-label">Billed</span><span class="cell-value cost-billed">—</span></div>
+          <div class="cell"><span class="cell-label">Last turn at list</span><span class="cell-value cost-turn">—</span></div>
+          <div class="cell"><span class="cell-label">Model</span><span class="cell-value cost-model">—</span></div>
+          <div class="cell"><span class="cell-label">Effective</span><span class="cell-value cost-rate">—</span></div>
+        </div>
+        <div class="price-note" hidden></div>
+        <div class="cost-rates"></div>
+        <div class="custom-rates" hidden></div>
+      </div>
+    </details>
+
+    <details class="rail-section models" hidden>
+      <summary>Models<span class="block-meta models-meta"></span></summary>
+      <div class="block models-list"></div>
+    </details>
+
+    <details class="rail-section steps">
+      <summary>Step history<span class="block-meta steps-count"></span></summary>
+      <div class="block">
+        <div class="block-head"><span class="block-meta">Per step · linear/log</span><span class="block-meta"><span class="steps-avg"></span> <span class="steps-peak"></span></span></div>
+        <div class="chart-wrap"><svg class="chart" data-chart="steps" aria-hidden="true"></svg></div>
+        <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
+        <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
+      </div>
+    </details>
 
     <div class="foot">
       <span class="foot-text">reading OpenCode usage</span>
@@ -233,11 +198,12 @@ function build() {
   root.append(app);
   return {
     app,
-    activity: mountActivity(app.querySelector('.tps-sub'), app.querySelector('.gauge-track'), app.querySelector('.last-line')),
-    eyebrow: app.querySelector('.eyebrow'),
-    dot: app.querySelector('.dot'),
+    face: mountFace(app.querySelector('.gauge-face'), { expandedClock: app.querySelector('.live') }),
+    output: app.querySelector('.live'),
+    history: app.querySelector('.steps'),
+    sessionCount: app.querySelector('.session-count'),
+    costSummary: app.querySelector('.cost-summary'),
     statusLabel: app.querySelector('.status-label'),
-    tpsValue: app.querySelector('.tps-value'),
     tpsSub: app.querySelector('.tps-sub'),
     lastRate: app.querySelector('.last-rate'),
     lastRest: app.querySelector('.last-rest'),
@@ -255,7 +221,6 @@ function build() {
     priceNote: app.querySelector('.price-note'),
     customRates: app.querySelector('.custom-rates'),
     costBilled: app.querySelector('.cost-billed'),
-    readings: mountReadings(app.querySelector('.gauge-readings')),
     budgetChip: app.querySelector('.budget-chip'),
     budgetForm: app.querySelector('.budget-form'),
     footClock: app.querySelector('.foot-clock'),
@@ -340,20 +305,6 @@ function listRate(value) {
   if (n < 0.001) return `$${n.toFixed(4)}`;
   if (n < 0.01) return `$${n.toFixed(3)}`;
   return `$${n.toFixed(2)}`;
-}
-
-/**
- * Money for a headline: the magnitude decides the precision. A subscription's
- * API value is often four figures, a turn is often cents, and printing
- * `$1180.0000` would bury the number that matters.
- */
-function moneyValue(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  if (Math.abs(value) >= 1000) {
-    return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`;
-  }
-  if (Math.abs(value) >= 10) return `$${value.toFixed(2)}`;
-  return `$${value.toFixed(4)}`;
 }
 
 /** One row of the rates table: a label and the four published numbers. */
@@ -978,6 +929,7 @@ function statsMarkdown(data) {
 }
 
 function drawLive(data) {
+  if (!ui.output.open) return;
   const svg = ui.live;
   const width = Math.max(140, svg.clientWidth || 300);
   const height = Math.max(110, svg.clientHeight || 112);
@@ -1239,12 +1191,15 @@ function stepReadout(step) {
 }
 
 function drawSteps(data) {
+  const all = Array.isArray(data.steps) ? data.steps : [];
+  const known = data.stepsKnown ?? all.length;
+  ui.stepsCount.textContent = `${known} step${known === 1 ? '' : 's'}`;
+  if (!ui.history.open) return;
   const svg = ui.stepsChart;
   const width = Math.max(140, svg.clientWidth || 300);
   const height = Math.max(86, svg.clientHeight || 86);
   const pad = 6;
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  const all = Array.isArray(data.steps) ? data.steps : [];
   const rated = all
     .filter((step) => step.tps && step.tps > 0 && !step.aborted)
     .filter((step) => !stepFilter || step.sub === stepFilter);
@@ -1268,8 +1223,6 @@ function drawSteps(data) {
   const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}`;
   // The count is every step the session and its subagents ran, not only the
   // bars the meter can draw or rate.
-  const known = data.stepsKnown ?? all.length;
-  ui.stepsCount.textContent = `${known} step${known === 1 ? '' : 's'}`;
   if (stepFilter) {
     ui.stepsCount.title = `showing one subagent's steps`;
   } else ui.stepsCount.title =
@@ -1549,6 +1502,7 @@ function paintSubsDetail(members, total = 0) {
     if (focused === item.id) refocus = row;
     const toggle = () => {
       stepFilter = stepFilter === item.id ? null : item.id;
+      if (stepFilter) ui.history.open = true;
       subsDetailKey = '';
       if (current) {
         paintSubsDetail(current.subagents?.members ?? []);
@@ -1679,16 +1633,18 @@ function showNotice(kind, tone, title, body) {
 function render(data) {
   if (!ui) return;
   if (data.ok === false) {
+    ui.app.hidden = true;
     showNotice('banner', 'warning', 'Gauge cannot read this session', data.error || 'OpenCode access is not available.');
     return;
   }
   clearNotice();
+  ui.app.hidden = false;
+  ui.face.render(data);
 
   // A subagent's chat can reach the host without a model in its context; the
   // recovered rates still know it, so name it instead of leaving a dash.
   if (!modelLabel && data.cost?.rates?.model) {
     modelLabel = data.cost.rates.model;
-    ui.eyebrow.textContent = modelLabel;
   }
 
   const quiet = (data.live?.charsPerSecond ?? 0) < 5;
@@ -1698,8 +1654,6 @@ function render(data) {
   const loadingSubs = subagents.loading ?? 0;
   const partialSubs = subagents.partial ?? 0;
   const historyPartial = Boolean(data.historyPartial);
-  const subLabel = subagents.count > 0 ? `${subagents.count} subagent${subagents.count === 1 ? '' : 's'}` : '';
-  ui.dot.dataset.state = dotState(data.status);
   ui.statusLabel.textContent = data.gauge?.prompt && quiet ? 'working' : STATUS[data.status] ?? STATUS.idle;
   // How long the running turn has been going: the same clock the chart uses, so
   // the label and the curve never disagree about "now".
@@ -1707,17 +1661,7 @@ function render(data) {
     const elapsed = duration(projectedNow(data) - data.turn.startedAt);
     if (elapsed) ui.statusLabel.textContent += ` · ${elapsed}`;
   }
-  // The number is eased in animateSpeed; render only says where it should go.
-  targetTps = data.status === 'streaming' ? (data.live?.tps ?? 0) : 0;
-  if (lastRounded === -1 || reducedMotion.matches) {
-    shownTps = targetTps;
-    lastRounded = Math.round(shownTps);
-    ui.tpsValue.textContent = String(lastRounded);
-  }
-  const quietRate = data.status === 'streaming' && quiet;
   streamingNow = data.status === 'streaming' && !quiet;
-  ui.tpsValue.classList.toggle('quiet', quietRate);
-  paintTier();
   ui.tpsSub.textContent =
     data.status === 'streaming'
       ? quiet
@@ -1766,22 +1710,18 @@ function render(data) {
   const engine = data.gauge?.engineTps;
   if (engine > 0 || Number.isFinite(lastStep?.tps)) {
     ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} t/s` : `last ${Math.round(lastStep.tps)} t/s`;
-    // Classify the digits on screen, exactly like the headline, so a 19.6 t/s
-    // step printed as "20" is not coloured as a slow rate.
-    ui.lastRate.dataset.tier = speedTier(Math.round(engine ?? lastStep.tps));
-    ui.lastRest.textContent = ` · ${seconds(lastStep.ms)}${consumedText}${lastSub}${lastCost}`;
+    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${consumedText}${lastSub}${lastCost}`;
   } else {
     ui.lastRate.textContent = '';
-    delete ui.lastRate.dataset.tier;
     ui.lastRest.textContent = lastStep
       ? `last step ${seconds(lastStep.ms)}${consumedText} · too short to rate${lastSub}${lastCost}`
       : 'no finished step yet';
   }
 
   paintCells(rowNodes, data);
-  const reading = ui.activity(data);
-  if (reading) ui.tpsSub.textContent = reading;
-  ui.readings(data);
+  if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading the prompt · no output streaming';
+  ui.sessionCount.textContent = `${compact(data.totals?.consumed)} tokens`;
+  ui.costSummary.textContent = Number.isFinite(data.cost?.billed?.total) ? `${moneyValue(data.cost.billed.total)} billed` : '';
   paintCost(data);
   paintModels(data.cost);
   paintBudget(data);
@@ -1820,6 +1760,7 @@ function render(data) {
 }
 
 function handleError(error) {
+  ui.app.hidden = true;
   const code = error instanceof HostRequestError ? error.code : '';
   const message = error instanceof Error ? error.message : String(error);
   if (code === 'NO_SERVICE' || code === 'NOT_GRANTED' || code === 'SERVICE_FAILED' || code === 'DISABLED') {
@@ -1893,20 +1834,8 @@ async function poll() {
     data.points = seriesPoints(data);
     // The coarse series carries its own offsets: a quiet collector stops
     // ticking, so its buckets are not a contiguous grid.
-    const wide = data.seriesWide;
-    data.pointsWide = Array.isArray(wide?.v)
-      ? wide.v.map((value, index) => ({
-          t: wide.t0 + (Array.isArray(wide.d) && wide.d.length === wide.v.length ? wide.d[index] : index * (wide.step || 10_000)),
-          v: value,
-        }))
-      : null;
-    const long = data.seriesLong;
-    data.pointsLong = Array.isArray(long?.v)
-      ? long.v.map((value, index) => ({
-          t: long.t0 + (Array.isArray(long.d) && long.d.length === long.v.length ? long.d[index] : index * (long.step || 1_000)),
-          v: value,
-        }))
-      : null;
+    data.pointsWide = data.seriesWide ? seriesPoints(data, 'seriesWide') : null;
+    data.pointsLong = data.seriesLong ? seriesPoints(data, 'seriesLong') : null;
     current = data;
     receivedAt = performance.now();
     failures = 0;
@@ -1928,6 +1857,8 @@ host.onReady((ctx) => {
     mounted = true;
     ui = build();
     rowNodes = mountCells(ui.grid);
+    ui.output.addEventListener('toggle', () => { if (current) drawLive(current); });
+    ui.history.addEventListener('toggle', () => { if (current) drawSteps(current); });
     const observer = new ResizeObserver(() => {
       if (current) {
         drawLive(current);
@@ -2099,7 +2030,6 @@ host.onReady((ctx) => {
       // No occlusion signal crosses the SDK, so an idle frame in that state is
       // bounded by the idle clock instead of stopped.
       if (ui && !document.hidden) {
-        animateSpeed(dt);
         // Both charts ease towards their target every frame, so a gesture and
         // its reset are the same movement in opposite directions.
         const at = performance.now();
@@ -2118,7 +2048,7 @@ host.onReady((ctx) => {
         // and a poll answer draws on arrival through render().
         const liveFullRate = streamingNow || liveZoomChanged || liveHoverX !== null;
         if (
-          current &&
+          current && ui.output.open &&
           (!reducedMotion.matches || liveZoomChanged) &&
           drawDue(liveFullRate, lastIdleDrawAt, at, IDLE_DRAW_MS)
         ) {
@@ -2128,7 +2058,7 @@ host.onReady((ctx) => {
         // Idle motion is a pure slide: the path is rebuilt on the idle clock,
         // and between rebuilds the drawn curve moves by a transform, so history
         // scrolls on every display frame without another path rebuild.
-        if (!reducedMotion.matches && current && liveSkeleton?.scroll) {
+        if (!reducedMotion.matches && current && ui.output.open && liveSkeleton?.scroll) {
           const since = projectedNow(current) - liveDrawnAt;
           const px = liveDrawnWidth > 0 ? (since / liveWindowMs) * liveDrawnWidth : 0;
           const shift = Math.round(Math.max(0, Math.min(liveScrollMax, px)) * 100) / 100;
@@ -2173,6 +2103,7 @@ host.onReady((ctx) => {
       setInterval(tickClock, 1_000);
     }
   }
+  ui.face.configure(ctx);
 });
 
 host.onSession((session) => {
@@ -2180,24 +2111,16 @@ host.onSession((session) => {
   const model = session?.model;
   selectedModel = typeof model === 'string' ? model : '';
   sessionTitle = typeof session?.title === 'string' ? session.title : '';
-  ui.eyebrow.title = sessionTitle || '';
   modelLabel = typeof model === 'string' ? model.replace(/^.*\//, '') : typeof model?.name === 'string' ? model.name : '';
-  ui.eyebrow.textContent = modelLabel;
   const nextSession = session?.id ?? null;
   if (nextSession === sessionId && (nextSession || notice.childNodes.length)) return;
-  // A new session starts from zero: the frame keeps painting before the first
-  // answer arrives, so the previous session's digits, tier, chart scale and
-  // last-step line must not survive the switch.
-  targetTps = 0;
-  shownTps = 0;
-  lastRounded = -1;
+  // A session switch starts folded. No values or disclosure from the previous
+  // session may survive while the first answer is in flight.
+  ui.face.reset();
+  for (const section of ui.app.querySelectorAll('details[open]')) section.open = false;
   streamingNow = false;
-  lastTier = '';
-  ui.tpsValue.textContent = '0';
-  delete ui.tpsValue.dataset.tier;
   ui.lastRate.textContent = '';
   ui.lastRest.textContent = 'no finished step yet';
-  delete ui.lastRate.dataset.tier;
   lastSteps = [];
   lastStepsSeq = -1;
   liveWindowMs = ZOOM_MIN_MS;
@@ -2230,8 +2153,8 @@ host.onSession((session) => {
   // steps, curve and subagents. Painted empty here, they cannot sit under the
   // new session's name until its first answer lands.
   paintCells(rowNodes, {});
-  ui.readings(null);
-  ui.activity(null);
+  ui.sessionCount.textContent = '';
+  ui.costSummary.textContent = '';
   paintCost({});
   paintModels({});
   budgetQuiet = true;
@@ -2239,7 +2162,6 @@ host.onSession((session) => {
   // The header too: the session that left may have been generating, and its
   // dot and turn timer must not sit under the new session's name
   // for the first load (up to six seconds on a long history).
-  ui.dot.dataset.state = dotState('idle');
   ui.statusLabel.textContent = STATUS.idle;
   ui.tpsSub.textContent = 'no generation right now';
   paintSubagents([], 0, 0);

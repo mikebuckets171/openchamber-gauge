@@ -3212,7 +3212,8 @@ function snapshot(collector, now = Date.now(), tree = [collector], priceBook = n
         id: member.id,
         title: member.title ?? null,
         status: member.status,
-        tps: Math.round(memberRate(member, now) * 10) / 10
+        tps: Math.round(memberRate(member, now) * 10) / 10,
+        generated: member.totals.output + member.totals.reasoning
       }
     });
   }
@@ -4333,7 +4334,7 @@ function createMeter({ base, token, dataDir, graphKey }) {
   const discoveryTimer = setInterval(() => void discoverRunning(), RECORDING_SCAN_MS);
   saveTimer.unref?.();
   discoveryTimer.unref?.();
-  async function read(session, statusSurface, sequence) {
+  async function read(session, statusSurface, sequence, clockWindow) {
     const collector = getCollector(session);
     const first = collector.historyAt === 0;
     if (!base || !upstreamIsLoopback)
@@ -4357,12 +4358,15 @@ function createMeter({ base, token, dataDir, graphKey }) {
     const answer = snapshot(collector, snapshotAt, tree, PRICE_BOOK, priceOverrides);
     if (statusSurface) {
       delete answer.steps;
-      delete answer.seriesLong;
-      delete answer.seriesWide;
-      delete answer.subagents;
-      delete answer.cost;
-      delete answer.models;
-      delete answer.turn;
+      if (clockWindow !== "300" && !(clockWindow === "3600" && !answer.seriesWide))
+        delete answer.seriesLong;
+      if (clockWindow !== "3600")
+        delete answer.seriesWide;
+      const { running, active } = answer.subagents;
+      answer.subagents = { running, active };
+      const { mode, total, billed, coverage, lowerBound } = answer.cost;
+      answer.cost = { mode, total, billed: { total: billed.total }, coverage, lowerBound };
+      answer.turn = { active: answer.turn.active };
       delete answer.rates;
     } else if (sequence === String(answer.stepsSeq))
       delete answer.steps;
@@ -6798,7 +6802,7 @@ var meterState = async (session, url) => {
   if (model && model.length <= MODEL_NAME_MAX)
     state.chatModel = model;
   noteDemand(Date.now());
-  const body = await meter.read(session, url.searchParams.get("surface") === "status", url.searchParams.get("steps"));
+  const body = await meter.read(session, url.searchParams.get("surface") === "status", url.searchParams.get("steps"), url.searchParams.get("window"));
   if (!("live" in body))
     return body;
   const now = Date.now();

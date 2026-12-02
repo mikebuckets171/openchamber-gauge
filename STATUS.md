@@ -20,6 +20,7 @@ rendered after returning to the chat.
 
 ## Next
 
+- Install the restored 1.6 face (`2.0.0-dev.1`) and check both surfaces on a real reply.
 - Check **Status → Gauge** on the physical iPhone during a reply. Phone-width
   WebKit passed; this Mac's iPhone Mirroring is still at first-time setup.
 - The listing email remains on hold.

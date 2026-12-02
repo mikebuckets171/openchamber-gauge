@@ -577,7 +577,7 @@ export function createMeter({base, token, dataDir, graphKey}) {
   saveTimer.unref?.();
   discoveryTimer.unref?.();
 
-  async function read(session, statusSurface, sequence) {
+  async function read(session, statusSurface, sequence, clockWindow) {
     const collector = getCollector(session);
     const first = collector.historyAt === 0;
     if (!base || !upstreamIsLoopback) return {ok: false, error: 'Approve Gauge in Settings → Extensions to read this session.'};
@@ -607,18 +607,17 @@ export function createMeter({base, token, dataDir, graphKey}) {
     const snapshotAt = Date.now();
     sampleCollector(collector, snapshotAt, tree);
     const answer = snapshot(collector, snapshotAt, tree, PRICE_BOOK, priceOverrides);
-    // The Work Status section draws a spark and counters: `status`, `live`,
-    // `totals`, the fine series and the step sequence. Everything else it
-    // would parse and discard (the step list alone is 90% of a first answer).
-    // The panel keeps the full answer and only skips a list it already has.
+    // The strip needs the selected clock, not three resolutions or a thousand
+    // step rows. Its Model and Subagents disclosures use the rail's own totals.
     if (statusSurface) {
       delete answer.steps;
-      delete answer.seriesLong;
-      delete answer.seriesWide;
-      delete answer.subagents;
-      delete answer.cost;
-      delete answer.models;
-      delete answer.turn;
+      if (clockWindow !== '300' && !(clockWindow === '3600' && !answer.seriesWide)) delete answer.seriesLong;
+      if (clockWindow !== '3600') delete answer.seriesWide;
+      const { running, active } = answer.subagents;
+      answer.subagents = { running, active };
+      const { mode, total, billed, coverage, lowerBound } = answer.cost;
+      answer.cost = { mode, total, billed: { total: billed.total }, coverage, lowerBound };
+      answer.turn = { active: answer.turn.active };
       delete answer.rates;
     } else if (sequence === String(answer.stepsSeq)) delete answer.steps;
     return {

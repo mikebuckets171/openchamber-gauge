@@ -1043,6 +1043,7 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
         title: member.title ?? null,
         status: member.status,
         tps: Math.round(memberRate(member, now) * 10) / 10,
+        generated: member.totals.output + member.totals.reasoning,
       },
     });
   }
