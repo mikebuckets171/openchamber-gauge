@@ -31,6 +31,7 @@ import { splitTurn, type TurnSplit } from '../shared/receipt';
 import { tokensFromChars } from '../shared/tokens';
 import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
+import { createMeter } from './src/meter.js';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -55,12 +56,15 @@ const opencodeHeaders = (accept: string): Record<string, string> => ({
  */
 const EVENT_TYPES = [
   'session.created',
-  'session.text.delta', 'session.text.ended',
-  'session.reasoning.delta', 'session.reasoning.ended',
+  'session.text.started', 'session.text.delta', 'session.text.ended',
+  'session.reasoning.started', 'session.reasoning.delta', 'session.reasoning.ended',
   'session.tool.input.started', 'session.tool.input.delta', 'session.tool.input.ended',
   'session.tool.called', 'session.tool.success', 'session.tool.failed',
   'session.shell.started', 'session.shell.ended',
-  'session.step.started', 'session.step.ended', 'session.step.failed',
+  'session.step.started', 'session.step.streamed', 'session.step.ended', 'session.step.failed',
+  // `recorded` is accepted on older, unfiltered feeds; current OpenCode
+  // rejects it in a subscription filter and would send the entire stream.
+  'session.usage.updated',
   'session.execution.started', 'session.execution.succeeded',
   'session.execution.failed', 'session.execution.interrupted',
   'permission.asked', 'permission.replied',
@@ -192,7 +196,7 @@ type TurnResult = {
   /** Time the turn sat waiting on a person (a permission, a question); not part of `split`. */
   askMs?: number;
   /** The speed the reply ended at: its last step's. What the headline keeps once the turn is over. */
-  lastStep?: { tps: number; source: 'engine' | 'tokens' | 'estimate' };
+  lastStep?: { tps: number; source: 'engine' | 'tokens' | 'estimate'; key?: string };
 };
 
 type WaitingKind = 'permission' | 'question';
@@ -1274,6 +1278,8 @@ type Timeline = {
   id: string;
   /** Bucket start (epoch second) to the rate the headline said then. Silent seconds are absent; absent reads as 0. */
   rates: Map<number, number>;
+  /** Seconds with actual prompt frames, distinct from output even in a replay. */
+  reading: Set<number>;
   /** Epoch ms of the earliest recorded activity, 0 until something was recorded. */
   firstAt: number;
   /** Epoch ms of the latest activity; the anchor a replay hangs its axis on. */
@@ -1286,7 +1292,7 @@ type Timeline = {
 const timelines = new Map<string, Timeline>();
 
 /** What one session looks like on disk: [epoch second, rate] pairs, sparse because a silent second stores nothing. */
-type TimelineMemory = { first?: number; last: number; r: [number, number][] };
+type TimelineMemory = { first?: number; last: number; r: [number, number][]; p?: number[] };
 
 /** 64 bits of the id's hash: collision-free in practice, and the file never names a session. */
 const timelineKey = (sessionId: string): string => createHash('sha256').update(`gauge-timeline-v1\0${sessionId}`).digest('hex').slice(0, 16);
@@ -1309,7 +1315,7 @@ const timelineFor = (sessionId: string): Timeline => {
     existing.seenAt = now;
     return existing;
   }
-  const created: Timeline = { id: sessionId, rates: new Map(), firstAt: 0, lastAt: 0, seenAt: now };
+  const created: Timeline = { id: sessionId, rates: new Map(), reading: new Set(), firstAt: 0, lastAt: 0, seenAt: now };
   timelines.set(key, created);
   while (timelines.size > TIMELINE_SESSIONS_CAP) {
     let oldestKey: string | null = null;
@@ -1334,11 +1340,13 @@ const timelineFor = (sessionId: string): Timeline => {
  * stamps its bucket: only a rate above zero marks the bucket, so a silent
  * second stays absent and reads as 0 without a number of its own.
  */
-const recordTimeline = (sessionId: string | null, at: number, tps: number): void => {
+const recordTimeline = (sessionId: string | null, at: number, tps: number, reading = false): void => {
   if (!sessionId || !Number.isFinite(at) || at <= 0) return;
   const timeline = timelineFor(sessionId);
   if (tps > 0 && Number.isFinite(tps)) {
-    timeline.rates.set(Math.floor(at / TIMELINE_STEP_MS), Math.round(tps * 10) / 10);
+    const bucket = Math.floor(at / TIMELINE_STEP_MS);
+    timeline.rates.set(bucket, Math.round(tps * 10) / 10);
+    if (reading) timeline.reading.add(bucket);
   }
   if (at > timeline.lastAt) timeline.lastAt = at;
   if (timeline.firstAt === 0 || at < timeline.firstAt) timeline.firstAt = at;
@@ -1355,7 +1363,10 @@ const sweepTimelines = (now: number): void => {
   const cutoff = Math.floor((now - TIMELINE_SPAN_MS) / TIMELINE_STEP_MS);
   for (const [hash, timeline] of timelines) {
     for (const bucket of timeline.rates.keys()) {
-      if (bucket <= cutoff) timeline.rates.delete(bucket);
+      if (bucket <= cutoff) {
+        timeline.rates.delete(bucket);
+        timeline.reading.delete(bucket);
+      }
     }
     if (timeline.rates.size === 0 && timeline.lastAt <= now - TIMELINE_SPAN_MS) timelines.delete(hash);
   }
@@ -1380,7 +1391,8 @@ const readTimelineFile = (file: string): Record<string, TimelineMemory> => {
         pairs.push([Math.floor(at), Math.min(rate, 100_000)]);
         if (pairs.length > TIMELINE_SPAN_MS / TIMELINE_STEP_MS) break;
       }
-      out[hash] = { last: Math.round(entry.last), r: pairs };
+      const marked = new Set(Array.isArray(entry.p) ? entry.p.slice(0, 3600) : []);
+      out[hash] = { last: Math.round(entry.last), r: pairs, p: pairs.map(([second]) => second).filter(second => marked.has(second)) };
       if (Object.keys(out).length >= TIMELINE_FILE_CAP) break;
     }
     return out;
@@ -1407,7 +1419,8 @@ const readPersistedTimelines = (): void => {
         rates.set(bucket, rate);
         if (bucket * 1000 < firstAt) firstAt = bucket * 1000;
       }
-      timelines.set(hash, { id: '', rates, firstAt, lastAt, seenAt: lastAt });
+      const reading = new Set(entry.p?.filter(second => rates.has(second)));
+      timelines.set(hash, { id: '', rates, reading, firstAt, lastAt, seenAt: lastAt });
     }
     return;
   }
@@ -1420,7 +1433,7 @@ const writeTimelines = (): void => {
     for (const [bucket, rate] of timeline.rates) pairs.push([bucket, rate]);
     pairs.sort((a, b) => a[0] - b[0]);
     if (pairs.length === 0) continue;
-    own[hash] = { first: pairs[0]![0], last: Math.round(timeline.lastAt / 1000), r: pairs };
+    own[hash] = { first: pairs[0]![0], last: Math.round(timeline.lastAt / 1000), r: pairs, p: [...timeline.reading] };
   }
   for (const file of timelinePaths()) {
     try {
@@ -1531,7 +1544,7 @@ const recordPrefillEntry = (state: SessionState, entry: { kind: string; total: n
     if (processedDelta > 0 && ms > 0 && ms <= PREFILL_MAX_MS) {
       const rate = (processedDelta / ms) * 1_000;
       if (Number.isFinite(rate) && rate > 0 && rate <= 100_000) {
-        recordTimeline(state.sessionId, entry.observedAt, rate);
+        recordTimeline(state.sessionId, entry.observedAt, rate, true);
         // The reading is part of this session's own history: pushed into its
         // samples, which `computeCurve` draws whether or not the session is
         // mirrored right now.
@@ -2061,10 +2074,11 @@ const headlineFor = (state: SessionState, now: number): StepFigure | null => {
 const headlineFigure = (now: number): StepFigure | null => headlineFor(activeSession, now);
 
 /** The turn's speeds: every step that has one, the reply's average over them, and the last. */
-const turnFigures = (now: number): { average: StepFigure; last: StepFigure } | null => {
+const turnFigures = (now: number): { average: StepFigure; last: StepFigure; lastId: string } | null => {
   let tokens = 0;
   let ms = 0;
   let last: StepFigure | null = null;
+  let lastId = '';
   let source: StepFigure['source'] = 'tokens';
   let anyEngine = false;
   for (const id of turnStepOrder) {
@@ -2077,14 +2091,15 @@ const turnFigures = (now: number): { average: StepFigure; last: StepFigure } | n
     ms += (figure.tokens / figure.tps) * 1000;
     anyEngine = anyEngine || figure.source === 'engine';
     last = figure;
+    lastId = id;
   }
   if (!last || !(ms >= 1)) return null;
   if (anyEngine && last.source === 'engine') source = 'engine';
-  return { average: { tps: tokens / (ms / 1000), tokens, source }, last };
+  return { average: { tps: tokens / (ms / 1000), tokens, source }, last, lastId };
 };
 
 /** A turn that ended before its last step's engine figure was written: give it that figure when it lands. */
-const patchLastStep = (sessionId: string, endedAt: number, step: { startAt: number; endAt: number; model: string }): void => {
+const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; startAt: number; endAt: number; model: string }): void => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
   if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.source === 'engine') return;
@@ -2092,7 +2107,7 @@ const patchLastStep = (sessionId: string, endedAt: number, step: { startAt: numb
   if (!found) return;
   noteClaimed(found.id);
   noteEngineModel(step.model);
-  turn.lastStep = { tps: found.tps, source: 'engine' };
+  turn.lastStep = { tps: found.tps, source: 'engine', key: timelineKey(step.id) };
   schedulePersist();
 };
 
@@ -2155,14 +2170,14 @@ const finalizeTurn = (now: number): void => {
       cache: turnCache,
       split: turnSplit(now, writeMs),
       askMs: Math.round(turnWaitMs),
-      ...(figures ? { lastStep: { tps: figures.last.tps, source: figures.last.source } } : {}),
+      ...(figures ? { lastStep: { tps: figures.last.tps, source: figures.last.source, key: timelineKey(figures.lastId) } } : {}),
     };
     // The last step's own figure can land a moment after the turn ends.
     const lastId = [...turnStepOrder].reverse().find((id) => steps.get(id)?.endAt !== null);
     const lastStep = lastId ? steps.get(lastId) : undefined;
-    if (activeSessionId && lastStep && !lastStep.engine && lastStep.endAt !== null) {
+    if (activeSessionId && lastId && lastStep && !lastStep.engine && lastStep.endAt !== null) {
       const sessionId = activeSessionId;
-      const span = { startAt: lastStep.startAt, endAt: lastStep.endAt, model: lastStep.model };
+      const span = { id: lastId, startAt: lastStep.startAt, endAt: lastStep.endAt, model: lastStep.model };
       for (const delay of [500, 2_000, 5_000]) {
         const timer = setTimeout(() => patchLastStep(sessionId, now, span), delay);
         timer.unref?.();
@@ -2842,6 +2857,7 @@ const handleSseChunk = (chunk: string): void => {
   const envelope = parsed as { payload?: unknown };
   const event = (envelope.payload && typeof envelope.payload === 'object' ? envelope.payload : parsed) as RawEvent;
   handleEvent(event, Date.now());
+  meter.dispatch({ ...event, type: normType(readString(event.type)), data: event.data ?? event.properties });
 };
 
 const scheduleReconnect = (message: string, kind: ErrorKind, delay = retryDelay): void => {
@@ -3106,8 +3122,7 @@ const computeLive = (now: number): number => {
  * bucket per poll, so one chunk moved between neighbouring buckets, a spike
  * split in two and merged again, and the shape deformed in place while the x
  * positions stood still. On the absolute grid a chunk belongs to the same
- * bucket for its whole life, so the curve can only translate (see
- * `shared/spark.ts` for the matching x mapping).
+ * bucket for its whole life, so the curve can only translate.
  *
  * Only complete buckets are drawn, and each divides by the full width. The
  * bucket still filling would otherwise change height as it slides: divided by
@@ -3420,6 +3435,72 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
   }
 };
 
+/** The rail and the compact strip share the same session snapshot and event
+ * stream. Reading a new frame registers the receipt without a legacy push lease. */
+const meter = createMeter({
+  base: OPENCODE_URL,
+  token,
+  dataDir: process.env.OPENCHAMBER_SERVICE_DATA_DIR ?? null,
+  graphKey: id => `ses_${timelineKey(id)}`,
+});
+
+const meterState = async (session: string, url: URL) => {
+  noteBackgroundRoot(session, Date.now());
+  const state = trackSession(session);
+  const model = url.searchParams.get('model');
+  if (model && model.length <= MODEL_NAME_MAX) state.chatModel = model;
+  noteDemand(Date.now());
+  const body = await meter.read(session, url.searchParams.get('surface') === 'status', url.searchParams.get('steps'));
+  if (!('live' in body)) return body;
+  const now = Date.now();
+  // Only label a meter step "engine" when the measurement belongs to its
+  // exact session and message. A newer cloud step must never inherit it.
+  const last = body.live?.lastStep;
+  let engineTps: number | null = null;
+  if (last?.id && sessionStates.has(last.sub ?? session)) {
+    enterSession(last.sub ?? session);
+    try {
+      claimEngineFigures(now);
+      const saved = lastTurn?.lastStep;
+      engineTps = steps.get(last.id)?.engine?.tps
+        ?? (saved?.source === 'engine' && saved.key === timelineKey(last.id) ? saved.tps : null);
+    } finally {
+      leaveSession();
+    }
+  }
+  enterSession(session);
+  try {
+    claimEngineFigures(now);
+    claimPrefills(now);
+    const members = sessionIdsFor(session);
+    const seconds = new Set<number>();
+    for (const id of members) {
+      const reading = timelines.get(timelineKey(id))?.reading;
+      if (reading) for (const second of reading) seconds.add(second);
+    }
+    const bands: [number, number][] = [];
+    for (const second of [...seconds].sort((a, b) => a - b)) {
+      const start = second * 1000;
+      const last = bands.at(-1);
+      if (last && last[1] === start) last[1] = start + 1000;
+      else bands.push([start, start + 1000]);
+    }
+    return {
+      ...body,
+      gauge: {
+        ...gaugeWire(members, now),
+        chatModel: chatModelReading(),
+        lastTurn,
+        engineTps,
+        bands,
+      },
+      stream: { state: connection === 'live' ? 'open' : connection === 'error' ? 'retrying' : connection, error: lastError },
+    };
+  } finally {
+    leaveSession();
+  }
+};
+
 const server = http.createServer((req, res) => {
   if (req.headers.authorization !== `Bearer ${token}`) {
     json(res, 401, { error: 'unauthorized' });
@@ -3427,6 +3508,16 @@ const server = http.createServer((req, res) => {
   }
 
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+  if (url.pathname === '/state') {
+    if (req.method !== 'GET') return json(res, 405, { ok: false, error: 'GET required' });
+    const session = url.searchParams.get('session') ?? '';
+    if (!/^ses[\w-]{1,120}$/.test(session)) return json(res, 400, { ok: false, error: 'session is required' });
+    void meterState(session, url).then(body => json(res, 200, body)).catch(() => {
+      if (!res.destroyed && !res.writableEnded) json(res, 500, { ok: false, error: 'Unable to read this session' });
+    });
+    return;
+  }
 
   if (url.pathname === '/health') {
     json(res, 200, { ok: true, pid: process.pid });
@@ -3523,13 +3614,15 @@ server.listen(port, '127.0.0.1', () => {
   // Subscribe immediately so background counting begins before anyone opens
   // the panel.
   ensureStream();
+  void meter.discoverRunning();
 });
 
 const shutdown = (): void => {
   flushPersist();
   flushTimelines();
   stopStream();
-  server.close(() => process.exit(0));
+  void Promise.all([meter.stop(), new Promise<void>(done => server.close(() => done()))])
+    .then(() => process.exit(0), () => process.exit(1));
   // A connection a page left open must not hold a process that was told to go.
   setTimeout(() => process.exit(0), 1_500).unref();
 };

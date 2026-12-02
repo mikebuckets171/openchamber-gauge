@@ -1,27 +1,19 @@
 # Gauge
 
-1.6.0 is published: annotated tag `v1.6.0` points to `15219b1`; CI passed on
-`main` through `4103dd5`. The installed clone is updated to 1.6.0 and its
-service is running. The price book was refreshed from models.dev on 2026-12-02.
-`npm test`, `bunx tsc --noEmit`, `against-engine-log.mjs` (4/4), and
-`bunx openchamber-guest-check` pass.
+Installed and published: **1.6.0**. The local `feature/token-meter-base`
+preview is **2.0.0-dev.0**, built on Token Meter v2.1.0 (`4732904`).
+Work Status and the rail share one feed. Prompt reading has its own progress
+and time marks; the output graph, replay and step history remain Token Meter's.
+Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
+Billed and list prices are separate; the offline book covers 969 models.
 
-- The clock keeps one hour of each watched chat's speed history. Tap to switch
-  between 30 s, 5 m and 1 h; completed replies rest at zero and replay anchored
-  on their end.
-- Prompt reading draws a quiet-grey plateau on the 30-second clock.
-- The headline sums the chat and every busy descendant subagent. Each Subagents
-  row shows speed, tokens and list value.
-- The Model panel separates Billed from At list price, using the bundled price
-  snapshot. Unknown models say “no published price”; nothing is fetched at
-  runtime.
+`npm run preview` mounts both real pages in a sample host. Chromium and WebKit
+passed desktop and 320 px touch checks, including Reduce Motion, repeat polls
+and session switching. Build, type-check, `npm test`, service tests and the
+guest package check passed. Four stored engine figures matched Splash's log.
 
 ## Next
 
-- Live `/timeline` through a watched Status panel and the physical iPhone
-  Status-tab appearance were not checked before release, per Michael's direction
-  to deploy. The service's direct endpoints returned HTTP 200 without a watched
-  session. Verify during a future live reply.
+- Review the branch preview before any installation. A real hosted reply and
+  the physical iPhone Status tab have not been checked for this version.
 - The listing email remains on hold.
-- Known limits: a subagent's prompt reading is not drawn on the chat's curve;
-  Claude Agent routes need a catalogue model name to get a list value.

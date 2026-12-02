@@ -27,7 +27,7 @@ jobs:
       - run: bun run type-check
       - run: bun run build
       - name: Check committed bundles
-        run: git diff --exit-code -- status/main.js service/main.js
+        run: git diff --exit-code -- panel/main.js status/main.js service/main.js
       - run: bunx openchamber-guest-check
       - run: npm test
       - run: bun test service

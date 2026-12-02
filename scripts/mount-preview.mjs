@@ -1,301 +1,190 @@
-// Scratch harness (development only, never shipped): mount the real built page
-// in frames of a fake host, so a headless browser photographs what the section
-// really paints. The copied page and this page share one directory, which is
-// what lets the frames answer each other and paint.
-//
-//   node scripts/mount-preview.mjs [outDir]
-//
-// Writes `index.html` (individual states), `photo.html` (README photograph)
-// and `reply.html` (one mounted section receiving a sequence of readings).
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+// Mount the two built guests in the same srcdoc bridge the phone uses. Only
+// the host and the readings are fixtures; the graph, controls, and transitions
+// are the extension. Nothing connects to the installed service.
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { applyEvent, createCollector, snapshot } from '../service/src/collector.js';
+import { PRICE_BOOK } from '../shared/meter-book.js';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, '..');
-const OUT_DIR = process.argv[2] || path.join(os.tmpdir(), 'gauge-mount');
+const session = 'ses_preview';
+const local = 'Qwen3.8-Flash-Next-GSQ-RCO';
+const cloud = 'gpt-5.5';
+const child = 'ses_preview_child';
+const phases = { prompt: 'Read prompt', write: 'Write', tool: 'Run tool', done: 'Finish', render: 'Render', replay: 'Replay' };
+const theme = { mode: 'dark', tokens: {
+  background: '#151618', elevated: '#1d1f22', foreground: '#eeeeef', muted: '#a3a4a8', subtle: '#2a2c30',
+  border: '#36383c', hover: '#292b2e', active: '#32353a', selection: '#424751', selectionForeground: '#fff',
+  primary: '#83adf4', primaryForeground: '#12151b', primaryText: '#adcafa', focus: '#83adf4',
+  success: '#8cae8a', warning: '#ddad62', error: '#df8381', info: '#87afec',
+  successText: '#99bf97', warningText: '#e9bd7a', errorText: '#e79794', infoText: '#92b8f6',
+  font: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif', mono: 'ui-monospace, monospace', radius: '8px',
+} };
 
-const NOW = Date.now();
-const GB = 1024 ** 3;
-const MODEL = { name: 'Qwen3.8-Flash-Next-GSQ-RCO', quant: 'IQ3_XXS', id: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS', at: NOW };
-const CHAT = { id: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF', name: 'Qwen3.8-Flash-Next-GSQ-RCO' };
-const CLOUD = { id: 'minimax-coding-plan/MiniMax-M3.1-Flash', name: 'MiniMax-M3.1-Flash' };
-const CURVE = [0, 0, 2, 18, 24, 21, 26, 22, 25, 23, 27, 24, 26, 22, 25, 24, 23, 26, 24, 25, 24, 23, 25, 24];
-const ZEROS = new Array(24).fill(0);
-const LAST_TURN = {
-  tokensPerSecond: 38.2, source: 'tokens', tokens: 4780, activeMs: 92_000,
-  ttftMs: 6_100, hasReasoning: true, endedAt: NOW - 90_000,
-  split: { totalMs: 125_000, readMs: 18_000, waitMs: 6_000, writeMs: 92_000, toolMs: 9_000 },
-};
-// A cloud reply has no `reading` slice: that time is inside `waiting`.
-const CLOUD_TURN = {
-  tokensPerSecond: 38.2, source: 'tokens', tokens: 1830, activeMs: 39_000,
-  ttftMs: 6_100, hasReasoning: true, endedAt: NOW - 90_000,
-  split: { totalMs: 48_000, readMs: 0, waitMs: 6_000, writeMs: 33_000, toolMs: 9_000 },
-};
-const CACHE = {
-  startedAt: NOW - 600_000, steps: 8, sessions: 2, hit: 192_000, miss: 38_000, hitRate: 83.5,
-  write: 0, output: 110, reasoning: 0, cost: 0.4234,
-  // What the same tokens cost at published list prices: more than the billed
-  // $0.42, and every counted step has a price.
-  value: 1.1876, unpriced: 0, unvalued: 0,
-  last: { at: NOW, sessionId: 'ses_mount', messageID: 'm', hit: 1600, miss: 100, hitRate: 94.1, delta: 1.2 },
-  prevHitRate: 92.9,
-};
-// A local engine bills nothing, so its chat has no cost to show.
-// A local engine bills nothing and has no published price either.
-const LOCAL_CACHE = { ...CACHE, cost: 0, value: null, unpriced: 8, unvalued: 0 };
-const mac = (pressure, used, swap = 0) => ({ pressure, usedBytes: used * GB, totalBytes: 48 * GB, swapUsedBytes: swap * GB, at: NOW });
-const base = (over) => ({
-  connection: 'live', error: null, errorKind: null, sessionId: 'ses_mount', busy: false, waiting: null,
-  toolActive: false, live: { tps: 0 },
-  running: null, curve: ZEROS, curveStart: NOW - 30_000, curveStep: 1250, curveAt: NOW,
-  turn: { active: false, ttftMs: null }, lastTurn: LAST_TURN, cache: CACHE,
-  gauge: { mac: mac('normal', 41.2), prompt: null, render: null, model: MODEL, chatModel: CHAT },
-  ...over,
-});
-
-// What the kept record looks like when it comes back: the same numbers the
-// service answers from its timeline file. `END` is a chat that stopped 21
-// minutes ago; the hour fixture replays this machine's own afternoon.
-const END = NOW - 1_250_000;
-const REPLAY_SLICE = {
-  sessionId: 'ses_mount', window: 30, stepMs: 1000,
-  until: END + 7_500, startAt: END - 22_500, at: END + 7_500,
-  rates: [14, 22, 26, 24, 27, 25, 26, 24, 25, 26, 23, 19, 0, 0, 0, 0],
-  firstAt: END - 15_000, lastAt: END,
-};
-const hourRates = new Array(3_600).fill(0);
-for (let s = 1_100; s < 1_500; s += 1) {
-  const v = s < 1_260 ? 20 + 10 * Math.sin((s - 1_100) / 40)
-    : s < 1_360 ? 0
-      : 30 + 8 * Math.sin((s - 1_360) / 30);
-  hourRates[s] = Math.round(Math.max(0, v) * 10) / 10;
+// Price and count these example steps with the same collector as /state.
+function finishedStep(member, model, at, n) {
+  const data = { sessionID: member.id, assistantMessageID: `msg_${member.id}_${n}` };
+  const emit = (type, created, fields) => applyEvent(member, { type, created, data: { ...data, ...fields } });
+  const ms = 2300 + (n % 4) * 670;
+  emit('session.step.started', at - ms, { started: at - ms, model: { id: model, providerID: model === cloud ? 'openai' : 'splash' } });
+  emit('session.text.delta', at - ms + 420, { ordinal: 0, delta: 'A sample reply.' });
+  emit('session.step.ended', at, {
+    tokens: { input: 1250, output: 100 + n * 7, reasoning: 40, cache: { read: 4200, write: 0 } },
+    cost: model === cloud ? 0.011 : 0,
+  });
 }
-const HOUR_SLICE = {
-  sessionId: 'ses_mount', window: 3_600, stepMs: 1000,
-  until: END, startAt: END - 3_600_000, at: END,
-  rates: hourRates, firstAt: END - 2_500_000, lastAt: END,
-};
 
-const CASES = {
-  // Exactly what the service answers when a watched chat has gone quiet.
-  // The local engine holds its model while the chat is on a cloud one.
-  idle: base({
-    lastTurn: CLOUD_TURN,
-    gauge: { mac: mac('normal', 41.2), prompt: null, render: null, model: MODEL, chatModel: CLOUD },
-  }),
-  writing: base({
-    busy: true, live: { tps: 41.6 },
-    running: { tps: 38.6, source: 'estimate', tokens: 0, durationMs: 1000 },
-    turn: { active: true, ttftMs: 2400 }, lastTurn: null, curve: CURVE, cache: LOCAL_CACHE,
-    gauge: { mac: mac('warning', 44.8, 1.5), prompt: null, render: null, model: MODEL, chatModel: CHAT },
-  }),
-  // A llama.cpp engine's own prefill counters, mid-prompt: 1.6 draws this
-  // reading on the clock (a flat plateau at the read rate) instead of a bar.
-  reading: base({
-    busy: true, curve: [0, 0, 0, 0, 0, 0, 0, 0, 0, 340, 345, 338, 342, 340, 344, 339], curveStart: NOW - 20_000, curveStep: 1250,
-    cache: LOCAL_CACHE,
-    gauge: { mac: mac('normal', 41.2), render: null, model: MODEL, chatModel: CHAT, prompt: { kind: 'primary', total: 22056, cache: 8192, processed: 12000, timeMs: 5200, observedAt: NOW } },
-  }),
-  compacting: base({
-    gauge: { mac: null, render: null, model: MODEL, chatModel: CHAT, prompt: { kind: 'compaction', total: 24000, cache: 8000, processed: 9600, timeMs: 4000, observedAt: NOW } },
-  }),
-  empty: base({
-    lastTurn: null, cache: null,
-    gauge: { mac: mac('normal', 30), prompt: null, render: null, model: null, chatModel: CLOUD },
-  }),
-  // Any machine that is not a Mac: there is no memory reading, so no line.
-  offmac: base({
-    gauge: { macSupported: false, mac: null, prompt: null, render: null, model: null, chatModel: CLOUD },
-  }),
-  denied: { rejected: { code: 'NO_SERVICE', error: 'The local service is not allowed for this extension' } },
-  unreachable: base({ connection: 'error', error: null, errorKind: 'network', curve: CURVE }),
-  // The approval that lets Gauge read sessions is missing: its own wording.
-  noaccess: base({ connection: 'error', error: null, errorKind: 'access', curve: ZEROS }),
-};
-
-// One chat throughout the replay: an old trace at prefill, real speed
-// buckets through a tool pause, and the engine's final figure on the receipt.
-const words = { ...CASES.writing, gauge: { ...CASES.writing.gauge, mac: mac('normal', 41.2) } };
-const paused = CURVE.slice(3).concat([0, 0, 0]);
-const job = { state: 'running', startedAt: NOW, queued: 1, step: { value: 8, max: 20, at: NOW } };
-Object.assign(CASES, {
-  start: { ...CASES.reading, busy: true, turn: { active: true, ttftMs: null }, curve: CURVE },
-  words,
-  tool: { ...words, toolActive: true, live: { tps: 0 }, curve: paused },
-  again: { ...words, curve: paused.slice(1).concat([41]), running: { tps: 41, source: 'estimate' } },
-  finished: base({ curve: CURVE, lastTurn: { ...LAST_TURN, endedAt: NOW, lastStep: { tps: 41, source: 'engine' } } }),
-  overlap: { ...words, gauge: { ...words.gauge, render: job } },
-  rendering: base({ gauge: { ...words.gauge, render: job } }),
-  permission: { ...words, waiting: 'permission', gauge: { ...words.gauge, render: job } },
-  cloud: { ...words, running: null, curve: ZEROS, lastTurn: CLOUD_TURN, gauge: CASES.idle.gauge },
-  // The kept windows from 1.6: a quiet chat whose record still answers.
-  replay: base({
-    curve: ZEROS,
-    lastTurn: { ...LAST_TURN, endedAt: END, lastStep: { tps: 41, source: 'engine' } },
-    gauge: CASES.idle.gauge,
-    timeline: REPLAY_SLICE,
-  }),
-  // The chat waits on its subagent call while two subagents write: the sum is
-  // the headline, live, and the Subagents line says what it is made of.
-  subagents: base({
-    busy: true, toolActive: true, live: { tps: 0 },
-    running: { tps: 38.6, source: 'engine', tokens: 1200, durationMs: 30_000 },
-    turn: { active: true, ttftMs: 2400 }, lastTurn: null,
-    curve: CURVE, cache: LOCAL_CACHE,
-    tree: { total: 96.4, members: [{ id: 'ses_c1', tps: 31.2, tokens: 820 }, { id: 'ses_c2', tps: 26.6, tokens: 1400 }] },
-    gauge: { mac: mac('warning', 44.8, 1.5), prompt: null, render: null, model: MODEL, chatModel: CHAT },
-  }),
-  wide: base({
-    curve: ZEROS,
-    lastTurn: { ...LAST_TURN, endedAt: END, lastStep: { tps: 41, source: 'engine' } },
-    gauge: CASES.idle.gauge,
-    timeline: HOUR_SLICE,
-  }),
-});
-
-const THEME = JSON.stringify({ mode: 'dark', tokens: { background: '#101114', elevated: '#1b1d21', foreground: '#f4f4f5', muted: '#9a9aa0', subtle: '#2a2c31', border: '#3a3d42', hover: '#3a3a3a', active: '#4a4a4a', selection: '#555', selectionForeground: '#fff', focus: '#6af', primary: '#6af', primaryForeground: '#08111a', primaryText: '#cfe3ff', successText: '#4ade80', warningText: '#eab308', errorText: '#f87171', infoText: '#60a5fa', success: '#4ade80', warning: '#eab308', error: '#f87171', info: '#60a5fa', font: 'system-ui', mono: 'ui-monospace', radius: '9px' } });
-
-fs.mkdirSync(OUT_DIR, { recursive: true });
-fs.copyFileSync(path.join(ROOT, 'status/main.js'), path.join(OUT_DIR, 'main.js'));
-const sectionHtml = fs.readFileSync(path.join(ROOT, 'status/index.html'), 'utf8');
-fs.writeFileSync(path.join(OUT_DIR, 'section.html'), sectionHtml);
-
-/**
- * A copy of the page with a tap in it, for a photograph that has to show what
- * sits behind a line. The shipped page is not touched: this is the harness's
- * own copy, and the tap is one a person would make.
- */
-const tappedPage = (label, { unfold = true, touch = false, cycle = 0 } = {}) => {
-  const file = `section-${String(label ?? 'none').replace(/[^a-z]/gi, '').toLowerCase()}${unfold ? '-open' : ''}${touch ? '-touch' : ''}${cycle ? `-cycle${cycle}` : ''}.html`;
-  const taps = Array.from({ length: cycle }, () => "document.querySelector('.sparkrow')?.click();").join('\n  ');
-  const tap = `<script>/* harness only: tap the headline, then "${label}", the way a person does */
-addEventListener('load', () => setTimeout(() => {
-  ${touch ? "document.documentElement.setAttribute('data-pointer', 'coarse');" : ''}
-  ${unfold ? "document.querySelector('.hero')?.click();" : ''}
-  const button = [...document.querySelectorAll('.row .line')]
-    .find((line) => line.querySelector('.k')?.textContent === ${JSON.stringify(label)});
-  button?.click();
-  ${taps}
-}, 600));</script>`;
-  fs.writeFileSync(path.join(OUT_DIR, file), sectionHtml.replace('</body>', `${tap}</body>`));
-  return file;
-};
-
-/**
- * One mounted section. `unfold` taps the headline so the three lines show;
- * `open` then names a line to tap, so its detail shows too; `touch` marks the
- * frame the way a phone host does; `cycle` taps the clock row that many times.
- */
-const panel = (name, title, { width, open, unfold, touch, cycle } = {}) => `
-  <figure class="shot"><figcaption>${title}</figcaption>
-  <div class="surface"><iframe style="width:${width}px" src="${open || unfold || touch || cycle ? tappedPage(open ?? null, { unfold: !!(unfold || open), touch: !!touch, cycle: cycle ?? 0 }) : 'section.html'}" data-case="${name}" loading="eager"></iframe></div></figure>`;
-
-// What a host does: answer hello, answer the service's routes, and take the
-// section's height report and size the frame to it.
-const HOST_SCRIPT = `
-const CASES = ${JSON.stringify(CASES)};
-const THEME = ${THEME};
-window.addEventListener('message', (event) => {
-  const data = event.data;
-  if (!data || data.channel !== 'openchamber.sdk') return;
-  const frame = [...document.querySelectorAll('iframe')].find((f) => f.contentWindow === event.source);
-  if (!frame) return;
-  const fixture = CASES[frame.dataset.case];
-  const send = (payload) => event.source.postMessage({ channel: 'openchamber.sdk', v: 1, ...payload }, '*');
-  if (data.type === 'hello') {
-    send({ type: 'ready', payload: { session: { id: 'ses_mount', title: 'mount', busy: false, model: 'x' }, surface: 'status', connection: { connected: true, account: null }, settings: {}, locale: 'en', theme: THEME } });
-    return;
-  }
-  if (data.type === 'resize') {
-    frame.style.height = \`\${data.payload.height}px\`;
-    send({ type: 'result', id: data.id, ok: true });
-    return;
-  }
-  if (data.type !== 'service-request') return;
-  if (fixture.rejected) {
-    send({ type: 'result', id: data.id, ok: false, code: fixture.rejected.code, error: fixture.rejected.error });
-    return;
-  }
-  const route = String(data.payload?.path ?? '');
-  if (route.startsWith('/timeline')) {
-    // The kept record: what 1.6's longer windows and replays read from.
-    const now = Date.now();
-    const blank = { sessionId: 'ses_mount', window: 30, stepMs: 1000, until: now, startAt: now - 30_000, at: now, rates: new Array(30).fill(0), firstAt: null, lastAt: null };
-    send({ type: 'result', id: data.id, ok: true, payload: { status: 200, body: JSON.stringify(fixture.timeline ?? blank) } });
-    return;
-  }
-  const body = route === '/watch' ? { ok: true, connection: 'live', sessionId: 'ses_mount', push: true } : fixture;
-  send({ type: 'result', id: data.id, ok: true, payload: { status: 200, body: JSON.stringify(body) } });
-});
-`;
-
-const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>
-body{margin:0;padding:14px;background:#0b0c0e;color:#f4f4f5;font-family:system-ui}
-h2{font:500 .78rem/1.3 system-ui;color:#9a9aa0;margin:14px 0 6px}
-.grid{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start}
-.shot{margin:0;min-width:0;max-width:100%;display:flex;flex-direction:column;gap:6px}
-.shot figcaption{font:500 .72rem/1.3 system-ui;color:#9a9aa0}
-.surface{box-sizing:border-box;width:max-content;max-width:100%;padding:4px 10px;border-radius:9px;background:#101114}
-.shot iframe{display:block;max-width:100%;height:150px;border:0;background:transparent}
-</style></head><body>
-${body}
-<script>${HOST_SCRIPT}</script></body></html>`;
-
-const checks = page('Gauge mounted', `
-<h2>300 px wide, folded</h2>
-<div class="grid">${panel('idle', 'idle: one line', { width: 300 })}${panel('writing', 'writing: amber memory shows itself', { width: 300 })}${panel('empty', 'a chat with no reply yet', { width: 300 })}</div>
-<h2>300 px wide, opened</h2>
-<div class="grid">${panel('idle', 'idle, headline tapped', { width: 300, unfold: true })}${panel('idle', 'Took tapped', { width: 300, open: 'Took' })}${panel('idle', 'Model tapped', { width: 300, open: 'Model' })}${panel('writing', 'writing, Memory tapped', { width: 300, open: 'Memory' })}</div>
-<h2>a phone, 360 px, for a finger</h2>
-<div class="grid">${panel('idle', 'folded', { width: 360, touch: true })}${panel('idle', 'opened', { width: 360, touch: true, unfold: true })}</div>
-<h2>the kept windows</h2>
-<div class="grid">${panel('idle', 'settled: the clock rests at zero', { width: 300 })}${panel('replay', 'replay: opened 21 minutes after the chat ended', { width: 300 })}${panel('wide', 'the same chat over one hour', { width: 300, cycle: 2 })}${panel('idle', 'the clock row on a phone', { width: 360, touch: true })}</div>
-<h2>subagents working</h2>
-<div class="grid">${panel('subagents', 'two subagents writing, headline summed', { width: 300, unfold: true })}${panel('subagents', 'Subagents tapped', { width: 300, open: 'Subagents' })}</div>
-<h2>470 px wide</h2>
-<div class="grid">${panel('reading', 'a llama.cpp engine reading the prompt', { width: 470 })}${panel('compacting', 'a prompt being compacted', { width: 470 })}${panel('offmac', 'a machine with no memory reading', { width: 470 })}</div>
-<h2>the refusals</h2>
-<div class="grid">${panel('denied', 'the service was never allowed', { width: 470 })}${panel('unreachable', 'the stream cannot be reached', { width: 470 })}${panel('noaccess', 'reading sessions was not allowed', { width: 470 })}</div>
-`);
-
-// The README's picture: three real states, each as tall as the section says it is.
-const photo = page('Gauge', `
-<div class="grid">${panel('idle', 'After a cloud reply', { width: 300, unfold: true })}${panel('writing', 'Writing · memory warning', { width: 300 })}${panel('reading', 'Reading a prompt', { width: 360 })}</div>
-`);
-
-const moments = { start: 'Read prompt', words: 'Write', tool: 'Tool', again: 'Write again', finished: 'Finish',
-  overlap: 'Chat + render', rendering: 'Render alone', permission: 'Permission', cloud: 'Cloud, no new speed' };
-const replay = page('Gauge · replay a reply', `
-<style>.controls{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}button{font:inherit;color:inherit;background:#202126;padding:8px 12px;border:0;border-radius:6px;cursor:pointer}button[aria-pressed=true]{outline:1px solid #6af}.shot iframe{max-width:100%}</style>
-<div class="controls"><button id="play">Play reply</button>${Object.entries(moments).map(([key, label]) => `<button data-moment="${key}">${label}</button>`).join('')}</div>
-${panel('start', 'Same chat, same section', { width: 360 })}
-<script>
-const frame = document.querySelector('iframe');
-const buttons = [...document.querySelectorAll('[data-moment]')];
-function setMoment(key) {
-  frame.dataset.case = key;
-  frame.contentWindow.postMessage({ channel: 'openchamber.sdk', v: 1, type: 'service-event', payload: {
-    topic: 'rate', data: { session: 'ses_mount', rate: CASES[key] }
-  } }, '*');
-  buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.moment === key)));
+export function example(phase, now = Date.now(), phaseAt = now) {
+  const ended = phase === 'replay' ? phaseAt - 900_000 : phaseAt;
+  const root = createCollector(session);
+  const sub = createCollector(child);
+  sub.title = 'Check the totals';
+  for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, ended - (14 - i) * 4500, i);
+  root.turnStartedAt = ended - 65_000;
+  root.turnActive = ['prompt', 'write', 'tool'].includes(phase);
+  root.status = phase === 'tool' ? 'tool' : root.turnActive ? 'streaming' : 'idle';
+  root.historyAt = sub.historyAt = now;
+  // Keep timestamps across polls, as a real recording does: only a working
+  // session gains samples. A saved example ends at the same point on both pages.
+  const clock = Math.floor((root.turnActive ? now : ended) / 250) * 250;
+  const elapsed = Math.floor((clock - ended) / 250);
+  const values = Array.from({ length: 240 }, (_, index) => {
+    const i = index + elapsed;
+    const writing = i > 26 && i < 136 || i > 154 && i < 204 || i > 210 && phase === 'write';
+    return writing ? Math.round((39 + 7 * Math.sin(i / 12) + 4 * Math.cos(i / 4)) * 10) / 10 : 0;
+  });
+  root.series = values.map((v, i) => ({ v, t: clock - (239 - i) * 250 }));
+  root.seriesLong = Array.from({ length: 300 }, (_, i) => ({ t: ended - (299 - i) * 1000, sum: values[i % 240], n: 1 }));
+  root.seriesWide = Array.from({ length: 360 }, (_, i) => ({ t: ended - (359 - i) * 10_000, sum: values[i % 240], n: 1 }));
+  const answer = snapshot(root, now, [root, sub], PRICE_BOOK);
+  answer.live.charsPerSecond = phase === 'write' ? 168 : 0;
+  answer.recording = { state: root.turnActive ? 'live' : 'saved', endedAt: root.turnActive ? null : ended };
+  answer.stream = { state: 'open' };
+  answer.gauge = {
+    prompt: phase === 'prompt' ? { kind: 'primary', total: 20_000, processed: 12_400, timeMs: 3400 } : null,
+    engineTps: root.turnActive ? null : 47.8,
+    bands: [[ended - 57_000, ended - 53_000], [ended - 27_000, ended - 24_000],
+      ...(phase === 'prompt' ? [[ended - 3400, now]] : [])],
+    lastTurn: {
+      split: { totalMs: 48_000, readMs: 5400, waitMs: 3600, writeMs: 29_000, toolMs: 10_000 },
+      askMs: 0,
+      lastStep: { source: 'engine', tps: root.turnActive ? 43.6 : 47.8 },
+    },
+    mac: { usedBytes: 39.6 * 2 ** 30, totalBytes: 48 * 2 ** 30, swapUsedBytes: 2 ** 29, pressure: phase === 'render' ? 'warning' : 'normal' },
+    chatModel: { id: `splash/${local}`, name: local },
+    model: { name: local, id: `${local}:IQ3_XXS`, quant: 'IQ3_XXS' },
+    render: phase === 'render' ? { state: 'running', startedAt: now - 32_000, step: { value: 8, max: 20 }, queued: 1 } : null,
+  };
+  return answer;
 }
-let timer;
-buttons.forEach(b => b.onclick = () => { clearTimeout(timer); setMoment(b.dataset.moment) });
-buttons[0].setAttribute('aria-pressed','true');
-document.querySelector('#play').onclick = () => {
-  clearTimeout(timer);
-  const phases = ['start','words','tool','again','finished'];
-  const step = i => { setMoment(phases[i]); if (i + 1 < phases.length) timer = setTimeout(() => step(i + 1), 950) };
-  step(0);
-};
-</script>`);
 
-const written = Object.entries({ 'index.html': checks, 'photo.html': photo, 'reply.html': replay }).map(([name, contents]) => {
-  const file = path.join(OUT_DIR, name);
-  fs.writeFileSync(file, contents);
-  return file;
-});
-console.log(written.join('\n'));
+const guest = surface => {
+  const dir = new URL(`../${surface}/`, import.meta.url);
+  return readFileSync(new URL('index.html', dir), 'utf8')
+    .replace('<script src="main.js"></script>', () => `<script>${readFileSync(new URL('main.js', dir), 'utf8').replace(/<\/script/gi, '<\\/script')}</script>`);
+};
+const scriptLiteral = value => JSON.stringify(value).replaceAll('<', '\\u003c');
+function page() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Gauge · branch preview</title><style>
+  :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#101113;color:#eeeef0;font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+  main{max-width:910px;margin:auto;padding:18px 14px}header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  h1{font-size:18px;margin:0}small,dt,footer{color:#a3a4a8}nav{display:flex;gap:4px;flex-wrap:wrap;margin:14px 0 20px}
+  button{appearance:none;background:#1d1f22;color:#d1d2d4;border:1px solid transparent;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+  button[aria-pressed=true]{background:#30363e;border-color:#637286;color:white}button:focus-visible{outline:2px solid #83adf4}
+  #play{min-width:6rem}
+  .panes{display:grid;grid-template-columns:minmax(0,355px) minmax(0,420px);gap:18px;align-items:start;justify-content:center}
+  section{min-width:0;background:#151618;border:1px solid #323438;border-radius:9px;overflow:hidden}
+  h2{font-size:14px;margin:0;padding:12px 15px;background:#191a1d;border-bottom:1px solid #323438}
+  article{padding:11px 14px;border-bottom:1px solid #303135}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:0}dd{text-align:right;margin:0}
+  .bar{display:inline-block;vertical-align:middle;width:36%;height:4px;margin-right:8px;background:linear-gradient(to right,#8cae8a 39%,#313439 39%);border-radius:2px}
+  iframe{display:block;background:transparent;width:100%;border:0}#status{height:148px}#panel{height:680px}
+  footer{margin-top:15px;font-size:12px} @media(max-width:690px){.panes{grid-template-columns:minmax(0,420px)}main{padding:12px 8px}}
+  </style></head><body><main><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
+  <nav aria-label="Sample reply state"><button type="button" id="play">Play reply</button>${Object.entries(phases).map(([k,v]) => `<button type="button" data-phase="${k}" aria-pressed="${k === 'prompt'}">${v}</button>`).join('')}</nav>
+  <div class="panes"><section><h2>Work Status</h2><article><h3>Session</h3><dl><dt>Project</dt><dd>Gauge</dd><dt>Model</dt><dd>Qwen3.8 Flash Next</dd></dl></article>
+  <article><h3>Usage</h3><dl><dt>Context</dt><dd><span class="bar"></span>39%</dd></dl></article>
+  <article><h3>Gauge</h3><iframe id="status" title="Gauge Work Status strip"></iframe></article>
+  <article><h3>Resources</h3><dl><dt>Memory</dt><dd>39.6 / 48 GiB</dd></dl></article></section>
+  <section><h2>Gauge · rail panel</h2><iframe id="panel" title="Gauge rail panel"></iframe></section></div>
+  <footer>The frames run the branch build. Pick a state, open Engine &amp; machine, or scroll the rail graph to zoom.</footer></main>
+  <script>
+  const frames = [...document.querySelectorAll('iframe')], buttons = [...document.querySelectorAll('[data-phase]')];
+  let phase = 'prompt', phaseAt = Date.now(), playback = [];
+  const play = document.querySelector('#play');
+  function selectPhase(key) {
+    phase = key;
+    phaseAt = Date.now();
+    for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.phase === key));
+  }
+  function stopPlayback() {
+    for (const timer of playback) clearTimeout(timer);
+    playback = [];
+    play.textContent = 'Play reply';
+  }
+  play.addEventListener('click', () => {
+    if (playback.length) { stopPlayback(); return; }
+    selectPhase('prompt');
+    play.textContent = 'Pause';
+    playback = [[1800,'write'],[5200,'tool'],[7400,'done']].map(([ms,key]) => setTimeout(() => {
+      selectPhase(key);
+      if (key === 'done') stopPlayback();
+    }, ms));
+  });
+  for (const button of buttons) button.addEventListener('click', () => {
+    stopPlayback(); selectPhase(button.dataset.phase);
+  });
+  const theme = ${scriptLiteral(theme)};
+  const session = {id:'${session}',model:'splash/${local}',title:'Sample reply'};
+  const store = new Map();
+  window.addEventListener('message', async event => {
+    const message = event.data, frame = frames.find(f => f.contentWindow === event.source);
+    if (!frame || message?.channel !== 'openchamber.sdk') return;
+    const send = payload => frame.contentWindow.postMessage({channel:'openchamber.sdk',v:1,...payload}, '*');
+    if (message.type === 'hello') {
+      send({type:'ready',payload:{session,surface:frame.id,connection:{connected:true,account:null},settings:{},locale:'en',theme}}); return;
+    }
+    if (message.type === 'resize' && frame.id === 'status') frame.style.height = message.payload.height + 'px';
+    let payload;
+    if (message.type === 'service-request') {
+      const response = await fetch('/sample?phase=' + phase + '&since=' + phaseAt);
+      const state = await response.json();
+      if (message.payload.query?.surface === 'status' || String(state.stepsSeq) === message.payload.query?.steps) delete state.steps;
+      payload = {status:200,body:JSON.stringify(state)};
+    } else if (message.type === 'storage') {
+      const {op,key,value} = message.payload;
+      if (op === 'set') store.set(key,value);
+      if (op === 'delete') store.delete(key);
+      payload = {storage:true,op,found:store.has(key),value:store.get(key) ?? null};
+    } else if (message.type === 'clipboard-write') {
+      try { await navigator.clipboard.writeText(message.payload.text); }
+      catch { send({type:'result',id:message.id,ok:false,error:{code:'HOST_REJECTED',message:'Clipboard unavailable in this preview.'}}); return; }
+    }
+    send({type:'result',id:message.id,ok:true,payload});
+  });
+  const pages = ${scriptLiteral({ status: guest('status'), panel: guest('panel') })};
+  for (const f of frames) f.srcdoc = pages[f.id];
+  </script></body></html>`;
+}
+
+export async function startPreview(port = 0) {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/sample') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      const now = Date.now();
+      const since = Number(url.searchParams.get('since'));
+      res.end(JSON.stringify(example(url.searchParams.get('phase'), now, since > 0 && since <= now ? since : now)));
+    } else if (url.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(page());
+    } else { res.writeHead(404).end(); }
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(port, '127.0.0.1', resolve));
+  return { server, url: `http://127.0.0.1:${server.address().port}/` };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { url } = await startPreview(Number(process.env.PORT || 4176));
+  console.log(`Gauge branch preview: ${url}`);
+}

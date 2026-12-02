@@ -2,10 +2,10 @@
 //
 // This is not what the provider billed: a subscription bills nothing per token,
 // and Gauge reports that as "billed" next to the value. The list prices come
-// from `shared/price-book.ts`, a snapshot renewed each release by
+// from `shared/meter-book.js`, a snapshot renewed each release by
 // scripts/sync-prices.mjs. Nothing here reaches the network.
 
-import { PRICES } from '../shared/price-book';
+import { PRICE_BOOK } from '../shared/meter-book.js';
 
 /** [input, output, cache read, cache write], USD per million tokens. */
 export type ListPrice = readonly [number, number, number | null, number | null];
@@ -15,23 +15,20 @@ export type ListPrice = readonly [number, number, number | null, number | null];
  * models would have cost is their native provider's list price, not the zero
  * the route itself reports.
  */
-const PLAN_ROUTES = new Map<string, string>([
-  ['minimax-coding-plan', 'minimax'],
-  ['minimax-cn-coding-plan', 'minimax-cn'],
-  ['zai-coding-plan', 'zai'],
-  ['claude-agent', 'anthropic'],
-]);
+const PLAN_ROUTES = new Map(Object.entries(PRICE_BOOK.aliases.providers));
 
 /** `provider/model` (lower case) to its price. */
 const EXACT = new Map<string, ListPrice>();
 /** A bare model name to the first provider in the book that lists it. */
 const BARE = new Map<string, ListPrice>();
-for (const [key, price] of Object.entries(PRICES)) {
-  const lower = key.toLowerCase();
-  EXACT.set(lower, price);
-  const tail = lower.slice(lower.lastIndexOf('/') + 1);
-  // The book lists native providers first, so the first name seen is the native price.
-  if (!BARE.has(tail)) BARE.set(tail, price);
+for (const [provider, { models }] of Object.entries(PRICE_BOOK.providers)) {
+  for (const [id, { cost }] of Object.entries(models)) {
+    const price: ListPrice = [cost.input, cost.output, cost.cacheRead, cost.cacheWrite];
+    const lower = id.toLowerCase();
+    EXACT.set(`${provider}/${lower}`, price);
+    const tail = lower.slice(lower.lastIndexOf('/') + 1);
+    if (!BARE.has(tail)) BARE.set(tail, price);
+  }
 }
 
 /**

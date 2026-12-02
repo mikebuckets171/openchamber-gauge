@@ -1,321 +1,145 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Gauge</title>
-<style>
-  /* One motion rule: whatever appears, leaves or changes eases at this speed. */
-  :root {
-    color-scheme: light dark;
-    --t: .2s;
-    --e: cubic-bezier(.2, .7, .2, 1);
-  }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; }
-  body {
-    font-family: var(--oc-font, system-ui, sans-serif);
-    font-size: 1rem;
-    line-height: 1.5;
-    color: var(--oc-fg, inherit);
-    background: transparent;
-    overflow: hidden;
-  }
-  /* Flat, like the other Work Status sections: no box of its own. */
-  #root { padding: .125rem 0 .375rem; }
-
-  /* The headline: the speed, its unit, and the state on the far right. It is
-     also the one line a folded section shows, and a tap on it opens the rest. */
-  .hero {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: .375rem;
-    width: 100%;
-    height: 2rem;
-    margin: 0;
-    padding: 0;
-    padding-inline-end: 1.25rem;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    -webkit-tap-highlight-color: transparent;
-    transition: opacity .12s ease;
-  }
-  /* A press dims the line it lands on: the answer a finger gets to a tap. */
-  .hero:active, .line:active { opacity: .6; }
-  .hero:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
-  .measure { display: inline-flex; align-items: baseline; gap: .25rem; flex: none; }
-  .hero .chev { position: absolute; inset: 0 0 0 auto; margin-block: auto; }
-  .hero[aria-expanded="true"] .chev::before { transform: translateY(-.0625rem) rotate(135deg); }
-  .dot {
-    display: inline-block;
-    width: .4375rem;
-    height: .4375rem;
-    border-radius: 50%;
-    background: var(--oc-primary, #888);
-    /* The waiting ring grows out of nothing: with no colour of its own, its
-       border would start as the text colour and flash before it settled. */
-    border: 1px solid transparent;
-    align-self: center;
-    flex: none;
-    transition: background-color var(--t) ease, border-color var(--t) ease, opacity var(--t) ease;
-  }
-  /* Steady: the curve and the number already move while a reply is written. */
-  .dot.live { background: var(--oc-primary, #888); }
-  .dot.wait { background: transparent; border: 1px solid var(--oc-primary, #888); }
-  /* Colour means tokens are arriving. Idle gets a quiet dot. */
-  .dot.idle { background: var(--oc-muted, #888); opacity: .55; }
-  .value {
-    /* A little larger than the panel's other values, so the speed still leads. */
-    font-size: 1.4286rem;
-    font-weight: 600;
-    letter-spacing: -.02em;
-    font-variant-numeric: tabular-nums;
-    line-height: 1;
-    transition: color var(--t) ease;
-  }
-  .value.stale { color: var(--oc-muted, #888); }
-  .unit { color: var(--oc-muted, #888); font-size: .8571rem; }
-  /* Says so when the number is the last reply's, not a live rate. */
-  .cap { color: var(--oc-muted, #888); font-size: .8571rem; margin-left: .125rem; white-space: nowrap; }
-  .state {
-    flex: 1;
-    min-width: 0;
-    text-align: right;
-    color: var(--oc-muted, #888);
-    font-size: .8125rem;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* One strip changes height. Its two layers crossfade against the same
-     baseline, so a handoff never adds the height of both readings. */
-  .band {
-    position: relative;
-    height: 0;
-    margin: 0;
-    overflow: hidden;
-    transition: height var(--t) var(--e), margin var(--t) var(--e);
-  }
-  .band[data-view="progress"] { height: .5rem; margin: .125rem 0 .25rem; }
-  .band[data-view="curve"], .band[data-view="resting"] { height: 1.5714rem; margin: .125rem 0 .25rem; }
-  /* The clock row is the drawn window and the window control at once: a flat
-     button with no chrome, the spark its content. */
-  .sparkrow {
-    position: absolute; inset: 0;
-    display: grid; align-content: center;
-    margin: 0; padding: 0; border: 0; background: none;
-    color: var(--oc-primary, #888);
-    font: inherit;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition: opacity var(--t) ease;
-  }
-  .sparkrow.tight { opacity: 0; pointer-events: none; }
-  .sparkrow:active { opacity: .6; }
-  .sparkrow:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
-  /* The settled line sits along the floor in the panel's quiet colour. */
-  .sparkrow[data-resting] { color: var(--oc-muted, #888); }
-  /* A curve made of prompt reading, not of written words: the panel's quiet
-     colour, so "the engine is working" and "the model is writing" look
-     different even before the words beside the number say so. */
-  .band[data-prefill] .sparkrow { color: var(--oc-muted, #888); }
-  /* The window label: the row's only text. */
-  .win {
-    position: absolute; right: 0; bottom: .125rem;
-    max-width: 45%;
-    color: var(--oc-muted, #888);
-    font-size: .75rem;
-    line-height: 1.2;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  @media (hover: hover) {
-    .sparkrow:hover .win { color: var(--oc-fg, inherit); }
-  }
-  /* A notice too long for the headline is read here, in full, on its own lines. */
-  .notice-slot { height: 0; overflow: hidden; transition: height var(--t) var(--e); }
-  .notice {
-    color: var(--oc-muted, #888);
-    font-size: .8125rem;
-    line-height: 1.45;
-    padding: .375rem 0 .5rem;
-    text-wrap: pretty;
-    overflow-wrap: anywhere;
-  }
-  .sparkrow svg {
-    display: block;
-    width: calc(100% - 2.75rem);
-    height: 1.5714rem;
-    -webkit-mask-image: linear-gradient(90deg, transparent, #000 35%);
-    mask-image: linear-gradient(90deg, transparent, #000 35%);
-  }
-  .spark-line { stroke: currentColor; }
-  /* A flat tint under the line, as the panel's own resource charts draw it. */
-  .spark-area { fill: url(#gauge-spark-fill); }
-  .spark-fill-top, .spark-fill-floor { stop-color: currentColor; stop-opacity: .2; }
-
-  /* The progress bar under the headline: drawn only while a prompt is read or
-     a render runs, and gone the rest of the time. */
-  .rule {
-    position: absolute; inset: auto 0 1px;
-    height: .25rem;
-    border-radius: .125rem;
-    background: color-mix(in srgb, var(--oc-fg, #888) 12%, transparent);
-    overflow: hidden;
-    transition: opacity var(--t) ease;
-  }
-  .rule[hidden] { display: block; opacity: 0; }
-  /* Its fill empties only once the bar has closed, not while it is leaving. */
-  .rule[hidden] .fill { transition: width 0s var(--t); }
-  .rule .fill {
-    display: block;
-    height: 100%;
-    width: 0%;
-    border-radius: inherit;
-    background: var(--oc-primary, #6af);
-    transition: width var(--t) var(--e);
-  }
-
-  /* The lines: a label and the one value worth a glance. A tap opens the rest. */
-  .rows { font-size: .9286rem; }
-  .line {
-    display: flex;
-    align-items: center;
-    gap: .75rem;
-    width: 100%;
-    height: 2rem;
-    overflow: hidden;
-    transition: height var(--t) var(--e), opacity var(--t) ease, visibility 0s;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    background: none;
-    color: inherit;
-    font: inherit;
-    text-align: left;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-  .line:focus-visible { outline: 1px solid var(--oc-focus, #6af); outline-offset: -1px; border-radius: .25rem; }
-  .k { color: var(--oc-muted, #888); white-space: nowrap; flex: none; }
-  .v {
-    flex: 1;
-    min-width: 0;
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .numeric { font-variant-numeric: tabular-nums; }
-  .chev {
-    flex: none; display: grid; place-items: center; width: .875rem; height: .875rem;
-    color: var(--oc-muted, #888); transition: color var(--t) ease;
-  }
-  .chev::before {
-    content: ""; width: .375rem; height: .375rem; box-sizing: border-box;
-    border: solid currentColor; border-width: 1.5px 1.5px 0 0;
-    transform: translateX(-.0625rem) rotate(45deg);
-    transition: transform var(--t) var(--e);
-  }
-  /* A folded line stays in the page at no height, so it slides instead of
-     popping; `hidden` still says it is put away, and nothing in it can be
-     reached. Opening, the three follow one another; folding, they go together. */
-  .row[hidden] { display: block; }
-  .row[hidden] .line { height: 0; opacity: 0; visibility: hidden; transition: height var(--t) var(--e), opacity var(--t) ease, visibility 0s var(--t); }
-  .row:not([hidden]):nth-child(2) .line { transition-delay: .04s; }
-  .row:not([hidden]):nth-child(3) .line { transition-delay: .08s; }
-  /* Under a mouse, the line being pointed at says so quietly. */
-  @media (hover: hover) {
-    .hero:hover .chev, .line:hover .k { color: var(--oc-fg, inherit); }
-  }
-  .k { transition: color var(--t) ease; }
-  /* A finger gets lines it can hit: 44 px, as the host asks for a coarse pointer. */
-  [data-pointer="coarse"] .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
-  [data-pointer="coarse"] .row:not([hidden]) .line { height: max(44px, 2.75rem); }
-  /* The clock row too: the strip itself is the tap that changes the window. */
-  [data-pointer="coarse"] .band[data-view="curve"],
-  [data-pointer="coarse"] .band[data-view="resting"] { height: max(44px, 2.75rem); }
-  @media (pointer: coarse) {
-    .hero { height: max(44px, 2.75rem); padding-block: .375rem; }
-    .row:not([hidden]) .line { height: max(44px, 2.75rem); }
-    .band[data-view="curve"], .band[data-view="resting"] { height: max(44px, 2.75rem); }
-  }
-  .line .v { transition: color var(--t) ease; }
-  .row.warning .line .v { color: var(--oc-warning, #fb0); }
-  .row.critical .line .v { color: var(--oc-error, #f66); }
-
-  /* What is behind a line. It slides open; closed, it takes no room. A line
-     that is put away keeps its place in the page, so what was open behind it
-     must close with it instead of being left on show. */
-  .det { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t) var(--e); }
-  .row.open:not([hidden]) .det { grid-template-rows: 1fr; }
-  .in { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s var(--t); }
-  .row.open:not([hidden]) .in { visibility: visible; transition-delay: 0s; padding-bottom: .5rem; }
-  .item { display: flex; align-items: baseline; gap: .75rem; line-height: 1.6; }
-  /* The row can abbreviate; the detail the reader taps into must not. */
-  .item .v { white-space: normal; overflow-wrap: anywhere; }
-  .sub { color: var(--oc-muted, #888); font-size: .75rem; line-height: 1.5; }
-  .sub.id { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-
-  .meters { display: flex; gap: .375rem; margin: .25rem 0; }
-  .meter {
-    display: block;
-    flex: 1;
-    height: .3125rem;
-    border-radius: .15625rem;
-    background: var(--oc-subtle, #3a3a3a);
-    overflow: hidden;
-  }
-  .meter .fill {
-    display: block;
-    height: 100%;
-    width: 0%;
-    background: var(--oc-primary, #6af);
-    border-radius: .15625rem;
-    transition: width var(--t) var(--e), background-color var(--t) ease;
-  }
-  .row.warning .meter .fill { background: var(--oc-warning, #fb0); }
-  .row.critical .meter .fill { background: var(--oc-error, #f66); }
-
-  /* The receipt: the reply's time, cut into reading, waiting, writing, tools. */
-  .segs {
-    display: flex;
-    height: .3125rem;
-    margin: .125rem 0 .25rem;
-    border-radius: .15625rem;
-    background: var(--oc-subtle, #3a3a3a);
-    overflow: hidden;
-    transform-origin: left center;
-  }
-  .seg {
-    display: block;
-    height: 100%;
-    width: 0%;
-    background: var(--oc-primary, #6af);
-  }
-  .seg.read { opacity: .6; }
-  .seg.wait { opacity: .25; }
-  .seg.tool { opacity: .45; }
-
-  /* Mounting and switching sessions paint the current snapshot without an entrance. */
-  #root[data-still] *, #root[data-still] *::before, #root[data-still] *::after { animation: none !important; transition: none !important; }
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation: none !important; transition: none !important; }
-  }
-</style>
-</head>
-<body>
-<div id="root"></div>
-<script src="main.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gauge · Work Status</title>
+    <style>
+      /* This page reports its own height, so nothing here may be sized by the
+         frame: a 100%-tall root makes scrollHeight grow with every setHeight
+         and the section creeps down the panel forever. */
+      html,
+      body {
+        margin: 0;
+      }
+      body {
+        color: var(--oc-fg);
+        background: transparent;
+        font-family: var(--oc-font);
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      #root {
+        display: flex;
+        flex-direction: column;
+      }
+      .notice:not(:empty) {
+        padding-block-end: .4rem;
+      }
+      /* The no-session line sits where a banner would, at the section's own
+         text size. */
+      .notice .empty-note {
+        font-size: 12px;
+        color: var(--oc-muted);
+      }
+      .mini {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        /* The host supplies the section inset. Align to its label, even while
+           the prompt caption wraps or its progress track opens. */
+        padding: .125rem 0 .25rem;
+        box-sizing: border-box;
+        container-type: inline-size;
+      }
+      .line {
+        display: grid;
+        grid-template-columns: 7px min(9.25rem, 48%) minmax(0, 1fr);
+        align-items: center;
+        gap: .5rem;
+      }
+      .line > .dot {
+        align-self: start;
+        margin-block-start: calc((1.5714rem - 7px) / 2);
+      }
+      .speed {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+      }
+      .speed-value {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 4px;
+      }
+      .tps {
+        font-size: 1.4286rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.1;
+        transition: color var(--gauge-time) ease;
+      }
+      .tps.quiet {
+        color: var(--oc-muted);
+        opacity: 0.75;
+        text-shadow: none;
+      }
+      .unit {
+        font-size: .8571rem;
+        color: var(--oc-muted);
+      }
+      .last {
+        font-size: .8125rem;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      .last-rate {
+        transition: color var(--gauge-time) ease;
+      }
+      .spark {
+        width: 100%;
+        min-width: 0;
+        height: 30px;
+        display: block;
+        align-self: center;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        column-gap: 12px;
+        row-gap: 6px;
+      }
+      .cell {
+        display: flex;
+        flex-direction: column;
+        gap: 0;
+        min-width: 0;
+      }
+      .cell-label {
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--oc-muted);
+      }
+      .cell-value {
+        font-size: 14px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.25;
+      }
+      .cell-top {
+        border-top: 1px solid var(--oc-border);
+        padding-top: 6px;
+      }
+      .cell-share {
+        font-style: normal;
+        font-size: 10.5px;
+        font-weight: 400;
+        color: var(--oc-muted);
+        margin-left: 4px;
+      }
+      @container (min-width: 22rem) {
+        .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        .cell-top { border: 0; padding: 0; }
+        .cell:nth-child(n+5) { border-top: 1px solid var(--oc-border); padding-top: .4rem; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script src="main.js"></script>
+  </body>
 </html>

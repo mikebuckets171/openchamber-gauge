@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gauge</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+      }
+      body {
+        color: var(--oc-fg);
+        background: transparent;
+        font-family: var(--oc-font);
+        font-size: 12.5px;
+        -webkit-font-smoothing: antialiased;
+      }
+      #root {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+      }
+      /* The hidden attribute always wins. A class that sets display (.block is
+         flex) outranks the browser's own [hidden] rule, which left an empty
+         "Models" heading on every single-model session. */
+      [hidden] {
+        display: none !important;
+      }
+      .notice:empty {
+        display: none;
+      }
+      .notice:not(:empty) {
+        padding: 12px 12px 0;
+      }
+      .meter {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        padding: 14px 14px 18px;
+        box-sizing: border-box;
+        height: 100%;
+        overflow-y: auto;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .eyebrow {
+        min-width: 0;
+        overflow: hidden;
+        font-size: 12.5px;
+        font-weight: 600;
+        letter-spacing: 0;
+        text-overflow: ellipsis;
+        text-transform: none;
+        white-space: nowrap;
+        color: var(--oc-muted);
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+        font-size: 12px;
+        color: var(--oc-muted);
+        white-space: nowrap;
+      }
+      .live {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        flex: none;
+      }
+      .speed {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      .stat-label {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 5px;
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--oc-muted);
+      }
+      .stat-label em {
+        font-style: normal;
+        text-transform: none;
+        letter-spacing: 0.01em;
+        opacity: 0.7;
+      }
+      .speed-value {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 5px;
+      }
+      .speed-value b {
+        font-size: 42px;
+        font-weight: 600;
+        line-height: 1.05;
+        letter-spacing: -0.02em;
+        font-variant-numeric: tabular-nums;
+        transition: color var(--gauge-time) ease;
+      }
+      .speed-value i {
+        font-style: normal;
+        font-size: 14.5px;
+        color: var(--oc-muted);
+      }
+      .speed-value b.quiet {
+        color: var(--oc-muted);
+        opacity: 0.75;
+        text-shadow: none;
+      }
+      .speed-note,
+      .speed-last {
+        font-size: 11.5px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+        line-height: 1.45;
+      }
+      .speed-last {
+        opacity: 0.9;
+      }
+      .last-rate {
+        transition: color var(--gauge-time) ease;
+      }
+      .chart {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+      /* Both charts answer the pointer with a readout; the cursor says so. */
+      [data-chart='live'],
+      [data-chart='steps'] {
+        cursor: crosshair;
+      }
+      .chart-wrap {
+        position: relative;
+        margin-top: 8px;
+      }
+      .live .chart-wrap {
+        height: 200px;
+      }
+      .chart-wrap .chart {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      /* The dot is centred on now, at the SVG's right edge. Let its outer half
+         use the existing rail padding instead of clipping it to a semicircle. */
+      .chart[data-chart='live'] {
+        overflow: visible;
+      }
+      .chart text {
+        paint-order: stroke fill;
+        stroke: var(--oc-bg);
+        stroke-width: 2.5px;
+        stroke-linejoin: round;
+      }
+      .axis {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--oc-muted);
+        opacity: 0.85;
+        font-variant-numeric: tabular-nums;
+      }
+      .block {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        border-top: 1px solid var(--oc-border);
+        padding-top: 12px;
+        flex: none;
+      }
+      .block-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: var(--oc-fg);
+      }
+      .block-meta {
+        font-size: 11.5px;
+        font-weight: 400;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .block-head small {
+        font-size: 9.5px;
+        font-weight: 400;
+        color: var(--oc-muted);
+      }
+      .subs-detail[hidden],
+      .subagents[hidden],
+      .legend[hidden] {
+        display: none;
+      }
+      .subs-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .sub-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .sub-row.sub-in {
+        animation: sub-in 180ms ease-out;
+      }
+      .sub-row.sub-out {
+        animation: sub-out 140ms ease-in forwards;
+        pointer-events: none;
+      }
+      @keyframes sub-in {
+        from {
+          opacity: 0;
+          transform: translateY(-3px);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @keyframes sub-out {
+        from {
+          opacity: 1;
+          transform: none;
+        }
+        to {
+          opacity: 0;
+          transform: translateY(-3px);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .sub-row.sub-in,
+        .sub-row.sub-out {
+          animation: none;
+        }
+      }
+      .models .model-row {
+        display: grid;
+        grid-template-columns: minmax(80px, 1fr) auto;
+        gap: 6px;
+        padding: 2px 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .model-name {
+        overflow: hidden;
+        font-size: 12px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .model-value {
+        font-size: 12px;
+        text-align: right;
+      }
+      .model-meta {
+        grid-column: 1 / -1;
+        font-size: 10.5px;
+        color: var(--oc-muted);
+      }
+      .sub-detail {
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      .sub-detail:focus-visible {
+        outline: 2px solid var(--oc-primary);
+        outline-offset: 1px;
+      }
+      .sub-detail[data-selected='true'] {
+        background: var(--oc-border);
+        border-radius: 4px;
+      }
+      .subs-toggle {
+        margin-left: 8px;
+      }
+      .subs-detail {
+        overflow: hidden;
+        transition: max-height 200ms ease, opacity 160ms ease;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .subs-detail {
+          transition: none;
+        }
+      }
+      .subs-detail .sub-detail {
+        padding: 3px 0;
+      }
+      .sub-detail-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .sub-detail-title {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        font-size: 12px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .sub-detail-when {
+        flex: none;
+        font-size: 10.5px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .sub-detail-stats {
+        font-size: 10.5px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+        padding-left: 14px;
+      }
+      .sub-title {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        font-size: 12px;
+        color: var(--oc-fg);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .sub-rate {
+        flex: none;
+        font-size: 11.5px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .sub-more {
+        padding-left: 15px;
+        font-size: 11px;
+        color: var(--oc-muted);
+      }
+      .legend {
+        display: flex;
+        gap: 12px;
+        font-size: 11px;
+        color: var(--oc-muted);
+      }
+      .legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .swatch {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 2px;
+      }
+      .swatch.main {
+        background: var(--oc-primary);
+      }
+      .swatch.sub {
+        background: var(--oc-info);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        column-gap: 14px;
+        row-gap: 10px;
+      }
+      .cell {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+      }
+      .cell-label {
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--oc-muted);
+      }
+      .cell-value {
+        font-size: 17.5px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.25;
+      }
+      .cell-share {
+        font-style: normal;
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--oc-muted);
+        margin-left: 5px;
+      }
+      .cell-top {
+        border-top: 1px solid var(--oc-border);
+        padding-top: 8px;
+      }
+      .steps-avg {
+        color: var(--oc-success);
+      }
+      .steps-peak {
+        color: var(--oc-error);
+      }
+      .steps-avg:not(:empty)::before,
+      .steps-peak:not(:empty)::before {
+        content: "·";
+        margin: 0 6px;
+        color: var(--oc-muted);
+      }
+      .steps-axis {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .steps-axis[hidden] {
+        display: none;
+      }
+      /* The axis row carries three spans: start, now and the hovered step's
+         readout. Only one pair is ever shown. */
+      .steps-axis [hidden] {
+        display: none;
+      }
+      .steps-hover {
+        color: var(--oc-fg);
+      }
+      .block.steps .block-head .block-meta {
+        white-space: normal;
+        text-align: right;
+      }
+      .cost-grid .cost-model {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .cost-grid .cell:nth-child(5) { grid-column: 1 / -1; }
+      .cost-rates {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        font-size: 11.5px;
+        color: var(--oc-muted);
+        font-variant-numeric: tabular-nums;
+        line-height: 1.35;
+      }
+      .price-note, .custom-rates { color: var(--oc-muted); font-size: 11.5px; overflow-wrap: anywhere; }
+      .cost-rates .tier {
+        display: block;
+      }
+      .cost-rates .rate-row {
+        display: grid;
+        grid-template-columns: minmax(52px, 1fr) 42px 42px 44px 46px;
+        gap: 6px;
+        align-items: baseline;
+      }
+      .cost-rates .rate-name,
+      .cost-rates .rate-num {
+        white-space: nowrap;
+      }
+      .cost-rates .rate-num {
+        text-align: right;
+      }
+      .cost-rates .rate-head {
+        font-size: 10.5px;
+        opacity: 0.75;
+      }
+      .cost-rates .rate-row[data-active='true'] {
+        color: var(--oc-fg);
+      }
+      .cost-rates .rate-row[data-tier='peak'][data-active='true'] {
+        color: var(--oc-warning);
+      }
+      .cost-rates .rate-row[data-active='false'] {
+        color: var(--oc-muted);
+        opacity: 0.72;
+      }
+      .cost-rates .rate-source {
+        font-size: 10.5px;
+        color: var(--oc-muted);
+        line-height: 1.3;
+        margin-top: 2px;
+      }
+      .cost-rates .rate-flag {
+        color: var(--oc-warning);
+        font-size: 10.5px;
+        white-space: nowrap;
+      }
+      /* A limit that was reached: the number and the chip take the warning
+         colour; the words are in the titles, so colour is never the only cue. */
+      .cost-grid .cell-value[data-over='true'],
+      .chip.budget-chip[data-over='true'] {
+        color: var(--oc-warning);
+      }
+      .chip.budget-chip[data-over='true'] {
+        border-color: var(--oc-warning);
+      }
+      .budget-form {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .budget-fields {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .budget-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+      }
+      .cell-label .api-badge {
+        font-style: normal;
+        font-size: 9.5px;
+        letter-spacing: 0.06em;
+        text-transform: none;
+        color: var(--oc-muted);
+        margin-left: 4px;
+      }
+      .cell-label .api-badge[hidden] {
+        display: none;
+      }
+      .block.steps {
+        /* Grow into spare height, never shrink below the head, chart, axis
+           and legend: a squeezed block let them overflow onto the footer. */
+        flex: 1 0 auto;
+        min-height: 210px;
+      }
+      .block.steps .chart-wrap {
+        flex: 1 1 auto;
+        min-height: 110px;
+        margin-top: 0;
+      }
+      .foot {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--oc-muted);
+        opacity: 0.8;
+      }
+      .foot-text {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .foot-clock {
+        flex: 0 0 100%;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .foot-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .chip {
+        font: inherit;
+        font-size: 10.5px;
+        white-space: nowrap;
+        padding: 2px 8px;
+        color: var(--oc-muted);
+        background: none;
+        border: 1px solid var(--oc-border);
+        border-radius: 999px;
+        padding: 0 6px;
+        cursor: pointer;
+      }
+      .chip:hover {
+        color: var(--oc-fg);
+      }
+      .chip:focus-visible {
+        color: var(--oc-fg);
+        outline: 2px solid var(--oc-primary);
+        outline-offset: 1px;
+      }
+      .chip:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      .chip[data-filtered='true'] {
+        color: var(--oc-fg);
+        border-color: var(--oc-primary);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script src="main.js"></script>
+  </body>
+</html>

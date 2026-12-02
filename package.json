@@ -1,10 +1,10 @@
 {
   "name": "openchamber-gauge",
-  "version": "1.6.0",
+  "version": "2.0.0-dev.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "OpenChamber Work Status section: how fast your chat is being written, what the engine is doing, and what the Mac is using.",
+  "description": "OpenChamber live token meter, step history and pricing, with local engine, reply-time and Mac readings.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/mikebuckets171/openchamber-gauge.git"
@@ -33,12 +33,14 @@
       "panel": {
         "id": "gauge",
         "name": "Gauge",
-        "icon": "icon.svg"
+        "icon": "icon.svg",
+        "entry": "panel/index.html"
       },
       "statusSection": {
         "entry": "status/index.html",
         "title": "Gauge",
-        "height": 48
+        "height": 148,
+        "defaultExpanded": true
       },
       "service": {
         "entry": "service/main.js",
@@ -67,12 +69,14 @@
     }
   },
   "scripts": {
-    "build": "bun run build:status && bun run build:service",
-    "build:status": "bunx openchamber-guest-bundle status/main.ts status/main.js",
+    "build": "bun run build:panel && bun run build:status && bun run build:service",
+    "build:panel": "bunx openchamber-guest-bundle panel/src/main.js panel/main.js",
+    "build:status": "bunx openchamber-guest-bundle status/src/main.js status/main.js",
     "build:service": "bunx openchamber-guest-bundle --node service/main.ts service/main.js",
     "type-check": "tsc --noEmit",
     "sync-prices": "node scripts/sync-prices.mjs",
-    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node scripts/prices.mjs && node --test bridge/opencode/*.test.js",
+    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node scripts/prices.mjs && node scripts/meter-integration.mjs && node scripts/meter-prices.mjs && node scripts/recording-store-test.mjs && node --test bridge/opencode/*.test.js",
+    "preview": "node scripts/mount-preview.mjs",
     "test:bridge": "node --test bridge/opencode/*.test.js"
   },
   "dependencies": {
@@ -81,6 +85,7 @@
   "devDependencies": {
     "@types/bun": "1.3.4",
     "@types/node": "^22.20.3",
+    "playwright-core": "^1.65.2",
     "typescript": "7.0.2"
   }
 }
