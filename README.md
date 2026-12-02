@@ -9,22 +9,26 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
 
 ## What it shows
 
-- **Work Status** opens on Gauge's 1.6 headline and thin clock. Tap the speed
-  to unfold **Took**, **Model** and **Memory**; tap a row to see its details.
+- **Work Status** shows the current output speed, the thin clock and eight
+  counters: fresh input, output, reasoning, total generated, cached input,
+  cache hit rate, time to first token and total consumed. The speed returns
+  to **0 tok/s** when output stops; **Last step** keeps the finished speed
+  separate. If the live connection drops, the speed becomes a dash.
+- **Tap the speed** to unfold Gauge's **Took**, **Model** and **Memory** rows.
   Took has the reply's time breakdown and the matching step's engine speed.
-  Model has billing, cache and session token counts. A Mac pressure warning
-  can show its row while the rest stays folded.
+  Model has billing and cache details. A Mac pressure warning can show its row
+  while the other facts stay folded.
 - **The clock** cycles through **30s → 5m → 1h**. Writing uses Token Meter's
   live output samples, including subagents. While a prompt is being read,
   the percentage and progress bar show what the engine is doing. On the
   output curve, grey marks show *when* it happened; prompt tokens never
   raise the curve. ComfyUI progress uses the same space when the chat is idle.
-- **The rail** has the same face. Open **Output history** for the larger zoomable
-  graph, **Session details** for usage and subagents, **Cost** for billed and
-  list-price amounts, or **Step history** for the individual steps. Selecting
-  a subagent opens its step chart. A finished recording settles at zero; an
-  older recording reopens on its own **ended** axis. The grey headline holds
-  the latest measured step and labels it **Last reply**.
+- **The rail** opens with the full **Output history** graph, **Session details**
+  counters and **Step history** bars. Scroll over a chart to zoom, or select
+  a subagent to filter its steps. Collapse any section you don't need; folding
+  Output history brings back the thin clock. Open **Cost** for the separate
+  billed and list-price amounts. An older recording reopens on its own
+  **ended** axis.
 
 The Work Status strip uses the host's type, surface and colours. The speed
 and graph stay in place as the caption changes; the dot stays steady. A change

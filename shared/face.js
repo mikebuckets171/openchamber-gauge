@@ -1,6 +1,7 @@
-// Gauge's 1.6 face, on the same /state snapshot as the full rail charts.
+// Live output and the last completed step have different clocks. Keep the
+// headline on Token Meter's live sample and Gauge's extra readings one tap away.
 import css from './face.css' with { type: 'text' };
-import { FACE_COPY } from './face-copy.js';
+import { FACE_COPY, streamNotice } from './face-copy.js';
 import { mountClock } from './face-clock.js';
 import { mountCells, paintCells } from './cells.js';
 import { easeToward } from './chart.js';
@@ -134,12 +135,12 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const [stepCache, totalCache] = meters(model.detail, 2);
   const engine = item(model.detail), fullName = el('div', 'sub id');
   model.detail.append(fullName);
-  const usage = el('div', 'usage'), usageTitle = el('div', 'sub');
-  let cells;
-  if (totals) {
-    model.detail.append(usageTitle, usage);
-    cells = mountCells(usage);
+  const usage = totals ? el('div', 'totals-grid') : null;
+  if (usage) {
+    usage.setAttribute('role', 'group');
+    rows.after(usage);
   }
+  const cells = usage && mountCells(usage);
   const [capacity] = meters(memory.detail, 1);
   const totalMemory = item(memory.detail), swap = item(memory.detail), pressure = item(memory.detail);
   let treeKey = '';
@@ -190,7 +191,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     hit('cacheHit', allHit === null ? dash : `${stepHit === null ? dash : percent(stepHit, 1)} ${copy.step} · ${percent(allHit, 1)} ${copy.total}`);
     stepCache.style.width = width(stepHit);
     totalCache.style.width = width(allHit);
-    if (cells) { text(usageTitle, copy.sessionTotals); paintCells(cells, data ?? {}); }
+    if (usage) {
+      usage.hidden = !data?.totals;
+      if (!usage.hidden) paintCells(cells, data);
+    }
 
     const mac = gauge?.mac;
     text(memory.label, copy.memory);
@@ -270,25 +274,25 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const prompt = !waiting && local?.prompt?.total > 0 ? local.prompt : null;
     const job = idle && !prompt ? local?.render : null;
     const prior = local?.engineTps ?? last?.tps;
-    const held = idle && !prompt && Number.isFinite(prior);
-    if (writing) target = Math.max(0, data.live?.tps ?? 0);
-    else if (held) target = prior;
-    else target = data && (!idle || job || prompt) ? 0 : null;
-    if (!canMove() || shown === null || target === null) shown = target;
+    const unavailable = streamNotice(data?.stream, copy);
+    target = null;
+    if (!unavailable && Number.isFinite(data?.live?.tps)) target = writing ? Math.max(0, data.live.tps) : 0;
+    if (!canMove() || shown === null || target === null || (prompt && target === 0)) shown = target;
     text(digits, rate(shown));
     text(unit, copy.unit);
     unit.hidden = target === null;
-    digits.classList.toggle('stale', !writing || target === 0);
-    const caption = held ? (last?.sub || job ? copy.lastStep : copy.lastReply) : '';
+    digits.classList.toggle('stale', !writing || !(target > 0));
+    const caption = target === null ? '' : copy.now;
     if (cap.textContent !== caption) {
       text(cap, caption);
       cap.hidden = !caption;
       capMotion?.cancel();
       capMotion = caption ? animateText(cap, 0, 1) : null;
     }
-    dot.className = `dot ${waiting || status === 'failed' ? 'wait' : writing || status === 'tool' ? 'live' : 'idle'}`;
+    dot.className = `dot ${unavailable || waiting || status === 'failed' ? 'wait' : writing || status === 'tool' ? 'live' : 'idle'}`;
     let phase = status, words = '', share = null;
     if (!data) { phase = 'notice'; words = failure || copy.connecting; }
+    else if (unavailable && !prompt && !job) { phase = 'connection'; words = unavailable; }
     else if (waiting) words = status === 'waiting-question' ? copy.waitingQuestion : copy.waitingPermission;
     else if (prompt) {
       phase = prompt.kind;
@@ -306,7 +310,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       words = [step ? `${copy.render} ${step.value} / ${step.max}` : copy.render,
         job.state !== 'queued' && job.startedAt && time(data.generatedAt - job.startedAt),
         job.queued > 0 && `${job.queued} ${copy.queued}`].filter(Boolean).join(' · ');
-    } else if (idle && !held) {
+    } else if (Number.isFinite(prior)) {
+      // The full rail graph already prints the measured step with its source.
+      if (!expandedClock?.open) words = `${copy.lastStep} ${rate(prior)} ${copy.unit}`;
+    } else if (idle) {
       if (last) words = copy.tooShort;
       else words = local?.lastTurn || data.totals?.steps ? copy.lastReply : copy.noReplyYet;
     }
@@ -350,7 +357,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     copy = ctx.locale?.toLowerCase().startsWith('zh') ? FACE_COPY.zh : FACE_COPY.en;
     element.lang = copy === FACE_COPY.zh ? 'zh' : 'en';
     element.dataset.pointer = ctx.device?.pointer ?? '';
+    hero.title = copy.facts;
     rows.setAttribute('aria-label', copy.facts);
+    usage?.setAttribute('aria-label', copy.sessionTotals);
     render(current, message);
   }
   reducedMotion.addEventListener('change', () => {

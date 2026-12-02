@@ -1,6 +1,7 @@
 export const FACE_COPY = {
   zh: {
     unit: 'tok/s',
+    now: '当前',
     toolRunning: '工具执行中',
     waitingPermission: '等授权',
     waitingQuestion: '等回答',
@@ -64,6 +65,7 @@ export const FACE_COPY = {
   },
   en: {
     unit: 'tok/s',
+    now: 'now',
     toolRunning: 'running tool',
     waitingPermission: 'waiting for permission',
     waitingQuestion: 'waiting for answer',
@@ -126,3 +128,9 @@ export const FACE_COPY = {
     critical: 'critical',
   },
 };
+
+export function streamNotice(stream, copy = FACE_COPY.en) {
+  if (!stream || stream.state === 'open') return '';
+  if (stream.state === 'retrying') return copy.reconnecting;
+  return stream.state === 'off' ? copy.unreachable : copy.connecting;
+}

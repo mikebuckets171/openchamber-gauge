@@ -1,6 +1,6 @@
 {
   "name": "openchamber-gauge",
-  "version": "2.0.0-dev.1",
+  "version": "2.0.0-dev.2",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -39,7 +39,7 @@
       "statusSection": {
         "entry": "status/index.html",
         "title": "Gauge",
-        "height": 48,
+        "height": 148,
         "defaultExpanded": true
       },
       "service": {

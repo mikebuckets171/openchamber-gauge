@@ -5,6 +5,7 @@ import { createCurveMotion, drawDue, rateCeiling, rateTicks, seriesPoints, smoot
 import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
 import { mountFace } from '../../shared/face.js';
+import { streamNotice } from '../../shared/face-copy.js';
 import { drawPromptBands, reducedMotion, replayEnd } from '../../shared/readings.js';
 
 const host = connectHost();
@@ -125,8 +126,9 @@ function build() {
 
   const app = el('div', 'meter');
   app.innerHTML = `
+    <div class="current-model"></div>
     <div class="gauge-face"></div>
-    <details class="rail-section live">
+    <details class="rail-section live" data-default-open>
       <summary>Output history<span class="block-meta status-label"></span></summary>
       <div class="block">
         <span class="tps-sub"></span>
@@ -136,20 +138,29 @@ function build() {
       </div>
     </details>
 
-    <details class="rail-section session-details">
+    <details class="rail-section session-details" data-default-open>
       <summary>Session details<span class="block-meta session-count"></span></summary>
+      <div class="block">
+        <div class="totals-grid" role="group" aria-label="Session totals"></div>
+        <div class="block-head" title="Every step since the session started, subagents included"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
+      </div>
       <div class="block subagents" hidden>
         <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
         <div class="subs-list"></div>
       </div>
+      <section class="block subs-detail" hidden>
+        <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
+        <div class="subs-detail-list"></div>
+      </section>
+    </details>
 
+    <details class="rail-section steps" data-default-open>
+      <summary>Step history<span class="block-meta steps-count"></span></summary>
       <div class="block">
-        <section class="block subs-detail" hidden>
-          <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
-          <div class="subs-detail-list"></div>
-        </section>
-        <div class="block-head" title="Every step since the session started, not one turn"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
-        <div class="grid totals-grid"></div>
+        <div class="block-head"><span class="block-meta">Per step · linear/log</span><span class="block-meta"><span class="steps-avg"></span> <span class="steps-peak"></span></span></div>
+        <div class="chart-wrap"><svg class="chart" data-chart="steps" aria-hidden="true"></svg></div>
+        <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
+        <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
       </div>
     </details>
 
@@ -176,16 +187,6 @@ function build() {
       <div class="block models-list"></div>
     </details>
 
-    <details class="rail-section steps">
-      <summary>Step history<span class="block-meta steps-count"></span></summary>
-      <div class="block">
-        <div class="block-head"><span class="block-meta">Per step · linear/log</span><span class="block-meta"><span class="steps-avg"></span> <span class="steps-peak"></span></span></div>
-        <div class="chart-wrap"><svg class="chart" data-chart="steps" aria-hidden="true"></svg></div>
-        <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
-        <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
-      </div>
-    </details>
-
     <div class="foot">
       <span class="foot-text">reading OpenCode usage</span>
       <span class="foot-actions">
@@ -198,6 +199,7 @@ function build() {
   root.append(app);
   return {
     app,
+    model: app.querySelector('.current-model'),
     face: mountFace(app.querySelector('.gauge-face'), { expandedClock: app.querySelector('.live') }),
     output: app.querySelector('.live'),
     history: app.querySelector('.steps'),
@@ -211,7 +213,7 @@ function build() {
     peak: app.querySelector('.axis-peak'),
     axisFrom: app.querySelector('.axis-from'),
     axisTo: app.querySelector('.axis-to'),
-    grid: app.querySelector('.grid'),
+    grid: app.querySelector('.totals-grid'),
     source: app.querySelector('.totals-source'),
     costTotal: app.querySelector('.cost-total'),
     costTurn: app.querySelector('.cost-turn'),
@@ -1646,22 +1648,24 @@ function render(data) {
   if (!modelLabel && data.cost?.rates?.model) {
     modelLabel = data.cost.rates.model;
   }
+  ui.model.textContent = data.gauge?.chatModel?.name || modelLabel;
 
   const quiet = (data.live?.charsPerSecond ?? 0) < 5;
+  const unavailable = streamNotice(data.stream);
   const subagents = data.subagents ?? { count: 0, running: 0, loading: 0, streaming: 0, tool: 0, active: [] };
   const activeSubs = Array.isArray(subagents.active) ? subagents.active : [];
   const runningSubs = subagents.running ?? activeSubs.length;
   const loadingSubs = subagents.loading ?? 0;
   const partialSubs = subagents.partial ?? 0;
   const historyPartial = Boolean(data.historyPartial);
-  ui.statusLabel.textContent = data.gauge?.prompt && quiet ? 'working' : STATUS[data.status] ?? STATUS.idle;
+  ui.statusLabel.textContent = unavailable || (data.gauge?.prompt && quiet ? 'working' : STATUS[data.status] ?? STATUS.idle);
   // How long the running turn has been going: the same clock the chart uses, so
   // the label and the curve never disagree about "now".
-  if (data.turn?.active && data.turn.startedAt) {
+  if (!unavailable && data.turn?.active && data.turn.startedAt) {
     const elapsed = duration(projectedNow(data) - data.turn.startedAt);
     if (elapsed) ui.statusLabel.textContent += ` · ${elapsed}`;
   }
-  streamingNow = data.status === 'streaming' && !quiet;
+  streamingNow = !unavailable && data.status === 'streaming' && !quiet;
   ui.tpsSub.textContent =
     data.status === 'streaming'
       ? quiet
@@ -1689,6 +1693,9 @@ function render(data) {
   if (stepFilter && !members.some((item) => item.id === stepFilter)) stepFilter = null;
   drawLive(data);
   drawSteps(data);
+  // The first measured frame has laid out the default sections. Animate only
+  // subsequent disclosure changes, never the reset when switching chats.
+  ui.app.removeAttribute('data-still');
   paintSubagents(activeSubs, runningSubs, subagents.count ?? 0);
   const roster = Math.max(members.length, subagents.count ?? 0);
   ui.subsToggle.hidden = roster === 0;
@@ -1720,6 +1727,7 @@ function render(data) {
 
   paintCells(rowNodes, data);
   if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading the prompt · no output streaming';
+  else if (unavailable) ui.tpsSub.textContent = 'live rate unavailable';
   ui.sessionCount.textContent = `${compact(data.totals?.consumed)} tokens`;
   ui.costSummary.textContent = Number.isFinite(data.cost?.billed?.total) ? `${moneyValue(data.cost.billed.total)} billed` : '';
   paintCost(data);
@@ -2114,10 +2122,15 @@ host.onSession((session) => {
   modelLabel = typeof model === 'string' ? model.replace(/^.*\//, '') : typeof model?.name === 'string' ? model.name : '';
   const nextSession = session?.id ?? null;
   if (nextSession === sessionId && (nextSession || notice.childNodes.length)) return;
-  // A session switch starts folded. No values or disclosure from the previous
-  // session may survive while the first answer is in flight.
+  // Bring back the meter on each new chat. Polls in the same chat leave the
+  // reader's disclosures alone.
   ui.face.reset();
-  for (const section of ui.app.querySelectorAll('details[open]')) section.open = false;
+  ui.app.setAttribute('data-still', '');
+  for (const section of ui.app.querySelectorAll('.rail-section')) {
+    section.open = Boolean(nextSession) && section.hasAttribute('data-default-open');
+  }
+  ui.model.textContent = modelLabel;
+  ui.model.title = sessionTitle;
   streamingNow = false;
   ui.lastRate.textContent = '';
   ui.lastRest.textContent = 'no finished step yet';

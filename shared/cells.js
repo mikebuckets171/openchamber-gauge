@@ -1,6 +1,7 @@
-// The eight usage counters: behind Model in Work Status and Session details in the rail.
+// The same eight usage counters lead both the Work Status strip and the rail.
 import { el } from './dom.js';
 import { compact, percent, seconds } from './summary.js';
+import css from './cells.css' with { type: 'text' };
 
 export const CELLS = [
   { key: 'input', label: 'In', share: 'prompt', hint: 'prompt tokens OpenCode had to send fresh, subagents included, and their share of the prompt' },
@@ -32,6 +33,9 @@ export const dotState = (status) => DOT_STATE[status] ?? 'idle';
 
 /** Build the grid once; `paintCells` fills it on every answer. */
 export function mountCells(grid) {
+  // Work Status uses a shadow root; the rail's grid is in the frame document.
+  const root = grid.getRootNode();
+  (root.head ?? root).append(el('style', '', css));
   const nodes = new Map();
   grid.textContent = '';
   for (const cell of CELLS) {
@@ -55,6 +59,11 @@ export function paintCells(nodes, data) {
   for (const cell of CELLS) {
     const node = nodes.get(cell.key);
     if (!node) continue;
+    if (!data.totals) {
+      node.value.firstChild.textContent = '—';
+      node.share.textContent = '';
+      continue;
+    }
     const raw = totals[cell.key] ?? 0;
     if (cell.key === 'ttft') {
       node.value.firstChild.textContent = data.live?.ttftMs > 0 ? seconds(data.live.ttftMs) : '—';

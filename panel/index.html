@@ -37,6 +37,8 @@
       .meter {
         --t: .2s;
         --e: cubic-bezier(.2,.7,.2,1);
+        --counter-size: 1.1429rem;
+        container-type: inline-size;
         display: flex;
         flex-direction: column;
         padding: 8px 14px 14px;
@@ -45,6 +47,19 @@
         overflow-y: auto;
       }
       .gauge-face, .rail-section { flex: none; }
+      .current-model {
+        flex: none;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: .8571rem;
+        color: var(--oc-muted);
+      }
+      .current-model:empty { display: none; }
+      .gauge-face {
+        --speed-size: clamp(1.9rem, 6cqi, 2.5rem);
+        --speed-row: max(44px, 3rem);
+      }
       .rail-section > summary {
         display: flex;
         align-items: center;
@@ -52,6 +67,7 @@
         min-height: 2rem;
         list-style: none;
         font-size: .9286rem;
+        font-weight: 500;
         color: var(--oc-muted);
         cursor: pointer;
         transition: color var(--t) ease, opacity var(--t) ease;
@@ -73,7 +89,7 @@
       .rail-section[open] > summary::after { transform: rotate(135deg); }
       .rail-section > summary:focus-visible { outline: 1px solid var(--oc-focus); outline-offset: -1px; border-radius: .25rem; }
       .rail-section > summary:active { opacity: .6; }
-      .rail-section > summary > .block-meta { margin-inline-start: auto; color: var(--oc-fg); }
+      .rail-section > summary > .block-meta { margin-inline-start: auto; }
       @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
         .rail-section { interpolate-size: allow-keywords; }
         .rail-section::details-content {
@@ -83,6 +99,7 @@
           transition: height var(--t) var(--e), opacity var(--t) ease, content-visibility var(--t) allow-discrete;
         }
         .rail-section[open]::details-content { height: auto; opacity: 1; }
+        .meter[data-still] .rail-section::details-content { transition: none; }
       }
       @media (pointer: coarse) {
         .rail-section > summary, .chip, .sub-detail { min-height: 44px; }
@@ -112,7 +129,7 @@
         margin-top: 8px;
       }
       .live .chart-wrap {
-        height: 200px;
+        height: clamp(112px, 32cqi, 184px);
       }
       .chart-wrap .chart {
         position: absolute;
@@ -503,7 +520,7 @@
         display: none;
       }
       .steps .chart-wrap {
-        height: 140px;
+        height: clamp(98px, 24cqi, 140px);
         margin-top: 0;
       }
       .foot {
