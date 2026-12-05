@@ -1,7 +1,7 @@
 # Gauge
 
 Gauge shows how fast an OpenChamber chat is writing, where the reply spent its
-time, and what the tokens cost. [Gauge 2.0.0](https://github.com/mikebuckets171/openchamber-gauge/tree/v2.0.0)
+time, and what the tokens cost. [Gauge 2.0.1](https://github.com/mikebuckets171/openchamber-gauge/tree/v2.0.1)
 uses the output meter and step history from
 [Token Meter v2.1.0](https://github.com/omkardamame/openchamber-token-meter/tree/v2.1.0).
 

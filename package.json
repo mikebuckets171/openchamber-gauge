@@ -1,6 +1,6 @@
 {
   "name": "openchamber-gauge",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -80,7 +80,7 @@
     "test:bridge": "node --test bridge/opencode/*.test.js"
   },
   "dependencies": {
-    "@openchamber/sdk": "2.8.2"
+    "@openchamber/sdk": "2.9.0"
   },
   "devDependencies": {
     "@types/bun": "1.3.4",

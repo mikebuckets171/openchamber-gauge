@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1
+
+Built on OpenChamber's 2.9.0 extension SDK, up from 2.8.2. Gauge's screens,
+numbers and permissions are unchanged. The SDK adds calls that Gauge does not
+use yet.
+
 ## 2.0.0
 
 - Work Status shows live output and eight usage counters without a tap. When

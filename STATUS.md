@@ -1,6 +1,6 @@
 # Gauge
 
-Release: **2.0.0**, built on Token Meter v2.1.0 (`4732904`).
+Release: **2.0.1**, built on Token Meter v2.1.0 (`4732904`), with OpenChamber SDK 2.9.0.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
 and time marks; the output graph, replay and step history remain Token Meter's.
@@ -21,6 +21,9 @@ Build, type-check, `npm test`, 47 service tests and the package check passed.
 
 ## Next
 
+- Check 2.0.1 in OpenChamber 2.9.0 during a real reply: Work Status, the rail,
+  and the service after the app's new server-process change. The 2.8.2 checks
+  above do not cover 2.9.0.
 - Check **Status → Gauge** on the physical iPhone during a reply. Phone-width
   WebKit passed; this Mac's iPhone Mirroring is still at first-time setup.
 - The listing email remains on hold.

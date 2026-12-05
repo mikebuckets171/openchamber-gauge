@@ -5,7 +5,7 @@
     "": {
       "name": "openchamber-gauge",
       "dependencies": {
-        "@openchamber/sdk": "2.8.2",
+        "@openchamber/sdk": "2.9.0",
       },
       "devDependencies": {
         "@types/bun": "1.3.4",
@@ -16,7 +16,7 @@
     },
   },
   "packages": {
-    "@openchamber/sdk": ["@openchamber/sdk@2.8.2", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-lFBmcOfVQ3f/Mh+VVE9qhFyh8E2hhIwwvv67kjf73TtCuI3Bpec7BbiOP7LYmRW4dPLUMr7BTOoKVwbotly2XQ=="],
+    "@openchamber/sdk": ["@openchamber/sdk@2.9.0", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-BqyRu5Xt75OGx8sg+ivKv4k68pXcNJUqr6ds6VA1BQYxDWC5JmXrVLMLYZwmXc+Elroee6A34SOh7QNZU/sEzA=="],
 
     "@types/bun": ["@types/bun@1.3.4", "", { "dependencies": { "bun-types": "1.3.4" } }, "sha512-EEPTKXHP+zKGPkhRLv+HI0UEX8/o+65hqARxLy8Ov5rIxMBPNTjeZww00CIihrIQGEQBYg+0roO5qOnS/7boGA=="],
 
