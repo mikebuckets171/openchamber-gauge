@@ -258,21 +258,22 @@ var demandAt = 0;
 var wanted = (now) => now - demandAt < DEMAND_MS;
 var MAC_EVERY_MS = 2000;
 var UNIT = { K: 2 ** 10, M: 2 ** 20, G: 2 ** 30, T: 2 ** 40 };
-var parseVmStat = (text) => {
+var parseVmStat = (text, memsize) => {
   const pageSize = Number(/^Mach Virtual Memory Statistics: \(page size of (\d{1,6}) bytes\)$/m.exec(text)?.[1]);
   if (!(Number.isSafeInteger(pageSize) && pageSize >= 1024 && pageSize <= 65536))
+    return null;
+  if (!(Number.isSafeInteger(memsize) && memsize > 0))
     return null;
   const pages = (label) => {
     const match = new RegExp(`^${label}:[ ]+(\\d{1,16})\\.$`, "m").exec(text);
     return match ? Number(match[1]) : null;
   };
-  const anonymous = pages("Anonymous pages");
-  const purgeable = pages("Pages purgeable") ?? 0;
-  const wired = pages("Pages wired down");
-  const compressed = pages("Pages occupied by compressor");
-  if (anonymous === null || wired === null || compressed === null)
+  const free = pages("Pages free");
+  const speculative = pages("Pages speculative") ?? 0;
+  const fileBacked = pages("File-backed pages");
+  if (free === null || fileBacked === null)
     return null;
-  return (Math.max(0, anonymous - purgeable) + wired + compressed) * pageSize;
+  return Math.max(0, memsize - (free + speculative + fileBacked) * pageSize);
 };
 var parseSysctl = (text) => {
   const value = (key) => new RegExp(`^${key.replaceAll(".", "\\.")}: (.+)$`, "m").exec(text)?.[1]?.trim();
@@ -306,7 +307,8 @@ var sampleMac = async () => {
       run("/usr/sbin/sysctl", ["-i", "vm.swapusage", "kern.memorystatus_vm_pressure_level", "hw.memsize"])
     ]);
     const parsed = parseSysctl(ctl);
-    mac = { ...parsed, totalBytes: parsed.totalBytes ?? os.totalmem(), usedBytes: parseVmStat(vm), at: Date.now() };
+    const totalBytes = parsed.totalBytes ?? os.totalmem();
+    mac = { ...parsed, totalBytes, usedBytes: parseVmStat(vm, totalBytes), at: Date.now() };
   } finally {
     macBusy = false;
   }
@@ -2384,6 +2386,37 @@ function computeApiValue(book, steps, { turnStartedAt = null, provider = null, m
   };
 }
 
+// service/src/speed.js
+var LOCAL_ENGINE_PROVIDERS = new Set(["splash", "llama-swap", "llama-server", "llama.cpp"]);
+var TOKEN_WINDOW_MIN_MS = 150;
+var MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5000;
+var NO_ENGINE_MODELS = new Set;
+var plausibleRate = (tokens, ms) => {
+  if (!(ms >= 1))
+    return null;
+  const tps = tokens / (ms / 1000);
+  return tps > MAX_PLAUSIBLE_TOKENS_PER_SECOND ? null : tps;
+};
+var isLocalStep = (provider, model, engineModels = NO_ENGINE_MODELS) => LOCAL_ENGINE_PROVIDERS.has(provider ?? "") || engineModels.has(model);
+var tokenWindowRate = (tokens, windowMs, local) => {
+  if (local || !(tokens > 0) || !(windowMs >= TOKEN_WINDOW_MIN_MS))
+    return null;
+  return plausibleRate(tokens, windowMs);
+};
+function stepSpeed(step, { now, engineModels = NO_ENGINE_MODELS, engineWaitMs = 0 }) {
+  if (step.engine)
+    return { tps: step.engine.tps, tokens: step.engine.tokens, source: "engine" };
+  if (!step.settled || !step.startObserved || step.endAt === null)
+    return null;
+  if (engineModels.has(step.model) && now - step.endAt < engineWaitMs)
+    return null;
+  const tokens = step.output + step.reasoning;
+  if (!(tokens > 0))
+    return null;
+  const tps = tokenWindowRate(tokens, step.endAt - step.startAt - (step.toolMs ?? 0), isLocalStep(step.provider, step.model, engineModels));
+  return tps === null ? null : { tps, tokens, source: "tokens" };
+}
+
 // service/src/collector.js
 var HISTORY_PAGES = 20;
 var HISTORY_PAGE_SIZE = 100;
@@ -2422,6 +2455,9 @@ var LIVE_TYPES = new Set([
   "session.tool.called",
   "session.tool.success",
   "session.tool.failed",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
   "session.usage.updated",
   "session.usage.recorded",
   "permission.asked",
@@ -2453,6 +2489,10 @@ function createCollector(id) {
     provider: null,
     status: "idle",
     pendingTools: 0,
+    runningTools: new Map,
+    toolNames: new Map,
+    compacting: null,
+    engineFigures: new Map,
     error: null,
     totals: emptyTotals(),
     totalsFrom: "history",
@@ -2483,6 +2523,65 @@ function createCollector(id) {
 }
 function wantsEvent(type) {
   return LIVE_TYPES.has(type);
+}
+var callIdOf = (data) => typeof data.id === "string" ? data.id : "";
+var TOOL_MAP_MAX = 64;
+var dropOldest = (map) => {
+  if (map.size > TOOL_MAP_MAX)
+    map.delete(map.keys().next().value);
+};
+function rememberToolName(collector, data) {
+  const id = callIdOf(data);
+  if (!id || typeof data.name !== "string" || !data.name)
+    return;
+  collector.toolNames.delete(id);
+  collector.toolNames.set(id, data.name.slice(0, 64));
+  dropOldest(collector.toolNames);
+}
+function startTool(collector, data, at) {
+  const id = callIdOf(data) || `anon:${at}:${collector.runningTools.size}`;
+  collector.runningTools.set(id, { name: collector.toolNames.get(id) ?? null, since: at });
+  dropOldest(collector.runningTools);
+}
+function finishTool(collector, data) {
+  const id = callIdOf(data);
+  if (id && collector.runningTools.delete(id)) {
+    collector.toolNames.delete(id);
+    return;
+  }
+  const oldest = collector.runningTools.keys().next().value;
+  if (oldest !== undefined) {
+    collector.runningTools.delete(oldest);
+    collector.toolNames.delete(oldest);
+  }
+}
+function clearTools(collector) {
+  collector.pendingTools = 0;
+  collector.runningTools.clear();
+}
+function noteEngineFigure(collector, stepId, tps) {
+  if (!stepId || !(tps > 0))
+    return false;
+  collector.engineFigures.delete(stepId);
+  collector.engineFigures.set(stepId, tps);
+  dropOldest(collector.engineFigures);
+  const step = collector.steps.find((item) => item.id === stepId);
+  if (!step || !(step.tokens > 0))
+    return false;
+  step.tps = Math.round(tps * 10) / 10;
+  step.ms = Math.round(step.tokens / tps * 1000);
+  collector.stepsSeq += 1;
+  return true;
+}
+function doingOf(collector, now) {
+  if (collector.compacting)
+    return { kind: "compaction", ms: Math.max(0, now - collector.compacting.since) };
+  let newest = null;
+  for (const entry of collector.runningTools.values()) {
+    if (!newest || entry.since >= newest.since)
+      newest = entry;
+  }
+  return newest ? { kind: "tool", name: newest.name, ms: Math.max(0, now - newest.since) } : null;
 }
 function partKey(type, data) {
   const kind = type.includes("reasoning") ? "reasoning" : type.includes("tool.input") ? "tool" : "text";
@@ -2598,6 +2697,9 @@ function applyRecord(collector, record) {
   const busy = record.time?.busy;
   const idle = record.time?.idle;
   const working = Boolean(busy && (!idle || busy > idle));
+  if (!working && collector.compacting && typeof idle === "number" && idle > collector.compacting.since) {
+    collector.compacting = null;
+  }
   if (working) {
     if (collector.status === "idle")
       collector.status = "streaming";
@@ -2608,7 +2710,7 @@ function applyRecord(collector, record) {
       collector.status = "idle";
       collector.turnActive = false;
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
     }
   }
   const tokens = record.tokens;
@@ -2656,18 +2758,21 @@ function stepFromMessage(message) {
   const output = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
   const span = partSpan(message);
   const ms = span ? span.end - span.start : typeof streamed === "number" ? Math.max(0, streamed - created) : 0;
+  const model = typeof message.model?.id === "string" ? message.model.id : null;
+  const provider = typeof message.model?.providerID === "string" ? message.model.providerID : null;
+  const rate = tokenWindowRate(output, ms, isLocalStep(provider, model));
   return {
     id: message.id,
     at: typeof streamed === "number" ? streamed : created,
-    model: typeof message.model?.id === "string" ? message.model.id : null,
-    provider: typeof message.model?.providerID === "string" ? message.model.providerID : null,
+    model,
+    provider,
     tokens: output,
     total: (tokens.input ?? 0) + output,
     cost: typeof message.cost === "number" ? message.cost : 0,
     cacheRead: tokens.cache?.read ?? 0,
     cacheWrite: tokens.cache?.write ?? 0,
     ms,
-    tps: ms > 150 ? Math.round(output / ms * 1000 * 10) / 10 : null,
+    tps: rate === null ? null : Math.round(rate * 10) / 10,
     ttftMs: span ? Math.max(0, span.start - created) : null,
     aborted: Boolean(message.error),
     measured: true
@@ -2792,13 +2897,27 @@ function applyEvent(collector, event) {
       collector.error = null;
       collector.turnStartedAt = typeof data.started === "number" ? data.started : at;
       return;
+    case "session.tool.input.started":
+      rememberToolName(collector, data);
+      noteFirstOutput(collector, type, at);
+      addChars(collector, type, data, at);
+      return;
     case "session.tool.called":
       collector.pendingTools += 1;
       collector.status = "tool";
+      startTool(collector, data, at);
+      return;
+    case "session.compaction.started":
+      collector.compacting = { since: at };
+      return;
+    case "session.compaction.ended":
+    case "session.compaction.failed":
+      collector.compacting = null;
       return;
     case "session.tool.success":
     case "session.tool.failed":
       collector.pendingTools = Math.max(0, collector.pendingTools - 1);
+      finishTool(collector, data);
       if (collector.pendingTools === 0 && collector.status === "tool") {
         collector.status = collector.stream || collector.turnActive ? "streaming" : "idle";
       }
@@ -2808,13 +2927,15 @@ function applyEvent(collector, event) {
       collector.turnActive = false;
       collector.status = "idle";
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
+      collector.compacting = null;
       return;
     case "session.execution.failed":
       collector.turnActive = false;
       collector.status = "failed";
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
+      collector.compacting = null;
       return;
     case "permission.asked":
       collector.status = "waiting-permission";
@@ -2832,7 +2953,7 @@ function applyEvent(collector, event) {
         collector.status = collector.turnActive ? "streaming" : "idle";
       return;
     case "session.step.started":
-      collector.pendingTools = 0;
+      clearTools(collector);
       if (typeof data.model?.id === "string")
         collector.model = data.model.id;
       if (typeof data.model?.providerID === "string")
@@ -2862,21 +2983,26 @@ function applyEvent(collector, event) {
       const stream = collector.stream;
       if (tokens) {
         const output = tokens.output + tokens.reasoning;
-        const startedAt = stream?.firstOutputAt ?? stream?.started ?? at;
+        const startedAt = stream?.started ?? stream?.firstOutputAt ?? at;
         const endAt = stream?.streamedAt ?? at;
         const ms = Math.max(0, endAt - startedAt);
+        const model = stream?.model ?? collector.model;
+        const provider = stream?.provider ?? collector.provider;
+        const engineTps = collector.engineFigures.get(data.assistantMessageID) ?? null;
+        const rate = engineTps ?? tokenWindowRate(output, ms, isLocalStep(provider, model));
+        const span = engineTps && output > 0 ? Math.round(output / engineTps * 1000) : ms;
         const step = {
           id: data.assistantMessageID ?? null,
           at: endAt,
-          model: stream?.model ?? collector.model,
-          provider: stream?.provider ?? collector.provider,
+          model,
+          provider,
           tokens: output,
           total: tokens.input + output,
           cost: typeof data.cost === "number" ? data.cost : 0,
           cacheRead: tokens.cacheRead,
           cacheWrite: tokens.cacheWrite,
-          ms,
-          tps: ms > 150 ? Math.round(output / ms * 1000 * 10) / 10 : null,
+          ms: span,
+          tps: rate === null ? null : Math.round(rate * 10) / 10,
           ttftMs: stream?.firstOutputAt && stream?.started ? Math.max(0, stream.firstOutputAt - stream.started) : null,
           aborted: data.error?.type === "aborted",
           measured: true
@@ -3274,6 +3400,7 @@ function snapshot(collector, now = Date.now(), tree = [collector], priceBook = n
     ok: true,
     session: collector.id,
     status: status.status,
+    doing: doingOf(collector, now),
     error: collector.error,
     historyPartial: Boolean(collector.historyPartial),
     totals: {
@@ -4250,7 +4377,7 @@ function createMeter({ base, token, dataDir, graphKey }) {
             collector.status = "idle";
             collector.turnActive = false;
             collector.stream = null;
-            collector.pendingTools = 0;
+            clearTools(collector);
             collector.captureFinishedAt = Date.now();
             collector.capturePendingRecord = false;
           } else
@@ -4382,6 +4509,10 @@ function createMeter({ base, token, dataDir, graphKey }) {
     dispatch,
     read,
     discoverRunning,
+    setEngineFigure(sessionId, stepId, tps) {
+      const collector = collectors.get(sessionId);
+      return collector ? noteEngineFigure(collector, stepId, tps) : false;
+    },
     async stop() {
       stopping = true;
       clearInterval(ticker);
@@ -4416,6 +4547,9 @@ var EVENT_TYPES2 = [
   "session.tool.failed",
   "session.shell.started",
   "session.shell.ended",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
   "session.step.started",
   "session.step.streamed",
   "session.step.ended",
@@ -5531,13 +5665,6 @@ var stepToolWithinMs = (step, fromMs, toMs) => {
   }
   return total;
 };
-var MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5000;
-var plausibleRate = (tokens, ms) => {
-  if (!(ms >= 1))
-    return null;
-  const tps = tokens / (ms / 1000);
-  return tps > MAX_PLAUSIBLE_TOKENS_PER_SECOND ? null : tps;
-};
 var generationStart = (step) => {
   if (step.firstCharAt === null)
     return step.startAt;
@@ -5634,8 +5761,9 @@ var findEngineFigure = (entries, key, model, from, to) => {
 var claimEngineFigures = (now, fresh = false) => {
   if (!activeSessionId)
     return;
+  const claimedFor = activeSessionId;
   let entries = null;
-  const key = sessionKey(activeSessionId);
+  const key = sessionKey(claimedFor);
   const newest = turnStepOrder[turnStepOrder.length - 1];
   for (const id of turnStepOrder) {
     const step = steps2.get(id);
@@ -5652,23 +5780,14 @@ var claimEngineFigures = (now, fresh = false) => {
     noteClaimed(found.id);
     step.engine = { tps: found.tps, tokens: found.tokens };
     noteEngineModel(step.model);
+    meter.setEngineFigure(claimedFor, id, found.tps);
     schedulePersist();
   }
 };
-var stepFigure = (step, now) => {
-  if (step.engine)
-    return { tps: step.engine.tps, tokens: step.engine.tokens, source: "engine" };
-  if (!step.settled || !step.startObserved || step.endAt === null)
-    return null;
-  if (engineModels.has(step.model) && now - step.endAt < ENGINE_WAIT_MS)
-    return null;
-  const tokens = step.output + step.reasoning;
-  if (!(tokens > 0))
-    return null;
-  const ms = step.endAt - step.startAt - stepToolWithinMs(step, step.startAt, step.endAt);
-  const tps = plausibleRate(tokens, ms);
-  return tps === null ? null : { tps, tokens, source: "tokens" };
-};
+var stepFigure = (step, now) => stepSpeed({
+  ...step,
+  toolMs: step.endAt === null ? 0 : stepToolWithinMs(step, step.startAt, step.endAt)
+}, { now, engineModels, engineWaitMs: ENGINE_WAIT_MS });
 var openStepEstimate = (step) => {
   if (!engineModels.has(step.model) || step.firstCharAt === null || step.lastDeltaAt === null)
     return null;
@@ -5720,13 +5839,14 @@ var turnFigures = (now) => {
 var patchLastStep = (sessionId, endedAt, step) => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
-  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.source === "engine")
+  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.key === timelineKey(step.id))
     return;
   const found = findEngineFigure(engineFigures(Date.now(), true), sessionKey(sessionId), step.model, step.startAt, step.endAt);
   if (!found)
     return;
   noteClaimed(found.id);
   noteEngineModel(step.model);
+  meter.setEngineFigure(sessionId, step.id, found.tps);
   turn.lastStep = { tps: found.tps, source: "engine", key: timelineKey(step.id) };
   schedulePersist();
 };

@@ -7,35 +7,49 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseVmStat, parseSysctl, readEngineEntries, readProgressEntries, parseJobs, sessionKey } from './gauge';
 
+// A real vm_stat read taken beside Activity Monitor's footer on 2026-12-05
+// (Memory Used 45.36 GB at that moment).
 const VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                                    18002.
-Pages active:                                 231987.
-Pages inactive:                                226059.
-Pages wired down:                             2310602.
-Pages purgeable:                                 1696.
-Anonymous pages:                               305854.
-Pages stored in compressor:                     620654.
-Pages occupied by compressor:                  297270.
+Pages free:                                    18139.
+Pages active:                                 258282.
+Pages inactive:                               255142.
+Pages speculative:                              1456.
+Pages throttled:                                   0.
+Pages wired down:                            2200242.
+Pages purgeable:                               33170.
+File-backed pages:                            153588.
+Anonymous pages:                              361292.
+Pages stored in compressor:                   692948.
+Pages occupied by compressor:                 351962.
 `;
+const MEMSIZE = 51539607552; // hw.memsize on this Mac: 48.00 GB
 
 describe('vm_stat', () => {
-  test('memory used is app memory plus wired plus compressed', () => {
-    const used = parseVmStat(VM_STAT);
-    expect(used).not.toBeNull();
-    // (305854 - 1696 + 2310602 + 297270) pages of 16384 bytes
-    expect(used).toBe((305854 - 1696 + 2310602 + 297270) * 16384);
+  test('memory used is installed memory less free, speculative and file-backed pages', () => {
+    // 51539607552 − (18139 + 1456 + 153588) × 16384 bytes
+    expect(parseVmStat(VM_STAT, MEMSIZE)).toBe(MEMSIZE - (18139 + 1456 + 153588) * 16384);
   });
 
-  test('a missing page size or a missing count reads as no reading', () => {
-    expect(parseVmStat('Pages free: 1.')).toBeNull();
-    expect(parseVmStat('Mach Virtual Memory Statistics: (page size of 16384 bytes)\n')).toBeNull();
-    expect(parseVmStat('')).toBeNull();
+  test('the figure is Activity Monitor\'s, not app + wired + compressed, which reads 1.4 GiB lower', () => {
+    const used = parseVmStat(VM_STAT, MEMSIZE) ?? 0;
+    const appWiredCompressed = (361292 - 33170 + 2200242 + 351962) * 16384;
+    const gib = (bytes: number) => bytes / 2 ** 30;
+    // 45.36 GiB against Activity Monitor's 45.36 GB.
+    expect(gib(used)).toBeCloseTo(45.36, 2);
+    expect(gib(used) - gib(appWiredCompressed)).toBeGreaterThan(1.3);
+  });
+
+  test('a missing page size, count or memory size reads as no reading', () => {
+    expect(parseVmStat('Pages free: 1.', MEMSIZE)).toBeNull();
+    expect(parseVmStat('Mach Virtual Memory Statistics: (page size of 16384 bytes)\n', MEMSIZE)).toBeNull();
+    expect(parseVmStat(VM_STAT, 0)).toBeNull();
+    expect(parseVmStat('', MEMSIZE)).toBeNull();
   });
 
   test('a 4 KiB page size is read, not assumed away', () => {
     const text = 'Mach Virtual Memory Statistics: (page size of 4096 bytes)\n'
-      + 'Pages wired down: 100.\nAnonymous pages: 50.\nPages occupied by compressor: 25.\n';
-    expect(parseVmStat(text)).toBe((50 + 100 + 25) * 4096);
+      + 'Pages free: 50.\nPages speculative: 10.\nFile-backed pages: 25.\n';
+    expect(parseVmStat(text, 1_000_000)).toBe(1_000_000 - (50 + 10 + 25) * 4096);
   });
 });
 

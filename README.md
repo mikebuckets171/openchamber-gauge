@@ -1,7 +1,7 @@
 # Gauge
 
 Gauge shows how fast an OpenChamber chat is writing, where the reply spent its
-time, and what the tokens cost. [Gauge 2.0.1](https://github.com/mikebuckets171/openchamber-gauge/tree/v2.0.1)
+time, and what the tokens cost. [Gauge 2.1.0](https://github.com/mikebuckets171/openchamber-gauge/tree/v2.1.0)
 uses the output meter and step history from
 [Token Meter v2.1.0](https://github.com/omkardamame/openchamber-token-meter/tree/v2.1.0).
 
@@ -18,9 +18,14 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
   Took has the reply's time breakdown and the matching step's engine speed.
   Model has billing and cache details. A Mac pressure warning can show its row
   while the other facts stay folded.
+- **The top line** names what the chat is doing now with its elapsed time:
+  **Running shell · 12s** while a tool runs, **Compacting · 40s** from the
+  start of a compaction to its end. Nothing else is added to the line.
 - **The clock** cycles through **30s → 5m → 1h**. Writing uses Token Meter's
   live output samples, including subagents. While a prompt is being read,
-  the percentage and progress bar show what the engine is doing. On the
+  the percentage and progress bar show what the engine is doing, counted over
+  the uncached part only: the bar starts at 0 and the time left is for that
+  work. On the
   output curve, grey marks show *when* it happened; prompt tokens never
   raise the curve. ComfyUI progress uses the same space when the chat is idle.
 - **The rail** opens with the full **Output history** graph, **Session details**
@@ -50,11 +55,17 @@ of activity eases once. Reduce Motion shows measured snapshots directly.
 
 **Live speed** is Token Meter's estimate from streamed output over the last
 three seconds, calibrated against completed steps. It includes generating
-subagents. Each finished step has its reported token count; a step too short
-to time keeps its count without borrowing the preceding step's speed.
-When llama.cpp supplies final `timings`, Gauge shows the engine's own
-tokens per second beside the matching step. This is the figure Splash writes
-in its `Done` log; a later cloud step cannot inherit it.
+subagents. Each finished step has its reported token count.
+
+**A step's speed** (the last step, and the rail's step bars) has one rule
+(`service/src/speed.js`). A local engine (Splash, llama-swap, llama-server or
+llama.cpp) gives its own tokens per second, from the engine's final `timings`:
+the figure Splash writes in its `Done` log. That figure is the step's speed
+and its span. A local step whose figure never arrives has no speed, rather than
+a number counted from the stream's clock. Any other step is timed from its
+call's start to its end, less the tools it ran, and a span under 150 ms carries
+no rate. A cloud step therefore includes the wait for its first word, and a
+burst of text cannot spike it.
 
 **The prompt reading** comes from the engine's own `return_progress` frames:
 llama.cpp's server puts the prompt's progress on the stream when a request asks
@@ -112,8 +123,11 @@ report the same process and port. Gauge shows the loaded model and quantization
 only when Splash reports them. Nothing is started, stopped or loaded to read it.
 
 **The memory** is read from `vm_stat` and `sysctl`: the kernel's own pressure
-level, never one inferred from occupancy, and Activity Monitor's "memory used"
-(app memory + wired + compressed).
+level, never one inferred from occupancy, and Activity Monitor's "Memory Used":
+installed memory less the free, speculative and file-backed pages
+(`service/gauge.ts`, `parseVmStat`). Activity Monitor's own app, wired and
+compressed figures are shown beside it in its footer; their sum is about 1.4 GiB
+under its Memory Used on this Mac, so it is not the figure.
 
 ## Connection and local data
 

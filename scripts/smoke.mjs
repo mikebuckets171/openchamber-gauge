@@ -908,8 +908,10 @@ check(
   const ended = await (await svcFetch('/rate')).json();
   // The second step's figure lands a moment after the turn ended.
   writeEngine([{ id: 's1', tokens: 1110, tps: 48.1, endedAt: s1At }, { id: 's2', tokens: 1801, tps: 49.3, endedAt: s2At }]);
+  // Wait for the figure this check expects: the first step's engine figure
+  // already rests on the reply, so `source` alone would stop too early.
   let patched = ended;
-  for (let i = 0; i < 30 && patched.lastTurn?.lastStep?.source !== 'engine'; i += 1) {
+  for (let i = 0; i < 30 && patched.lastTurn?.lastStep?.tps !== 49.3; i += 1) {
     await sleep(200);
     patched = await (await svcFetch('/rate')).json();
   }

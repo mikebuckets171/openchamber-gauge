@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0
+
+- The top line names what the chat is doing now, with its elapsed time: **Running
+  shell · 12s** while a tool runs (the name comes from OpenCode's tool event),
+  and **Compacting · 40s** from the start of a compaction to its end, including
+  while the summary streams. Gauge reads these events from the same stream it
+  already has; the approval and the manifest do not change.
+- A step's speed has one rule. A local engine's step shows the engine's own
+  tokens per second, and so does its row in the rail. A local step whose engine
+  figure never arrives has no speed, not a number counted from the stream's
+  clock. A cloud step is timed from its call's start to its end, less its tools,
+  as the headline already did, so a burst of text no longer spikes its rate.
+- The prompt reading counts only the uncached part: the bar starts at 0, and
+  the time left is for that work. It was about 40% short when the cache was large.
+- Memory Used is Activity Monitor's figure: installed memory less the free,
+  speculative and file-backed pages. The app, wired and compressed sum read
+  about 1.4 GiB under Activity Monitor and is no longer used.
+
 ## 2.0.1
 
 Built on OpenChamber's 2.9.0 extension SDK, up from 2.8.2. Gauge's screens,

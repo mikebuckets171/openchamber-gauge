@@ -3,8 +3,10 @@
 import {
   applyEvent,
   applyRecord,
+  clearTools,
   createCollector,
   loadHistory,
+  noteEngineFigure,
   snapshot,
   tick,
   tickFinal,
@@ -462,7 +464,7 @@ export function createMeter({base, token, dataDir, graphKey}) {
             collector.status = 'idle';
             collector.turnActive = false;
             collector.stream = null;
-            collector.pendingTools = 0;
+            clearTools(collector);
             collector.captureFinishedAt = Date.now();
             // The session is gone; a restored pending recording must settle.
             collector.capturePendingRecord = false;
@@ -629,6 +631,15 @@ export function createMeter({base, token, dataDir, graphKey}) {
 
   return {
     dispatch, read, discoverRunning,
+    /**
+     * A local engine's own figure for one step, as the engine timed it. The
+     * step's row takes that tok/s, and its span becomes the tokens over that
+     * rate, so the averages built from the rows agree with the engine.
+     */
+    setEngineFigure(sessionId, stepId, tps) {
+      const collector = collectors.get(sessionId);
+      return collector ? noteEngineFigure(collector, stepId, tps) : false;
+    },
     async stop() {
       stopping = true;
       clearInterval(ticker);

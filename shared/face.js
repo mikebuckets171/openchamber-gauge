@@ -5,6 +5,7 @@ import { FACE_COPY, streamNotice } from './face-copy.js';
 import { mountClock } from './face-clock.js';
 import { mountCells, paintCells } from './cells.js';
 import { easeToward } from './chart.js';
+import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
 import { sameModelId } from './models.ts';
 import { reducedMotion } from './readings.js';
@@ -273,6 +274,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const waiting = status?.startsWith('waiting-');
     const prompt = !waiting && local?.prompt?.total > 0 ? local.prompt : null;
     const job = idle && !prompt ? local?.render : null;
+    // What the chat is doing now, from the service: a compaction or a running tool.
+    const doing = data?.doing ?? null;
+    const compacting = !waiting && doing?.kind === 'compaction';
+    const reading = prompt ? promptProgress(prompt) : null;
     const prior = local?.engineTps ?? last?.tps;
     const unavailable = streamNotice(data?.stream, copy);
     target = null;
@@ -289,18 +294,24 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       capMotion?.cancel();
       capMotion = caption ? animateText(cap, 0, 1) : null;
     }
-    dot.className = `dot ${unavailable || waiting || status === 'failed' ? 'wait' : writing || status === 'tool' ? 'live' : 'idle'}`;
+    dot.className = `dot ${unavailable || waiting || status === 'failed' ? 'wait' : writing || status === 'tool' || compacting || doing?.kind === 'tool' ? 'live' : 'idle'}`;
     let phase = status, words = '', share = null;
     if (!data) { phase = 'notice'; words = failure || copy.connecting; }
     else if (unavailable && !prompt && !job) { phase = 'connection'; words = unavailable; }
     else if (waiting) words = status === 'waiting-question' ? copy.waitingQuestion : copy.waitingPermission;
-    else if (prompt) {
+    else if (compacting) {
+      // "Compacting · 40s" from start to end. A prompt reading under way fills the bar.
+      phase = 'compaction';
+      words = doingWords(doing, copy);
+      share = reading ? reading.share : null;
+    } else if (prompt) {
       phase = prompt.kind;
-      share = Math.min(1, Math.max(0, prompt.processed / prompt.total));
+      share = reading.share;
       words = `${phase === 'compaction' ? copy.compacting : copy.reading} ${percent(share)}`;
-      if (prompt.processed > 0 && prompt.timeMs > 0 && share < 1) {
-        words += ` · ${time((prompt.total - prompt.processed) * prompt.timeMs / prompt.processed)} ${copy.left}`;
-      }
+      if (reading.leftMs !== null) words += ` · ${time(reading.leftMs)} ${copy.left}`;
+    } else if (doing?.kind === 'tool') {
+      phase = 'tool';
+      words = doingWords(doing, copy);
     } else if (status === 'tool') words = copy.toolRunning;
     else if (status === 'failed') words = copy.failed;
     else if (job) {

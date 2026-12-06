@@ -32,6 +32,7 @@ import { tokensFromChars } from '../shared/tokens';
 import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
 import { createMeter } from './src/meter.js';
+import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed } from './src/speed.js';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -61,6 +62,8 @@ const EVENT_TYPES = [
   'session.tool.input.started', 'session.tool.input.delta', 'session.tool.input.ended',
   'session.tool.called', 'session.tool.success', 'session.tool.failed',
   'session.shell.started', 'session.shell.ended',
+  // A compaction shows as "Compacting · 40s" from its start to its end.
+  'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed',
   'session.step.started', 'session.step.streamed', 'session.step.ended', 'session.step.failed',
   // `recorded` is accepted on older, unfiltered feeds; current OpenCode
   // rejects it in a subscription filter and would send the entire stream.
@@ -1818,25 +1821,6 @@ const stepToolWithinMs = (step: StepRecord, fromMs: number, toMs: number): numbe
 };
 
 
-/**
- * No provider streams anywhere near this fast; a rate above it means the
- * measured window is broken (backfilled burst, truncated start), not that the
- * model was quick. Same guard the native stats use.
- */
-const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5_000;
-
-/**
- * tok/s for `tokens` over `ms`, or null when the window cannot carry a
- * number: a span under a millisecond is a clamp artifact rather than elapsed
- * time, and a rate over the ceiling is a broken window rather than a fast
- * model. Every derived rate goes through here.
- */
-const plausibleRate = (tokens: number, ms: number): number | null => {
-  if (!(ms >= 1)) return null;
-  const tps = tokens / (ms / 1000);
-  return tps > MAX_PLAUSIBLE_TOKENS_PER_SECOND ? null : tps;
-};
-
 type StepContribution = { tokens: number; netMs: number; real: boolean; ttftMs: number | null };
 
 /**
@@ -2002,8 +1986,9 @@ const findEngineFigure = (entries: EngineFigure[], key: string, model: string, f
  */
 const claimEngineFigures = (now: number, fresh = false): void => {
   if (!activeSessionId) return;
+  const claimedFor = activeSessionId;
   let entries: EngineFigure[] | null = null;
-  const key = sessionKey(activeSessionId);
+  const key = sessionKey(claimedFor);
   const newest = turnStepOrder[turnStepOrder.length - 1];
   for (const id of turnStepOrder) {
     const step = steps.get(id);
@@ -2018,6 +2003,8 @@ const claimEngineFigures = (now: number, fresh = false): void => {
     noteClaimed(found.id);
     step.engine = { tps: found.tps, tokens: found.tokens };
     noteEngineModel(step.model);
+    // The step's history row takes the engine's own rate too (service/src/meter.js).
+    meter.setEngineFigure(claimedFor, id, found.tps);
     schedulePersist();
   }
 };
@@ -2028,16 +2015,14 @@ const claimEngineFigures = (now: number, fresh = false): void => {
  * An ended step of a model that reports its own figures waits a moment for
  * that figure instead of showing a different number first.
  */
-const stepFigure = (step: StepRecord, now: number): StepFigure | null => {
-  if (step.engine) return { tps: step.engine.tps, tokens: step.engine.tokens, source: 'engine' };
-  if (!step.settled || !step.startObserved || step.endAt === null) return null;
-  if (engineModels.has(step.model) && now - step.endAt < ENGINE_WAIT_MS) return null;
-  const tokens = step.output + step.reasoning;
-  if (!(tokens > 0)) return null;
-  const ms = (step.endAt - step.startAt) - stepToolWithinMs(step, step.startAt, step.endAt);
-  const tps = plausibleRate(tokens, ms);
-  return tps === null ? null : { tps, tokens, source: 'tokens' };
-};
+// The rule itself is `stepSpeed` in src/speed.js, so the tests read it.
+const stepFigure = (step: StepRecord, now: number): StepFigure | null => stepSpeed(
+  {
+    ...step,
+    toolMs: step.endAt === null ? 0 : stepToolWithinMs(step, step.startAt, step.endAt),
+  },
+  { now, engineModels, engineWaitMs: ENGINE_WAIT_MS },
+);
 
 /**
  * A local step still writing, estimated from what it has streamed: the same
@@ -2102,11 +2087,14 @@ const turnFigures = (now: number): { average: StepFigure; last: StepFigure; last
 const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; startAt: number; endAt: number; model: string }): void => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
-  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.source === 'engine') return;
+  // Already shown for this very step: nothing to land. An earlier step's figure
+  // is not this step's, so this step's own figure still takes its place.
+  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.key === timelineKey(step.id)) return;
   const found = findEngineFigure(engineFigures(Date.now(), true), sessionKey(sessionId), step.model, step.startAt, step.endAt);
   if (!found) return;
   noteClaimed(found.id);
   noteEngineModel(step.model);
+  meter.setEngineFigure(sessionId, step.id, found.tps);
   turn.lastStep = { tps: found.tps, source: 'engine', key: timelineKey(step.id) };
   schedulePersist();
 };

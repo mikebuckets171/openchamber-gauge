@@ -4,7 +4,7 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { applyEvent, createCollector, snapshot } from '../service/src/collector.js';
+import { applyEvent, createCollector, noteEngineFigure, snapshot } from '../service/src/collector.js';
 import { PRICE_BOOK } from '../shared/meter-book.js';
 
 const session = 'ses_preview';
@@ -32,6 +32,8 @@ function finishedStep(member, model, at, n) {
     tokens: { input: 1250, output: 100 + n * 7, reasoning: 40, cache: { read: 4200, write: 0 } },
     cost: model === cloud ? 0.011 : 0,
   });
+  // A local engine's step takes its own figure from the engine, as the service does.
+  if (model !== cloud) noteEngineFigure(member, data.assistantMessageID, 40 + (n % 5) * 1.5);
 }
 
 export function example(phase, now = Date.now(), phaseAt = now) {
@@ -43,6 +45,12 @@ export function example(phase, now = Date.now(), phaseAt = now) {
   root.turnStartedAt = ended - 65_000;
   root.turnActive = ['prompt', 'write', 'tool'].includes(phase);
   root.status = phase === 'tool' ? 'tool' : root.turnActive ? 'streaming' : 'idle';
+  // A shell call that has been running for twelve seconds, as the service reads it.
+  if (phase === 'tool') {
+    const call = { sessionID: session, id: 'call_preview' };
+    applyEvent(root, { type: 'session.tool.input.started', created: now - 12_000, data: { ...call, name: 'shell' } });
+    applyEvent(root, { type: 'session.tool.called', created: now - 12_000, data: call });
+  }
   root.historyAt = sub.historyAt = now;
   // Keep timestamps across polls, as a real recording does: only a working
   // session gains samples. A saved example ends at the same point on both pages.

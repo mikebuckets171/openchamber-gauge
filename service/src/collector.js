@@ -3,6 +3,7 @@
 import { ratesOf } from '../../shared/chart.js';
 import { isPeakAt, tariffTiers, timeTariff } from '../../shared/pricing.js';
 import { computeApiValue, resolvePrice } from '../../shared/price-resolve.js';
+import { isLocalStep, tokenWindowRate } from './speed.js';
 
 const HISTORY_PAGES = 20;
 const HISTORY_PAGE_SIZE = 100;
@@ -55,6 +56,9 @@ export const LIVE_TYPES = new Set([
   'session.tool.called',
   'session.tool.success',
   'session.tool.failed',
+  'session.compaction.started',
+  'session.compaction.ended',
+  'session.compaction.failed',
   'session.usage.updated',
   'session.usage.recorded',
   'permission.asked',
@@ -96,6 +100,16 @@ export function createCollector(id) {
     // and the first to finish must not hand the status back while the other
     // is still running.
     pendingTools: 0,
+    // The tool calls running now, by call id: { name, since }. `since` is the
+    // event's own time the call began running, so the line can count it up.
+    runningTools: new Map(),
+    // Tool names from `session.tool.input.started`, by call id, until the call runs.
+    toolNames: new Map(),
+    // A compaction under way: { since }, from its started event until its
+    // ended or failed one. The summary streaming does not end it.
+    compacting: null,
+    // A local engine's own tok/s by step id, kept whether the step is here yet or not.
+    engineFigures: new Map(),
     error: null,
     totals: emptyTotals(),
     totalsFrom: 'history',
@@ -138,6 +152,82 @@ export function createCollector(id) {
 
 export function wantsEvent(type) {
   return LIVE_TYPES.has(type);
+}
+
+// Every tool event names its call with `id`.
+const callIdOf = (data) => (typeof data.id === 'string' ? data.id : '');
+// A turn runs a handful of calls. A call that never reports its end must not
+// grow these maps for the life of the service.
+const TOOL_MAP_MAX = 64;
+const dropOldest = (map) => {
+  if (map.size > TOOL_MAP_MAX) map.delete(map.keys().next().value);
+};
+
+function rememberToolName(collector, data) {
+  const id = callIdOf(data);
+  if (!id || typeof data.name !== 'string' || !data.name) return;
+  collector.toolNames.delete(id);
+  collector.toolNames.set(id, data.name.slice(0, 64));
+  dropOldest(collector.toolNames);
+}
+
+function startTool(collector, data, at) {
+  const id = callIdOf(data) || `anon:${at}:${collector.runningTools.size}`;
+  collector.runningTools.set(id, { name: collector.toolNames.get(id) ?? null, since: at });
+  dropOldest(collector.runningTools);
+}
+
+function finishTool(collector, data) {
+  const id = callIdOf(data);
+  if (id && collector.runningTools.delete(id)) {
+    collector.toolNames.delete(id);
+    return;
+  }
+  // No id to match: the oldest call still running is the one that ended.
+  const oldest = collector.runningTools.keys().next().value;
+  if (oldest !== undefined) {
+    collector.runningTools.delete(oldest);
+    collector.toolNames.delete(oldest);
+  }
+}
+
+/** Nothing is running any more: the count and the calls clear together. */
+export function clearTools(collector) {
+  collector.pendingTools = 0;
+  collector.runningTools.clear();
+}
+
+/**
+ * A local engine's own tok/s for one step. The step's row takes that rate, and
+ * its span becomes its tokens over that rate, so the averages built from the
+ * rows agree with the engine. The figure is kept by step id, so it still lands
+ * when the step's own end arrives after the engine's.
+ */
+export function noteEngineFigure(collector, stepId, tps) {
+  if (!stepId || !(tps > 0)) return false;
+  collector.engineFigures.delete(stepId);
+  collector.engineFigures.set(stepId, tps);
+  dropOldest(collector.engineFigures);
+  const step = collector.steps.find((item) => item.id === stepId);
+  if (!step || !(step.tokens > 0)) return false;
+  step.tps = Math.round(tps * 10) / 10;
+  step.ms = Math.round((step.tokens / tps) * 1000);
+  collector.stepsSeq += 1;
+  return true;
+}
+
+/**
+ * What the chat is doing right now and since when: a compaction if one is under
+ * way, else the most recently started tool call still running. `ms` is counted
+ * from the event's own time, so each poll shows it moving.
+ */
+export function doingOf(collector, now) {
+  if (collector.compacting) return { kind: 'compaction', ms: Math.max(0, now - collector.compacting.since) };
+  let newest = null;
+  for (const entry of collector.runningTools.values()) {
+    if (!newest || entry.since >= newest.since) newest = entry;
+  }
+  return newest ? { kind: 'tool', name: newest.name, ms: Math.max(0, now - newest.since) } : null;
 }
 
 /** The part a text, reasoning or tool-input event belongs to. */
@@ -280,6 +370,11 @@ export function applyRecord(collector, record) {
   const busy = record.time?.busy;
   const idle = record.time?.idle;
   const working = Boolean(busy && (!idle || busy > idle));
+  // A compaction that started before the session last went idle is over, even
+  // when its ended event was missed (a reconnect or the stream cut).
+  if (!working && collector.compacting && typeof idle === 'number' && idle > collector.compacting.since) {
+    collector.compacting = null;
+  }
   if (working) {
     // A session is working when it went busy after it last went idle. It may be
     // streaming or running a tool; the next event says which, and until then a
@@ -296,7 +391,7 @@ export function applyRecord(collector, record) {
       collector.status = 'idle';
       collector.turnActive = false;
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
     }
   }
   const tokens = record.tokens;
@@ -354,18 +449,21 @@ function stepFromMessage(message) {
   const output = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
   const span = partSpan(message);
   const ms = span ? span.end - span.start : typeof streamed === 'number' ? Math.max(0, streamed - created) : 0;
+  const model = typeof message.model?.id === 'string' ? message.model.id : null;
+  const provider = typeof message.model?.providerID === 'string' ? message.model.providerID : null;
+  const rate = tokenWindowRate(output, ms, isLocalStep(provider, model));
   return {
     id: message.id,
     at: typeof streamed === 'number' ? streamed : created,
-    model: typeof message.model?.id === 'string' ? message.model.id : null,
-    provider: typeof message.model?.providerID === 'string' ? message.model.providerID : null,
+    model,
+    provider,
     tokens: output,
     total: (tokens.input ?? 0) + output,
     cost: typeof message.cost === 'number' ? message.cost : 0,
     cacheRead: tokens.cache?.read ?? 0,
     cacheWrite: tokens.cache?.write ?? 0,
     ms,
-    tps: ms > 150 ? Math.round((output / ms) * 1000 * 10) / 10 : null,
+    tps: rate === null ? null : Math.round(rate * 10) / 10,
     ttftMs: span ? Math.max(0, span.start - created) : null,
     // A step the user stopped keeps its tokens in the totals, but its span
     // includes the time after the stop, so it cannot say anything about speed.
@@ -508,13 +606,28 @@ export function applyEvent(collector, event) {
       // the event's created time is the fallback.
       collector.turnStartedAt = typeof data.started === 'number' ? data.started : at;
       return;
+    case 'session.tool.input.started':
+      // The name arrives here; the call itself starts with `session.tool.called`.
+      rememberToolName(collector, data);
+      noteFirstOutput(collector, type, at);
+      addChars(collector, type, data, at);
+      return;
     case 'session.tool.called':
       collector.pendingTools += 1;
       collector.status = 'tool';
+      startTool(collector, data, at);
+      return;
+    case 'session.compaction.started':
+      collector.compacting = { since: at };
+      return;
+    case 'session.compaction.ended':
+    case 'session.compaction.failed':
+      collector.compacting = null;
       return;
     case 'session.tool.success':
     case 'session.tool.failed':
       collector.pendingTools = Math.max(0, collector.pendingTools - 1);
+      finishTool(collector, data);
       // The turn goes on after a tool: a second tool may still run, and even the
       // last one hands back to the step that kept streaming behind it.
       if (collector.pendingTools === 0 && collector.status === 'tool') {
@@ -526,13 +639,15 @@ export function applyEvent(collector, event) {
       collector.turnActive = false;
       collector.status = 'idle';
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
+      collector.compacting = null;
       return;
     case 'session.execution.failed':
       collector.turnActive = false;
       collector.status = 'failed';
       collector.stream = null;
-      collector.pendingTools = 0;
+      clearTools(collector);
+      collector.compacting = null;
       return;
     case 'permission.asked':
       collector.status = 'waiting-permission';
@@ -550,7 +665,7 @@ export function applyEvent(collector, event) {
       if (collector.status === 'waiting-question') collector.status = collector.turnActive ? 'streaming' : 'idle';
       return;
     case 'session.step.started':
-      collector.pendingTools = 0;
+      clearTools(collector);
       if (typeof data.model?.id === 'string') collector.model = data.model.id;
       if (typeof data.model?.providerID === 'string') collector.provider = data.model.providerID;
       collector.stream = {
@@ -580,21 +695,32 @@ export function applyEvent(collector, event) {
         const output = tokens.output + tokens.reasoning;
         // From the first streamed token to the end of the stream: the wait for
         // the first token and any tool run stay out of the rate.
-        const startedAt = stream?.firstOutputAt ?? stream?.started ?? at;
+        // The call's own start to the end of its stream, as the headline times a
+        // step (service/main.ts): a burst of text after the first word gives a
+        // short first-word-to-end span and a spiked rate.
+        const startedAt = stream?.started ?? stream?.firstOutputAt ?? at;
         const endAt = stream?.streamedAt ?? at;
         const ms = Math.max(0, endAt - startedAt);
+        const model = stream?.model ?? collector.model;
+        const provider = stream?.provider ?? collector.provider;
+        // A local step's engine figure, when it came before this end, is the rate.
+        const engineTps = collector.engineFigures.get(data.assistantMessageID) ?? null;
+        const rate = engineTps ?? tokenWindowRate(output, ms, isLocalStep(provider, model));
+        const span = engineTps && output > 0 ? Math.round((output / engineTps) * 1000) : ms;
         const step = {
           id: data.assistantMessageID ?? null,
           at: endAt,
-          model: stream?.model ?? collector.model,
-          provider: stream?.provider ?? collector.provider,
+          model,
+          provider,
           tokens: output,
           total: tokens.input + output,
           cost: typeof data.cost === 'number' ? data.cost : 0,
           cacheRead: tokens.cacheRead,
           cacheWrite: tokens.cacheWrite,
-          ms,
-          tps: ms > 150 ? Math.round((output / ms) * 1000 * 10) / 10 : null,
+          ms: span,
+          // Null when the rule gives no token rate: a local step with no engine
+          // figure yet, or a window too short to time.
+          tps: rate === null ? null : Math.round(rate * 10) / 10,
           ttftMs: stream?.firstOutputAt && stream?.started ? Math.max(0, stream.firstOutputAt - stream.started) : null,
           aborted: data.error?.type === 'aborted',
           measured: true,
@@ -1119,6 +1245,7 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
     ok: true,
     session: collector.id,
     status: status.status,
+    doing: doingOf(collector, now),
     error: collector.error,
     historyPartial: Boolean(collector.historyPartial),
     totals: {

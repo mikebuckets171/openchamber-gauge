@@ -1,6 +1,6 @@
 {
   "name": "openchamber-gauge",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -75,7 +75,7 @@
     "build:service": "bunx openchamber-guest-bundle --node service/main.ts service/main.js",
     "type-check": "tsc --noEmit",
     "sync-prices": "node scripts/sync-prices.mjs",
-    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node scripts/prices.mjs && node scripts/meter-integration.mjs && node scripts/meter-prices.mjs && node scripts/recording-store-test.mjs && node --test bridge/opencode/*.test.js",
+    "test": "node scripts/smoke.mjs && node scripts/regressions.mjs && node scripts/page-smoke.mjs && node scripts/cache.mjs && node scripts/timeline.mjs && node scripts/prices.mjs && node scripts/meter-integration.mjs && node scripts/meter-prices.mjs && node scripts/recording-store-test.mjs && node scripts/live-line-test.mjs && node --test bridge/opencode/*.test.js",
     "preview": "node scripts/mount-preview.mjs",
     "test:bridge": "node --test bridge/opencode/*.test.js"
   },

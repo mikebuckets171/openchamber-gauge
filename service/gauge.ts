@@ -34,20 +34,35 @@ export type MacReading = {
 const MAC_EVERY_MS = 2_000;
 const UNIT: Record<string, number> = { K: 2 ** 10, M: 2 ** 20, G: 2 ** 30, T: 2 ** 40 };
 
-/** vm_stat prints its own page size; Apple Silicon uses 16 KiB, never assume 4. */
-export const parseVmStat = (text: string): number | null => {
+/**
+ * Activity Monitor's "Memory Used", from vm_stat and the installed memory
+ * (`hw.memsize`, passed in). It is the installed memory less the pages that are
+ * free or file-backed:
+ *
+ *   hw.memsize − (Pages free + Pages speculative + File-backed pages) × page size
+ *
+ * Those counters leave out Activity Monitor's "Cached Files" pages (file-backed
+ * plus purgeable), so the used figure is what is left: app memory, wired and
+ * compressed memory, purgeable pages and the pages vm_stat does not list. The
+ * app + wired + compressed sum read about 1.4 GiB under Activity Monitor on this
+ * Mac, which is why it is not used. Checked against Activity Monitor at the same
+ * moment: 45.36 and 45.47 GiB here against its 45.36 and 45.46 GB.
+ *
+ * vm_stat prints its own page size; Apple Silicon uses 16 KiB, never assume 4.
+ */
+export const parseVmStat = (text: string, memsize: number): number | null => {
   const pageSize = Number(/^Mach Virtual Memory Statistics: \(page size of (\d{1,6}) bytes\)$/m.exec(text)?.[1]);
   if (!(Number.isSafeInteger(pageSize) && pageSize >= 1024 && pageSize <= 65_536)) return null;
+  if (!(Number.isSafeInteger(memsize) && memsize > 0)) return null;
   const pages = (label: string): number | null => {
     const match = new RegExp(`^${label}:[ ]+(\\d{1,16})\\.$`, 'm').exec(text);
     return match ? Number(match[1]) : null;
   };
-  const anonymous = pages('Anonymous pages');
-  const purgeable = pages('Pages purgeable') ?? 0;
-  const wired = pages('Pages wired down');
-  const compressed = pages('Pages occupied by compressor');
-  if (anonymous === null || wired === null || compressed === null) return null;
-  return (Math.max(0, anonymous - purgeable) + wired + compressed) * pageSize;
+  const free = pages('Pages free');
+  const speculative = pages('Pages speculative') ?? 0;
+  const fileBacked = pages('File-backed pages');
+  if (free === null || fileBacked === null) return null;
+  return Math.max(0, memsize - (free + speculative + fileBacked) * pageSize);
 };
 
 /** `sysctl -i vm.swapusage kern.memorystatus_vm_pressure_level hw.memsize`; a missing key leaves its field null. */
@@ -85,7 +100,8 @@ const sampleMac = async (): Promise<void> => {
       run('/usr/sbin/sysctl', ['-i', 'vm.swapusage', 'kern.memorystatus_vm_pressure_level', 'hw.memsize']),
     ]);
     const parsed = parseSysctl(ctl);
-    mac = { ...parsed, totalBytes: parsed.totalBytes ?? os.totalmem(), usedBytes: parseVmStat(vm), at: Date.now() };
+    const totalBytes = parsed.totalBytes ?? os.totalmem();
+    mac = { ...parsed, totalBytes, usedBytes: parseVmStat(vm, totalBytes), at: Date.now() };
   } finally {
     macBusy = false;
   }

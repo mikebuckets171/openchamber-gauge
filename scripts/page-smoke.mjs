@@ -113,7 +113,7 @@ try {
       assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.handoffs), phone ? 0 : 1);
     }
     await pick('Run tool');
-    await status.getByText('running tool', { exact: true }).waitFor();
+    await status.getByText('Running shell · 12s', { exact: true }).waitFor();
     await pick('Finish');
     await status.getByText('Last step 47.8 tok/s', {exact:true}).waitFor();
     await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
