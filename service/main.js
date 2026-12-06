@@ -2416,6 +2416,7 @@ function stepSpeed(step, { now, engineModels = NO_ENGINE_MODELS, engineWaitMs = 
   const tps = tokenWindowRate(tokens, step.endAt - step.startAt - (step.toolMs ?? 0), isLocalStep(step.provider, step.model, engineModels));
   return tps === null ? null : { tps, tokens, source: "tokens" };
 }
+var wantsEngineFigure = (shown, key) => !(shown?.source === "engine" && shown.key === key);
 
 // service/src/collector.js
 var HISTORY_PAGES = 20;
@@ -2524,7 +2525,13 @@ function createCollector(id) {
 function wantsEvent(type) {
   return LIVE_TYPES.has(type);
 }
-var callIdOf = (data) => typeof data.id === "string" ? data.id : "";
+var callIdOf = (data) => {
+  for (const key of ["callID", "id", "toolCallID"]) {
+    if (typeof data[key] === "string" && data[key])
+      return data[key];
+  }
+  return "";
+};
 var TOOL_MAP_MAX = 64;
 var dropOldest = (map) => {
   if (map.size > TOOL_MAP_MAX)
@@ -2545,8 +2552,9 @@ function startTool(collector, data, at) {
 }
 function finishTool(collector, data) {
   const id = callIdOf(data);
-  if (id && collector.runningTools.delete(id)) {
+  if (id) {
     collector.toolNames.delete(id);
+    collector.runningTools.delete(id);
     return;
   }
   const oldest = collector.runningTools.keys().next().value;
@@ -2558,6 +2566,13 @@ function finishTool(collector, data) {
 function clearTools(collector) {
   collector.pendingTools = 0;
   collector.runningTools.clear();
+}
+function sessionGone(collector) {
+  collector.status = "idle";
+  collector.turnActive = false;
+  collector.stream = null;
+  clearTools(collector);
+  collector.compacting = null;
 }
 function noteEngineFigure(collector, stepId, tps) {
   if (!stepId || !(tps > 0))
@@ -4374,10 +4389,7 @@ function createMeter({ base, token, dataDir, graphKey }) {
           if (stopping)
             return;
           if (error.status === 404) {
-            collector.status = "idle";
-            collector.turnActive = false;
-            collector.stream = null;
-            clearTools(collector);
+            sessionGone(collector);
             collector.captureFinishedAt = Date.now();
             collector.capturePendingRecord = false;
           } else
@@ -5839,7 +5851,7 @@ var turnFigures = (now) => {
 var patchLastStep = (sessionId, endedAt, step) => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
-  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.key === timelineKey(step.id))
+  if (!state || !turn || turn.endedAt !== endedAt || !wantsEngineFigure(turn.lastStep, timelineKey(step.id)))
     return;
   const found = findEngineFigure(engineFigures(Date.now(), true), sessionKey(sessionId), step.model, step.startAt, step.endAt);
   if (!found)

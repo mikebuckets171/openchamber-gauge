@@ -32,7 +32,7 @@ import { tokensFromChars } from '../shared/tokens';
 import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
 import { createMeter } from './src/meter.js';
-import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed } from './src/speed.js';
+import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed, wantsEngineFigure } from './src/speed.js';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -2087,9 +2087,9 @@ const turnFigures = (now: number): { average: StepFigure; last: StepFigure; last
 const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; startAt: number; endAt: number; model: string }): void => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
-  // Already shown for this very step: nothing to land. An earlier step's figure
-  // is not this step's, so this step's own figure still takes its place.
-  if (!state || !turn || turn.endedAt !== endedAt || turn.lastStep?.key === timelineKey(step.id)) return;
+  // Only this step's own engine figure, once shown, ends the wait. A token rate
+  // shown for this step, or an earlier step's figure, is replaced by it.
+  if (!state || !turn || turn.endedAt !== endedAt || !wantsEngineFigure(turn.lastStep, timelineKey(step.id))) return;
   const found = findEngineFigure(engineFigures(Date.now(), true), sessionKey(sessionId), step.model, step.startAt, step.endAt);
   if (!found) return;
   noteClaimed(found.id);

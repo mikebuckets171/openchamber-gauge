@@ -7,6 +7,7 @@ import {
   stepSpeed,
   TOKEN_WINDOW_MIN_MS,
   tokenWindowRate,
+  wantsEngineFigure,
 } from './src/speed.js';
 
 const step = (over: Record<string, unknown> = {}) => ({
@@ -88,5 +89,24 @@ describe('the token rate itself', () => {
   test('a rate over the ceiling is a broken window, not a fast model', () => {
     expect(tokenWindowRate(MAX_PLAUSIBLE_TOKENS_PER_SECOND * 2 + 1, 2_000, false)).toBeNull();
     expect(tokenWindowRate(400, 4_000, false)).toBeCloseTo(100, 6);
+  });
+});
+
+describe('a reply\'s shown figure takes its step\'s engine figure when that lands', () => {
+  test('a token rate shown for the step is replaced by the engine\'s figure', () => {
+    // The bug this guards: a token rate shown for the step blocked its own engine figure.
+    expect(wantsEngineFigure({ source: 'tokens', key: 'k1' }, 'k1')).toBe(true);
+  });
+
+  test('an earlier step\'s figure is replaced too', () => {
+    expect(wantsEngineFigure({ source: 'engine', key: 'k0' }, 'k1')).toBe(true);
+  });
+
+  test('this step\'s own engine figure is already shown: nothing to land', () => {
+    expect(wantsEngineFigure({ source: 'engine', key: 'k1' }, 'k1')).toBe(false);
+  });
+
+  test('nothing shown yet: the figure lands', () => {
+    expect(wantsEngineFigure(null, 'k1')).toBe(true);
   });
 });

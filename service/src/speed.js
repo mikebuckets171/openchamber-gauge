@@ -71,3 +71,13 @@ export function stepSpeed(step, { now, engineModels = NO_ENGINE_MODELS, engineWa
   );
   return tps === null ? null : { tps, tokens, source: 'tokens' };
 }
+
+/**
+ * Whether a reply's shown last-step figure still wants this step's engine
+ * figure. Only the engine's own figure for this very step is already shown; a
+ * token rate for the step, or any earlier step's figure, is replaced by it.
+ *
+ * @param {{ source?: string, key?: string } | null | undefined} shown
+ * @param {string} key the step's timeline key
+ */
+export const wantsEngineFigure = (shown, key) => !(shown?.source === 'engine' && shown.key === key);

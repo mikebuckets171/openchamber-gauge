@@ -3,10 +3,10 @@
 import {
   applyEvent,
   applyRecord,
-  clearTools,
   createCollector,
   loadHistory,
   noteEngineFigure,
+  sessionGone,
   snapshot,
   tick,
   tickFinal,
@@ -461,10 +461,7 @@ export function createMeter({base, token, dataDir, graphKey}) {
         } catch (error) {
           if (stopping) return;
           if (error.status === 404) {
-            collector.status = 'idle';
-            collector.turnActive = false;
-            collector.stream = null;
-            clearTools(collector);
+            sessionGone(collector);
             collector.captureFinishedAt = Date.now();
             // The session is gone; a restored pending recording must settle.
             collector.capturePendingRecord = false;

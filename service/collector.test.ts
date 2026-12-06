@@ -2,7 +2,7 @@
 // elapsed time, and a compaction from its start to its end; plus the step rate
 // a collector step carries.
 import { describe, expect, test } from 'bun:test';
-import { applyEvent, applyRecord, createCollector, doingOf, noteEngineFigure, snapshot, wantsEvent } from './src/collector.js';
+import { applyEvent, applyRecord, createCollector, doingOf, noteEngineFigure, sessionGone, snapshot, wantsEvent } from './src/collector.js';
 
 const SESSION = 'ses_test';
 const event = (type: string, created: number, data: Record<string, unknown> = {}) => ({
@@ -89,6 +89,22 @@ describe('a running tool is named and counted from its start', () => {
     expect(c.runningTools.has('second')).toBe(true);
   });
 
+  test('a call named by callID, the shape main.ts reads, gets its name and ends with its result', () => {
+    const c = fresh();
+    applyEvent(c, event('session.tool.input.started', 1_000, { callID: 'call_c', name: 'shell' }));
+    applyEvent(c, event('session.tool.called', 2_000, { callID: 'call_c' }));
+    expect(doingOf(c, 5_000)).toEqual({ kind: 'tool', name: 'shell', ms: 3_000 });
+    applyEvent(c, event('session.tool.success', 6_000, { callID: 'call_c' }));
+    expect(doingOf(c, 7_000)).toBeNull();
+  });
+
+  test('a result for a call this collector never saw start leaves the running call alone', () => {
+    const c = fresh();
+    applyEvent(c, event('session.tool.called', 2_000, { id: 'a' }));
+    applyEvent(c, event('session.tool.success', 3_000, { id: 'missed' }));
+    expect(doingOf(c, 4_000)).toEqual({ kind: 'tool', name: null, ms: 2_000 });
+  });
+
   test('another session\'s tool never shows here', () => {
     const c = fresh();
     applyEvent(c, { type: 'session.tool.called', created: 2_000, data: { sessionID: 'other', id: 'x' } });
@@ -121,6 +137,15 @@ describe('a compaction runs from its started event to its ended one', () => {
     applyEvent(c, event('session.tool.called', 2_000, { id: 'a' }));
     applyEvent(c, event('session.compaction.started', 3_000));
     expect(doingOf(c, 4_000)?.kind).toBe('compaction');
+  });
+
+  test('a session found gone ends its compaction and its tool line', () => {
+    const c = fresh();
+    applyEvent(c, event('session.tool.called', 2_000, { id: 'a' }));
+    applyEvent(c, event('session.compaction.started', 3_000));
+    sessionGone(c);
+    expect(doingOf(c, 60_000)).toBeNull();
+    expect(c.status).toBe('idle');
   });
 
   test('a session record that went idle after the compaction began ends it', () => {

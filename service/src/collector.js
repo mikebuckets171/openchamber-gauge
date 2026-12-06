@@ -154,8 +154,14 @@ export function wantsEvent(type) {
   return LIVE_TYPES.has(type);
 }
 
-// Every tool event names its call with `id`.
-const callIdOf = (data) => (typeof data.id === 'string' ? data.id : '');
+// A tool event names its call with `callID`, `id` or `toolCallID`: the same
+// readings main.ts's `readToolCallID` takes, so the two agree on one call.
+const callIdOf = (data) => {
+  for (const key of ['callID', 'id', 'toolCallID']) {
+    if (typeof data[key] === 'string' && data[key]) return data[key];
+  }
+  return '';
+};
 // A turn runs a handful of calls. A call that never reports its end must not
 // grow these maps for the life of the service.
 const TOOL_MAP_MAX = 64;
@@ -179,8 +185,10 @@ function startTool(collector, data, at) {
 
 function finishTool(collector, data) {
   const id = callIdOf(data);
-  if (id && collector.runningTools.delete(id)) {
+  if (id) {
+    // A result for a call this collector never saw start leaves the running calls alone.
     collector.toolNames.delete(id);
+    collector.runningTools.delete(id);
     return;
   }
   // No id to match: the oldest call still running is the one that ended.
@@ -195,6 +203,15 @@ function finishTool(collector, data) {
 export function clearTools(collector) {
   collector.pendingTools = 0;
   collector.runningTools.clear();
+}
+
+/** A session found gone on reconcile: it is idle, and nothing it ran is still going. */
+export function sessionGone(collector) {
+  collector.status = 'idle';
+  collector.turnActive = false;
+  collector.stream = null;
+  clearTools(collector);
+  collector.compacting = null;
 }
 
 /**
