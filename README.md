@@ -65,7 +65,9 @@ and its span. A local step whose figure never arrives has no speed, rather than
 a number counted from the stream's clock. Any other step is timed from its
 call's start to its end, less the tools it ran, and a span under 150 ms carries
 no rate. A cloud step therefore includes the wait for its first word, and a
-burst of text cannot spike it.
+burst of text cannot spike it. While a local step is still writing, the headline
+shows an estimate from its streamed text, marked as estimated, until the
+engine's figure arrives.
 
 **The prompt reading** comes from the engine's own `return_progress` frames:
 llama.cpp's server puts the prompt's progress on the stream when a request asks

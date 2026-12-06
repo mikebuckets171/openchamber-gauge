@@ -721,9 +721,9 @@ export function applyEvent(collector, event) {
         const model = stream?.model ?? collector.model;
         const provider = stream?.provider ?? collector.provider;
         // A local step's engine figure, when it came before this end, is the rate.
-        const engineTps = collector.engineFigures.get(data.assistantMessageID) ?? null;
+        const engineTps = output > 0 ? (collector.engineFigures.get(data.assistantMessageID) ?? null) : null;
         const rate = engineTps ?? tokenWindowRate(output, ms, isLocalStep(provider, model));
-        const span = engineTps && output > 0 ? Math.round((output / engineTps) * 1000) : ms;
+        const span = engineTps ? Math.round((output / engineTps) * 1000) : ms;
         const step = {
           id: data.assistantMessageID ?? null,
           at: endAt,

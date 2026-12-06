@@ -12,6 +12,8 @@
   figure never arrives has no speed, not a number counted from the stream's
   clock. A cloud step is timed from its call's start to its end, less its tools,
   as the headline already did, so a burst of text no longer spikes its rate.
+  While a local step is still writing, the headline keeps its estimate, marked
+  as estimated, until the engine's figure arrives.
 - The prompt reading counts only the uncached part: the bar starts at 0, and
   the time left is for that work. It was about 40% short when the cache was large.
 - Memory Used is Activity Monitor's figure: installed memory less the free,
