@@ -1,11 +1,16 @@
 # Gauge
 
-Release: **2.1.1**, built on Token Meter v2.1.1, with OpenChamber SDK 2.9.0.
+Release: **2.2.0**, built on Token Meter v2.1.1, with OpenChamber SDK 2.9.0.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
 and time marks; the output graph, replay and step history remain Token Meter's.
 Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
 Billed and list prices are separate; the offline book covers 967 models.
+
+2.2.0: the live speed is the engine's own counter while a local reply streams
+(Splash `/metrics` decode batches, llama.cpp `/slots` `n_decoded`), read only
+while one request is decoding; the character estimate is the fallback. The
+helper finds the engine behind llama-swap through `/running`.
 
 2.1.1: ported Token Meter v2.1.1's number fixes. Live t/s no longer spikes
 8–12× (uncapped calibration across tool input, skipped on unstreamed tool

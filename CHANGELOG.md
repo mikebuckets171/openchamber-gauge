@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+- **The live speed is the engine's own number, not an estimate.** While a local
+  reply streams, Gauge's helper reads the engine's counters — Splash's decode
+  batches in `/metrics`, or llama.cpp's `n_decoded` per slot in `/slots` — and
+  the headline shows that rate. It is read only while exactly one request is
+  decoding, so the number belongs to this reply and not to another chat sharing
+  the engine. When the engine cannot be read, or more than one request is
+  decoding, Gauge falls back to the character estimate as before.
+- The helper finds the engine behind llama-swap through its `/running` list, so
+  a provider pointed at llama-swap still gets the engine's own rate.
+
 ## 2.1.1
 
 Ported from Token Meter v2.1.1, which fixes the live numbers Gauge shows.

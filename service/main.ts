@@ -29,7 +29,7 @@ import { createServiceHost } from '@openchamber/sdk';
 import { modelDisplayName } from '../shared/models';
 import { splitTurn, type TurnSplit } from '../shared/receipt';
 import { tokensFromChars } from '../shared/tokens';
-import { engineFigures, gaugeWire, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
+import { engineFigures, gaugeWire, liveRateFor, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
 import { createMeter } from './src/meter.js';
 import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed, wantsEngineFigure } from './src/speed.js';
@@ -2036,8 +2036,13 @@ const stepFigure = (step: StepRecord, now: number): StepFigure | null => stepSpe
  * model whose steps have come back with engine figures; anything else has no
  * speed until its call ends.
  */
-const openStepEstimate = (step: StepRecord): StepFigure | null => {
+const openStepEstimate = (step: StepRecord, sessionId: string): StepFigure | null => {
   if (!engineModels.has(step.model) || step.firstCharAt === null || step.lastDeltaAt === null) return null;
+  // The engine's own live counter wins while it is fresh: it is the number the
+  // engine reports, not a character estimate. The helper writes it only while
+  // exactly one request is decoding, so it belongs to this reply.
+  const live = liveRateFor([sessionId], step.model, Date.now());
+  if (live) return { tps: live.tps, tokens: live.tokens, source: 'engine' };
   const span = (step.lastDeltaAt - step.firstCharAt) - stepToolWithinMs(step, step.firstCharAt, step.lastDeltaAt);
   if (span < OPEN_ESTIMATE_MIN_MS) return null;
   const tokens = estimateTokens(step.chars);
@@ -2056,7 +2061,7 @@ const headlineFor = (state: SessionState, now: number): StepFigure | null => {
     const step = state.steps.get(state.turnStepOrder[i]);
     if (!step) continue;
     // A step whose reply is over reads its engine's figure while its tools run.
-    const figure = step.endAt === null && !step.engine ? openStepEstimate(step) : stepFigure(step, now);
+    const figure = step.endAt === null && !step.engine ? openStepEstimate(step, state.sessionId) : stepFigure(step, now);
     if (figure) return figure;
   }
   return null;
@@ -3090,6 +3095,17 @@ const stopStream = (): void => {
 
 /** The rate of about the last second, which says whether tokens are arriving now. */
 const computeLive = (now: number): number => {
+  // The engine's own live counter wins while it is fresh: it is what the
+  // engine reports, not a character estimate. The helper writes it only while
+  // exactly one request is decoding, so it belongs to this reply.
+  if (activeSessionId) {
+    const newest = activeSession.turnStepOrder[activeSession.turnStepOrder.length - 1];
+    const step = newest ? activeSession.steps.get(newest) : null;
+    if (step && step.endAt === null) {
+      const live = liveRateFor([activeSessionId], step.model, now);
+      if (live) return live.tps;
+    }
+  }
   const from = now - WINDOW_MS;
   let chars = 0;
   let oldest = now;

@@ -305,6 +305,85 @@ export const engineFigures = (now: number, fresh = false): EngineFigure[] => {
   return engineCache.entries;
 };
 
+/**
+ * The engine's own live rate for a reply that is still writing, read from the
+ * helper's `live` entries. The helper polls the engine's counters only while
+ * exactly one request is decoding, so a fresh entry is this reply's rate.
+ */
+export type LiveReading = {
+  sessionKey: string;
+  modelKey: string | null;
+  tps: number;
+  tokens: number;
+  observedAt: number;
+};
+
+export const readLiveEntries = (dir: string, now: number): LiveReading[] => {
+  const out: LiveReading[] = [];
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((name) => !name.startsWith('.') && name.endsWith('.json')).slice(0, MAX_WRITERS);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    let doc: unknown;
+    try {
+      const file = path.join(dir, name);
+      const info = fs.lstatSync(file);
+      if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
+      doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    const record = doc as { schemaVersion?: unknown; entries?: unknown };
+    if (!record || record.schemaVersion !== 1 || !Array.isArray(record.entries)) continue;
+    for (const raw of record.entries.slice(0, MAX_ENTRIES)) {
+      const e = raw as Record<string, unknown>;
+      if (!e || typeof e.sessionKey !== 'string' || e.kind !== 'live') continue;
+      if (typeof e.expiresAtMs !== 'number' || e.expiresAtMs <= now) continue;
+      if (typeof e.observedAtMs !== 'number' || e.observedAtMs > now + 1_000) continue;
+      const tps = e.tps;
+      const tokens = e.tokens;
+      if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0 || tps > 5_000) continue;
+      if (!Number.isSafeInteger(tokens) || (tokens as number) <= 0) continue;
+      out.push({
+        sessionKey: e.sessionKey,
+        modelKey: typeof e.modelKey === 'string' ? e.modelKey : null,
+        tps,
+        tokens: tokens as number,
+        observedAt: e.observedAtMs,
+      });
+    }
+  }
+  return out;
+};
+
+let liveCache: { at: number; entries: LiveReading[] } | null = null;
+const LIVE_EVERY_MS = 200;
+
+/** The engine's live readings, read at most five times a second. */
+export const liveEntries = (now: number): LiveReading[] => {
+  if (!liveCache || now - liveCache.at >= LIVE_EVERY_MS) {
+    liveCache = { at: now, entries: readLiveEntries(PROGRESS_DIR, now) };
+  }
+  return liveCache.entries;
+};
+
+/** The newest engine rate for one of these sessions and this model, or null. */
+export const liveRateFor = (sessionIds: string[], model: string, now: number): LiveReading | null => {
+  if (sessionIds.length === 0) return null;
+  const keys = new Set(sessionIds.map(sessionKey));
+  const wanted = model && model !== '*' ? modelKey(model) : null;
+  let best: LiveReading | null = null;
+  for (const entry of liveEntries(now)) {
+    if (!keys.has(entry.sessionKey)) continue;
+    if (wanted && entry.modelKey && entry.modelKey !== wanted) continue;
+    if (!best || entry.observedAt > best.observedAt) best = entry;
+  }
+  return best;
+};
+
 let progressCache: { at: number; entries: Array<PromptReading & { sessionKey: string }> } | null = null;
 
 /**

@@ -116,6 +116,7 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
           const metadata = { requestID, sessionKey: key('session', event.sessionID), providerID: target.providerID,
             endpointKey: target.endpointKey, modelKey: key('model', event.model.id), kind: event.kind };
           event.response = observeStream(event.response, { metadata, store, signal: event.request.signal,
+            live: { origin: target.origin, headers: event.request.headers, model: event.model.id },
             onObserver: finish => active.set(requestID, finish), onClose: () => active.delete(requestID) });
         }, ...filter);
         return teardown;

@@ -1,3 +1,5 @@
+import { createLivePoller } from './live.js';
+
 const MAX_FRAME_BYTES = 65_536;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -40,18 +42,21 @@ export function parseTimings(value) {
 // Until the reply starts it reads the prompt's progress. After that it only
 // looks for the engine's closing `timings`, and parses no frame that does not
 // name them.
-export function observeStream(response, { metadata, store, signal, onClose = () => {}, onObserver = () => {} }) {
+export function observeStream(response, { metadata, store, signal, live = null, onClose = () => {}, onObserver = () => {} }) {
   if (!response.body || !response.ok || !response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) return response;
   const reader = response.body.getReader(), decoder = new TextDecoder();
-  let buffer = '', frame = [], frameSize = 0, previous, responseModelKey, ended = false, writing = false;
+  let buffer = '', frame = [], frameSize = 0, previous, responseModelKey, ended = false, writing = false, stopLive = null;
   const finish = () => {
     if (ended) return;
     ended = true; buffer = ''; frame = []; frameSize = 0;
+    stopLive?.(); stopLive = null;
     store.remove(metadata.requestID); signal?.removeEventListener('abort', finish); onClose();
   };
   const startWriting = () => {
     // The prompt is read: its progress goes, and the observer stays for the end.
     writing = true; previous = undefined; store.remove(metadata.requestID);
+    // The engine's own counters replace the character estimate while it writes.
+    if (live) stopLive = createLivePoller({ ...live, store, metadata });
   };
   const closing = body => {
     // Chat completions and Anthropic's messages carry them at the top of the

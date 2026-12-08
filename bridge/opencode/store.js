@@ -66,12 +66,12 @@ export function createStore({ directory = DIRECTORY, now = Date.now, warn = () =
   }, 1000); reaper.unref?.();
   return {
     writerID, file,
-    update(entry) {
+    update(entry, ttlMs = TTL_MS) {
       if (closed) return;
       prune();
       if (!entries.has(entry.requestID) && entries.size >= MAX_ENTRIES) return;
       const at = now();
-      entries.set(entry.requestID, { ...entry, observedAtMs: at, expiresAtMs: at + TTL_MS });
+      entries.set(entry.requestID, { ...entry, observedAtMs: at, expiresAtMs: at + ttlMs });
       schedule();
     },
     remove(requestID) { if (entries.delete(requestID)) schedule(); },

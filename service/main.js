@@ -464,6 +464,77 @@ var engineFigures = (now, fresh = false) => {
   }
   return engineCache.entries;
 };
+var readLiveEntries = (dir, now) => {
+  const out = [];
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((name) => !name.startsWith(".") && name.endsWith(".json")).slice(0, MAX_WRITERS);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    let doc;
+    try {
+      const file = path.join(dir, name);
+      const info = fs.lstatSync(file);
+      if (!info.isFile() || info.size > MAX_FILE_BYTES)
+        continue;
+      doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue;
+    }
+    const record = doc;
+    if (!record || record.schemaVersion !== 1 || !Array.isArray(record.entries))
+      continue;
+    for (const raw of record.entries.slice(0, MAX_ENTRIES)) {
+      const e = raw;
+      if (!e || typeof e.sessionKey !== "string" || e.kind !== "live")
+        continue;
+      if (typeof e.expiresAtMs !== "number" || e.expiresAtMs <= now)
+        continue;
+      if (typeof e.observedAtMs !== "number" || e.observedAtMs > now + 1000)
+        continue;
+      const tps = e.tps;
+      const tokens = e.tokens;
+      if (typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0 || tps > 5000)
+        continue;
+      if (!Number.isSafeInteger(tokens) || tokens <= 0)
+        continue;
+      out.push({
+        sessionKey: e.sessionKey,
+        modelKey: typeof e.modelKey === "string" ? e.modelKey : null,
+        tps,
+        tokens,
+        observedAt: e.observedAtMs
+      });
+    }
+  }
+  return out;
+};
+var liveCache = null;
+var LIVE_EVERY_MS = 200;
+var liveEntries = (now) => {
+  if (!liveCache || now - liveCache.at >= LIVE_EVERY_MS) {
+    liveCache = { at: now, entries: readLiveEntries(PROGRESS_DIR, now) };
+  }
+  return liveCache.entries;
+};
+var liveRateFor = (sessionIds, model, now) => {
+  if (sessionIds.length === 0)
+    return null;
+  const keys = new Set(sessionIds.map(sessionKey));
+  const wanted = model && model !== "*" ? modelKey(model) : null;
+  let best = null;
+  for (const entry of liveEntries(now)) {
+    if (!keys.has(entry.sessionKey))
+      continue;
+    if (wanted && entry.modelKey && entry.modelKey !== wanted)
+      continue;
+    if (!best || entry.observedAt > best.observedAt)
+      best = entry;
+  }
+  return best;
+};
 var progressCache = null;
 var progressEntries = (now) => {
   if (!progressCache || now - progressCache.at >= PROGRESS_EVERY_MS) {
@@ -5869,9 +5940,12 @@ var stepFigure = (step, now) => stepSpeed({
   ...step,
   toolMs: step.endAt === null ? 0 : stepToolWithinMs(step, step.startAt, step.endAt)
 }, { now, engineModels, engineWaitMs: ENGINE_WAIT_MS });
-var openStepEstimate = (step) => {
+var openStepEstimate = (step, sessionId) => {
   if (!engineModels.has(step.model) || step.firstCharAt === null || step.lastDeltaAt === null)
     return null;
+  const live = liveRateFor([sessionId], step.model, Date.now());
+  if (live)
+    return { tps: live.tps, tokens: live.tokens, source: "engine" };
   const span = step.lastDeltaAt - step.firstCharAt - stepToolWithinMs(step, step.firstCharAt, step.lastDeltaAt);
   if (span < OPEN_ESTIMATE_MIN_MS)
     return null;
@@ -5884,7 +5958,7 @@ var headlineFor = (state, now) => {
     const step = state.steps.get(state.turnStepOrder[i]);
     if (!step)
       continue;
-    const figure = step.endAt === null && !step.engine ? openStepEstimate(step) : stepFigure(step, now);
+    const figure = step.endAt === null && !step.engine ? openStepEstimate(step, state.sessionId) : stepFigure(step, now);
     if (figure)
       return figure;
   }
@@ -6755,6 +6829,15 @@ var stopStream = () => {
   connection = "idle";
 };
 var computeLive = (now) => {
+  if (activeSessionId) {
+    const newest = activeSession.turnStepOrder[activeSession.turnStepOrder.length - 1];
+    const step = newest ? activeSession.steps.get(newest) : null;
+    if (step && step.endAt === null) {
+      const live = liveRateFor([activeSessionId], step.model, now);
+      if (live)
+        return live.tps;
+    }
+  }
   const from = now - WINDOW_MS2;
   let chars = 0;
   let oldest = now;

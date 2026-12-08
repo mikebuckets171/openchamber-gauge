@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseVmStat, parseSysctl, readEngineEntries, readProgressEntries, parseJobs, sessionKey } from './gauge';
+import { parseVmStat, parseSysctl, readEngineEntries, readLiveEntries, readProgressEntries, parseJobs, sessionKey } from './gauge';
 
 // A real vm_stat read taken beside Activity Monitor's footer on 2026-12-05
 // (Memory Used 45.36 GB at that moment).
@@ -172,5 +172,30 @@ describe('ComfyUI jobs', () => {
     expect(parseJobs(null)).toBeNull();
     expect(parseJobs({})).toBeNull();
     expect(parseJobs({ jobs: 'no' })).toBeNull();
+  });
+});
+
+describe('live engine readings', () => {
+  const write = (dir: string, name: string, body: unknown): void => {
+    writeFileSync(join(dir, name), typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  };
+
+  test('a fresh live entry is read; an expired or impossible one is skipped', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gauge-live-'));
+    try {
+      const now = Date.now();
+      const entry = (over: Record<string, unknown> = {}) => ({
+        requestID: 'r:live', sessionKey: 'abc', modelKey: 'm', kind: 'live',
+        tps: 46.2, tokens: 120, observedAtMs: now, expiresAtMs: now + 2_000, ...over,
+      });
+      write(dir, 'live.json', { schemaVersion: 1, expiresAtMs: now + 2_000, entries: [entry()] });
+      write(dir, 'expired.json', { schemaVersion: 1, expiresAtMs: now + 2_000, entries: [entry({ expiresAtMs: now - 1 })] });
+      write(dir, 'zero.json', { schemaVersion: 1, expiresAtMs: now + 2_000, entries: [entry({ tps: 0 })] });
+      write(dir, 'huge.json', { schemaVersion: 1, expiresAtMs: now + 2_000, entries: [entry({ tps: 9_000 })] });
+      write(dir, 'future.json', { schemaVersion: 1, expiresAtMs: now + 2_000, entries: [entry({ observedAtMs: now + 5_000 })] });
+      const entries = readLiveEntries(dir, now);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ sessionKey: 'abc', modelKey: 'm', tps: 46.2, tokens: 120 });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
