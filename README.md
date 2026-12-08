@@ -53,8 +53,12 @@ of activity eases once. Reduce Motion shows measured snapshots directly.
 
 ## How it measures
 
-**Live speed** is Token Meter's estimate from streamed output over the last
-three seconds, calibrated against completed steps. It includes generating
+**Live speed** is the local engine's own counter while a reply streams: Splash's
+decode batches in `/metrics`, or llama.cpp's `n_decoded` per slot in `/slots`.
+The helper reads it only while exactly one request is decoding, so the number
+belongs to this reply; when the engine cannot be read, or another request shares
+it, Gauge falls back to Token Meter's estimate from streamed output over the
+last three seconds, calibrated against completed steps. It includes generating
 subagents. Each finished step has its reported token count.
 
 **A step's speed** (the last step, and the rail's step bars) has one rule
