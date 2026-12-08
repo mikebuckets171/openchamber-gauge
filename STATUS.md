@@ -23,6 +23,8 @@ Checks before release: type-check, `bun test service` (88 tests), `npm test`
 
 ## Next
 
+Setup 2026-12-08: `AGENTS.md` added. `.openchamber/project.json` adds actions **Build**, **Type-check** and **Tests** and a `bun install` worktree setup. `bun run test` ends with 1 failure, in the live-line scenario `and a turn that may have ended unseen is not held open` — it was already failing before this setup pass and is untouched by it.
+
 - Check **Status → Gauge** on the physical iPhone during a tool run: the top
   line should read `Running <tool> · <n>s` and count up each second. During a
   compaction it should read `Compacting · <n>s` until the compaction ends.

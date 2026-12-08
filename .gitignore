@@ -4,4 +4,5 @@ node_modules/
 .gauge-state.json
 .gauge-state.json.*.tmp
 # OpenChamber's own working files (screenshots from its browser panel).
-.openchamber/
+.openchamber/*
+!.openchamber/project.json

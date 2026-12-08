@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "setupWorktree": [
+    "bun install"
+  ],
+  "setupWorktreeWait": true,
+  "projectActions": [
+    { "id": "build", "name": "Build", "command": "bun run build", "icon": "build" },
+    { "id": "typecheck", "name": "Type-check", "command": "bun run type-check", "icon": "lint" },
+    { "id": "test", "name": "Tests", "command": "bun run test", "icon": "build" }
+  ],
+  "draftStarters": [
+    { "type": "skill", "name": "grill-me" },
+    { "type": "skill", "name": "handoff" }
+  ]
+}
