@@ -233,3 +233,48 @@ describe('the snapshot without a tool or compaction', () => {
     expect(snapshot(fresh(), 5_000, [fresh()]).doing).toBeNull();
   });
 });
+
+describe('live calibration stays honest', () => {
+  test('a tool whose input never streamed does not inflate the learned ratio', () => {
+    const c = fresh();
+    applyEvent(c, event('session.step.started', 1_000, {
+      assistantMessageID: 'm1',
+      started: 1_000,
+      model: { id: 'gpt', providerID: 'openai' },
+    }));
+    // The call runs, but no input delta or ended event ever arrives: the chars
+    // behind its argument were never counted.
+    applyEvent(c, event('session.tool.called', 2_000, { id: 'call_1' }));
+    applyEvent(c, event('session.step.ended', 9_000, {
+      assistantMessageID: 'm1',
+      tokens: { input: 100, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 0,
+    }));
+    // Calibration is skipped, so the ratio stays at its default instead of
+    // climbing toward 500 tokens over a handful of visible chars.
+    expect(c.charsPerToken).toBeCloseTo(0.28, 5);
+  });
+
+  test('reasoning text is split out of output when the provider reports none', () => {
+    const c = fresh();
+    applyEvent(c, event('session.step.started', 1_000, {
+      assistantMessageID: 'm1',
+      started: 1_000,
+      model: { id: 'qwen4-35b-a3b', providerID: 'basalt' },
+    }));
+    // 400 chars of reasoning and 100 chars of answer streamed.
+    applyEvent(c, event('session.reasoning.delta', 1_100, { assistantMessageID: 'm1', delta: 'r'.repeat(400) }));
+    applyEvent(c, event('session.text.delta', 1_200, { assistantMessageID: 'm1', delta: 'a'.repeat(100) }));
+    // The provider folds the reasoning into output and reports reasoning: 0.
+    applyEvent(c, event('session.step.ended', 9_000, {
+      assistantMessageID: 'm1',
+      tokens: { input: 100, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 0,
+    }));
+    const answer = snapshot(c, 9_500, [c]);
+    // 80 of the 100 output tokens were reasoning; the total is conserved.
+    expect(answer.totals.reasoning).toBe(80);
+    expect(answer.totals.output).toBe(20);
+    expect(answer.totals.output + answer.totals.reasoning).toBe(100);
+  });
+});

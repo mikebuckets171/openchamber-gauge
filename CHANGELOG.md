@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.1
+
+Ported from Token Meter v2.1.1, which fixes the live numbers Gauge shows.
+
+- **Live speed no longer spikes.** The learned characters-per-token ratio stays
+  uncapped across a tool call's input, so a large write call no longer poisons
+  it; calibration is skipped when a tool's input never streamed, and a ratio
+  above one is clamped unless the provider explicitly reported reasoning
+  tokens. This was the 8–12× overshoot on `LIVE` t/s.
+- **The last-step line shows what the turn generated** (output + reasoning),
+  not its whole bill (input + cache + output), which overstated it.
+- **Thinking is split out of output** when a provider such as Basalt
+  (`qwen4-35b-a3b`) reports `reasoning: 0` but streams reasoning text. `Think`
+  now shows it, and `Total out`, `Consumed` and cost stay conserved.
+- A part that streamed before the collector opened mid-step is no longer
+  counted twice when its `.ended` event arrives.
+
 ## 2.1.0
 
 - The top line names what the chat is doing now, with its elapsed time: **Running

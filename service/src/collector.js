@@ -112,6 +112,10 @@ export function createCollector(id) {
     engineFigures: new Map(),
     error: null,
     totals: emptyTotals(),
+    // Reasoning tokens split out of `output` when the provider reports none
+    // (reasoning === 0) but reasoning text streamed. Settled steps accumulate
+    // here; snapshot() splits them back out of output without double-counting.
+    estimatedReasoning: 0,
     totalsFrom: 'history',
     steps: [],
     stepsSeq: 0,
@@ -125,7 +129,10 @@ export function createCollector(id) {
     seriesWide: [],
     chars: [],
     charsPerToken: DEFAULT_CHARS_PER_TOKEN,
-    stream: null, // { started, streamed, messageID, chars, firstOutputAt, startedAt, toolChars, deltaParts }
+    stream: null, // { started, streamed, messageID, chars, firstOutputAt, startedAt, toolChars, toolCharsRaw, reasoningChars, hadTool, deltaParts }
+    // Fallback dedup set for parts that streamed before a collector opened
+    // mid-step (stream is null), so an `.ended` never double-counts a `.delta`.
+    deltaParts: new Set(),
     turnActive: false,
     // When the current or last user turn began, for the last-turn cost. The
     // service fills it from the last user message when it opens mid-turn.
@@ -255,51 +262,80 @@ function partKey(type, data) {
 
 function addChars(collector, type, data, at) {
   const delta = type.endsWith('.delta');
-  const n = delta
-    ? typeof data.delta === 'string'
-      ? data.delta.length
-      : 0
-    : typeof data.text === 'string'
-      ? data.text.length
-      : 0;
+  // `session.tool.input.ended` may carry the whole argument in `data.input`
+  // (a string or an object) instead of `data.text`; measure whichever arrived.
+  let n;
+  if (delta) {
+    n = typeof data.delta === 'string' ? data.delta.length : 0;
+  } else if (type === 'session.tool.input.ended') {
+    if (typeof data.text === 'string') n = data.text.length;
+    else if (typeof data.input === 'string') n = data.input.length;
+    else if (data.input !== undefined && data.input !== null) n = JSON.stringify(data.input).length;
+    else n = 0;
+  } else {
+    n = typeof data.text === 'string' ? data.text.length : 0;
+  }
   if (!n) return;
   // A part that streamed its deltas already counted them; its ended event then
   // repeats the whole text (measured: 215 delta chars, 215 ended chars). Add
-  // only parts that arrive whole, as some providers send them.
-  if (collector.stream) {
-    collector.stream.deltaParts ??= new Set();
-    const key = partKey(type, data);
-    if (!delta && collector.stream.deltaParts.has(key)) return;
-    if (delta) collector.stream.deltaParts.add(key);
+  // only parts that arrive whole, as some providers send them. When the
+  // collector opened mid-step there is no stream yet, so fall back to a
+  // collector-level set and never double-count a `.delta` behind its `.ended`.
+  const parts = collector.stream ? (collector.stream.deltaParts ??= new Set()) : (collector.deltaParts ??= new Set());
+  const key = partKey(type, data);
+  if (!delta && parts.has(key)) return;
+  if (delta) parts.add(key);
+  // Reasoning characters are counted on their own so a step whose provider
+  // reports no reasoning_tokens can still split them out of `output` later.
+  if (
+    collector.stream &&
+    (type === 'session.reasoning.delta' || type === 'session.reasoning.ended') &&
+    (!data.assistantMessageID || !collector.stream.messageID || collector.stream.messageID === data.assistantMessageID)
+  ) {
+    collector.stream.reasoningChars += n;
   }
   const isTool = type === 'session.tool.input.delta' || type === 'session.tool.input.ended';
   if (isTool) {
     if (!collector.stream) return;
-    const key = typeof data.id === 'string' ? data.id : 'tool';
-    const used = collector.stream.toolChars.get(key) ?? 0;
+    // The rolling window stays capped per tool call, but the calibration total
+    // must not be: a 10k-char write call is ~2500 output tokens, and capping the
+    // counted chars to 200 poisoned `calibrate()` into a huge ratio.
+    collector.stream.toolCharsRaw += n;
+    const toolKey = typeof data.id === 'string' ? data.id : 'tool';
+    const used = collector.stream.toolChars.get(toolKey) ?? 0;
     const capped = Math.min(n, Math.max(0, TOOL_CHARS_MAX - used));
-    if (!capped) return;
-    collector.stream.toolChars.set(key, used + capped);
-    addWindowChars(collector, data, capped, at);
+    collector.stream.toolChars.set(toolKey, used + capped);
+    // Even a fully-capped call (capped === 0) still feeds the uncapped
+    // calibration total, but adds no zero-char bucket to the window.
+    addWindowChars(collector, data, capped, at, n);
     return;
   }
   addWindowChars(collector, data, n, at);
 }
 
-function addWindowChars(collector, data, n, at) {
-  if (collector.stream && typeof data.assistantMessageID === 'string') {
-    if (!collector.stream.messageID) collector.stream.messageID = data.assistantMessageID;
-    if (collector.stream.messageID === data.assistantMessageID) {
-      collector.stream.chars += n;
+function addWindowChars(collector, data, windowN, at, rawN = windowN) {
+  // `stream.chars` is the calibration total and stays uncapped; the rolling
+  // `chars` window is the rate source and stays capped (windowN). A part that
+  // arrived with no message id still belongs to the open stream.
+  if (collector.stream) {
+    if (typeof data.assistantMessageID === 'string' && !collector.stream.messageID) {
+      collector.stream.messageID = data.assistantMessageID;
+    }
+    if (!data.assistantMessageID || !collector.stream.messageID || collector.stream.messageID === data.assistantMessageID) {
+      collector.stream.chars += rawN;
     }
   }
-  // The window scan breaks at the first old bucket, so the array has to stay
-  // sorted even if a re-delivered event carries an earlier timestamp.
-  const previous = collector.chars[collector.chars.length - 1];
-  const t = previous && previous.t > at ? previous.t : at;
-  collector.chars.push({ t, n });
-  const floor = t - LIVE_WINDOW_MS * 2;
-  while (collector.chars.length && collector.chars[0].t < floor) collector.chars.shift();
+  // A zero-width entry would add nothing to the rate; skip the push but keep the
+  // uncapped calibration total above.
+  if (windowN > 0) {
+    // The window scan breaks at the first old bucket, so the array has to stay
+    // sorted even if a re-delivered event carries an earlier timestamp.
+    const previous = collector.chars[collector.chars.length - 1];
+    const t = previous && previous.t > at ? previous.t : at;
+    collector.chars.push({ t, n: windowN });
+    const floor = t - LIVE_WINDOW_MS * 2;
+    while (collector.chars.length && collector.chars[0].t < floor) collector.chars.shift();
+  }
 }
 
 function noteFirstOutput(collector, type, at) {
@@ -338,14 +374,16 @@ function sameShape(tokens) {
   };
 }
 
-function calibrate(collector, chars, tokens) {
+function calibrate(collector, chars, tokens, allowOverOne = false) {
   if (!chars || !tokens) return;
   // tokens per character, so chars/s × this = tokens/s.
-  // Above 1 is real: a provider can encrypt reasoning, so its stream carries
-  // many tokens for each visible character.
+  // Above 1 is real only when the provider explicitly reported hidden or
+  // encrypted reasoning tokens: its stream then carries many tokens for each
+  // visible character. Without that report a ratio above 1 means the counted
+  // chars are missing (a capped tool call, a message with no body), so clamp it.
   const ratio = tokens / chars;
   if (!Number.isFinite(ratio) || ratio <= 0) return;
-  const clamped = Math.min(6, Math.max(0.02, ratio));
+  const clamped = Math.min(allowOverOne ? 6 : 1, Math.max(0.02, ratio));
   collector.charsPerToken = collector.charsPerToken * 0.7 + clamped * 0.3;
 }
 
@@ -458,7 +496,7 @@ function partSpan(message) {
   return start && end && end > start ? { start, end } : null;
 }
 
-function stepFromMessage(message) {
+function stepFromMessage(message, estReasoning = 0) {
   const tokens = message?.tokens;
   const created = message?.time?.created;
   const streamed = message?.time?.streamed;
@@ -486,6 +524,10 @@ function stepFromMessage(message) {
     // includes the time after the stop, so it cannot say anything about speed.
     aborted: Boolean(message.error),
     measured: true,
+    // Reasoning tokens split out of `output` when the provider reported none.
+    // Internal only: snapshot()'s wire rows never carry it (the page test pins
+    // the exact wire keys).
+    estReasoning,
   };
 }
 
@@ -532,8 +574,15 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
 
     const totals = emptyTotals();
     const steps = [];
-    let chars = 0;
-    let tokens = 0;
+    // Calibration reads only messages that actually streamed a body: one with
+    // tokens but no part would add output tokens over zero chars and inflate the
+    // ratio. `hasReportedReasoning` decides whether calibrate may go above one
+    // token per visible character (an explicit reasoning report is the only
+    // honest reason for that).
+    let calibChars = 0;
+    let calibTokens = 0;
+    let hasReportedReasoning = false;
+    let histEstReasoning = 0;
     for (const message of messages) {
       if (message?.type !== 'assistant' || !message.tokens) continue;
       const shape = sameShape(message.tokens);
@@ -544,10 +593,22 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
       totals.cacheWrite += shape.cacheWrite;
       totals.cost += typeof message.cost === 'number' ? message.cost : 0;
       totals.steps += 1;
-      const step = stepFromMessage(message);
+      const split = messageCharsSplit(message);
+      // A provider that reports reasoning: 0 still folds the reasoning tokens
+      // into output; split them back out by the share of the message body that
+      // was reasoning, so Total out and Consumed stay conserved.
+      let estReasoning = 0;
+      if (shape.reasoning === 0 && shape.output > 0 && split.reasoning > 0 && split.total > 0) {
+        estReasoning = Math.min(shape.output, Math.round(shape.output * (split.reasoning / split.total)));
+      }
+      histEstReasoning += estReasoning;
+      const step = stepFromMessage(message, estReasoning);
       if (step) steps.push(step);
-      chars += textChars(message);
-      tokens += shape.output + shape.reasoning;
+      if (split.total > 0) {
+        calibChars += split.total;
+        calibTokens += shape.output + shape.reasoning;
+        if (shape.reasoning > 0) hasReportedReasoning = true;
+      }
     }
     collector.knownSteps = Math.max(collector.knownSteps, totals.steps);
     if (!stepsOnly) {
@@ -565,8 +626,12 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
     // satellite and for the watched session alike: a first read during a turn
     // must not erase the bar it just drew.
     const seen = new Set(steps.map((step) => step.id));
+    let unseenEst = 0;
     for (const step of collector.steps) {
-      if (step.id && !seen.has(step.id)) steps.push(step);
+      if (step.id && !seen.has(step.id)) {
+        steps.push(step);
+        unseenEst += step.estReasoning ?? 0;
+      }
     }
     steps.sort((a, b) => a.at - b.at);
     collector.steps = steps.slice(-MAX_STEPS);
@@ -575,7 +640,11 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
     collector.stepsSeq += 1;
     collector.lastStep = collector.steps.at(-1) ?? null;
     collector.lastTtftMs = [...collector.steps].reverse().find((step) => step.ttftMs > 0)?.ttftMs ?? null;
-    if (tokens > 0 && chars > 0) calibrate(collector, chars, tokens);
+    // Keep the larger estimate: history and the live steps each carry their own,
+    // and neither may erase or double-count the other (a stepsOnly subagent has
+    // exact record totals but still needs the split its steps carry).
+    collector.estimatedReasoning = Math.max(collector.estimatedReasoning, histEstReasoning + unseenEst);
+    if (calibTokens > 0 && calibChars > 0) calibrate(collector, calibChars, calibTokens, hasReportedReasoning);
     collector.historyPartial = !complete;
     collector.historyCut = cutByDeadline;
     collector.historyAt = Date.now();
@@ -595,15 +664,32 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
   return run;
 }
 
-function textChars(message) {
-  if (!Array.isArray(message.content)) return 0;
-  let sum = 0;
+/**
+ * How many characters a message's parts carry, split into the reasoning part
+ * and the whole. A reasoning part's text is generated output the provider may
+ * not report as `reasoning_tokens`; splitting it lets a step estimate how much
+ * of `output` was really thinking without double-counting it. One walk, so the
+ * total and the reasoning share the same part logic.
+ */
+function messageCharsSplit(message) {
+  let total = 0;
+  let reasoning = 0;
+  if (!Array.isArray(message?.content)) return { total, reasoning };
   for (const part of message.content) {
-    if (typeof part?.text === 'string') sum += part.text.length;
-    else if (typeof part?.content === 'string') sum += part.content.length;
-    else if (part?.state?.input !== undefined) sum += JSON.stringify(part.state.input).length;
+    if (part?.type === 'reasoning') {
+      const len =
+        typeof part.text === 'string' ? part.text.length : typeof part.content === 'string' ? part.content.length : 0;
+      reasoning += len;
+      total += len;
+    } else if (typeof part?.text === 'string') total += part.text.length;
+    else if (typeof part?.content === 'string') total += part.content.length;
+    else if (part?.state?.input !== undefined) total += JSON.stringify(part.state.input).length;
   }
-  return sum;
+  return { total, reasoning };
+}
+
+function textChars(message) {
+  return messageCharsSplit(message).total;
 }
 
 export function applyEvent(collector, event) {
@@ -632,6 +718,10 @@ export function applyEvent(collector, event) {
     case 'session.tool.called':
       collector.pendingTools += 1;
       collector.status = 'tool';
+      // A tool that ran without streaming any input still generated its
+      // argument as output tokens; remember it so the step end does not
+      // calibrate against chars that were never counted.
+      if (collector.stream) collector.stream.hadTool = true;
       startTool(collector, data, at);
       return;
     case 'session.compaction.started':
@@ -695,6 +785,10 @@ export function applyEvent(collector, event) {
         chars: 0,
         firstOutputAt: null,
         toolChars: new Map(),
+        toolCharsRaw: 0,
+        reasoningChars: 0,
+        hadTool: false,
+        deltaParts: new Set(),
       };
       collector.ttftMs = null;
       collector.status = 'streaming';
@@ -710,6 +804,25 @@ export function applyEvent(collector, event) {
       const stream = collector.stream;
       if (tokens) {
         const output = tokens.output + tokens.reasoning;
+        // A provider that reports reasoning: 0 folds the reasoning tokens into
+        // output while reasoning text streamed. Estimate the split so the step
+        // can show it without Total out or Consumed counting it twice. The
+        // estimate is stored on the step (never on the wire) and summed into
+        // estimatedReasoning; snapshot() does the actual split.
+        let estReasoning = 0;
+        if (tokens.reasoning === 0 && tokens.output > 0 && stream?.reasoningChars > 0) {
+          if (stream.hadTool && stream.toolCharsRaw === 0) {
+            // The tool's argument was never streamed, so the only chars we saw
+            // are the reasoning's: price them at the learned rate.
+            estReasoning = Math.min(tokens.output, Math.round(stream.reasoningChars * collector.charsPerToken));
+          } else if (stream.chars > 0) {
+            // Share the step's output by the reasoning's share of the chars it
+            // streamed.
+            estReasoning = Math.min(tokens.output, Math.round(tokens.output * (stream.reasoningChars / stream.chars)));
+          } else {
+            estReasoning = Math.min(tokens.output, Math.round(stream.reasoningChars * collector.charsPerToken));
+          }
+        }
         // From the first streamed token to the end of the stream: the wait for
         // the first token and any tool run stay out of the rate.
         // The call's own start to the end of its stream, as the headline times a
@@ -741,6 +854,7 @@ export function applyEvent(collector, event) {
           ttftMs: stream?.firstOutputAt && stream?.started ? Math.max(0, stream.firstOutputAt - stream.started) : null,
           aborted: data.error?.type === 'aborted',
           measured: true,
+          estReasoning,
         };
         const known = step.id && collector.steps.some((item) => item.id === step.id);
         if (!known) {
@@ -762,8 +876,14 @@ export function applyEvent(collector, event) {
           } else {
             collector.totals = { ...collector.totals, steps: collector.totals.steps + 1 };
           }
+          collector.estimatedReasoning += estReasoning;
         }
-        if (stream?.chars) calibrate(collector, stream.chars, output);
+        // Calibrate only on chars that were really counted: a step whose tool
+        // input never streamed is missing output tokens, and a capped tool call
+        // would otherwise drive the ratio through the roof.
+        if (stream?.chars > 0 && !(stream.hadTool && stream.toolCharsRaw === 0)) {
+          calibrate(collector, stream.chars, output, tokens.reasoning > 0);
+        }
         collector.lastStep = step;
         if (step.ttftMs > 0) collector.lastTtftMs = step.ttftMs;
       }
@@ -964,8 +1084,19 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
   const totals = emptyTotals();
   for (const member of members) {
     totals.input += member.totals.input;
-    totals.output += member.totals.output;
-    totals.reasoning += member.totals.reasoning;
+    // A member whose provider reported reasoning tokens keeps them as they are.
+    // One that reported none folded them into `output`; split the estimate back
+    // out so Total out and Consumed stay conserved and nothing is counted twice.
+    // A still-streaming member shows its live reasoning at once.
+    if (member.totals.reasoning > 0) {
+      totals.output += member.totals.output;
+      totals.reasoning += member.totals.reasoning;
+    } else {
+      const est = Math.min(member.totals.output, member.estimatedReasoning ?? 0);
+      const liveEst = member.stream?.reasoningChars > 0 ? Math.round(member.stream.reasoningChars * member.charsPerToken) : 0;
+      totals.output += Math.max(0, member.totals.output - est);
+      totals.reasoning += est + liveEst;
+    }
     totals.cacheRead += member.totals.cacheRead;
     totals.cacheWrite += member.totals.cacheWrite;
     totals.cost += member.totals.cost;

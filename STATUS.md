@@ -1,18 +1,19 @@
 # Gauge
 
-Release: **2.1.0**, built on Token Meter v2.1.0 (`4732904`), with OpenChamber SDK 2.9.0.
+Release: **2.1.1**, built on Token Meter v2.1.1, with OpenChamber SDK 2.9.0.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
 and time marks; the output graph, replay and step history remain Token Meter's.
 Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
 Billed and list prices are separate; the offline book covers 967 models.
 
-2.1.0: the top line names the tool running now, with its elapsed time, and a
-compaction from its start to its end. A local engine's step shows only the
-engine's own tok/s. The prompt bar and time left count only the uncached work.
-Memory Used is Activity Monitor's figure.
+2.1.1: ported Token Meter v2.1.1's number fixes. Live t/s no longer spikes
+8–12× (uncapped calibration across tool input, skipped on unstreamed tool
+calls, ratio clamped above 1 unless reasoning was reported). The last-step line
+shows generated tokens, not the whole bill. Thinking is split out of output when
+a provider reports `reasoning: 0` but streams reasoning text.
 
-Checks before release: type-check, `bun test service` (79 tests), `npm test`
+Checks before release: type-check, `bun test service` (88 tests), `npm test`
 (all suites, including both pages at 900 px and 320 px).
 
 ## Next

@@ -723,6 +723,10 @@ type StepRecord = {
   reasoning: number;
   firstCharAt: number | null;
   chars: number;
+  /** Characters of streamed tool-call input, counted apart from text. */
+  toolChars: number;
+  /** Whether a tool call ran in this step; with no streamed input it hides chars. */
+  hadTool: boolean;
   /** Arrival of the latest counted delta; open steps freeze their span here. */
   lastDeltaAt: number | null;
   /** Whether any reasoning delta was counted; see `generationStart`. */
@@ -1772,6 +1776,8 @@ const stepFor = (messageID: string, now: number): StepRecord => {
       reasoning: 0,
       firstCharAt: null,
       chars: 0,
+      toolChars: 0,
+      hadTool: false,
       lastDeltaAt: null,
       sawReasoning: false,
       toolSpans: [],
@@ -2254,6 +2260,7 @@ const recordChars = (messageID: string, partID: string, kind: Sample['kind'], ch
   if (messageID) {
     const step = stepFor(messageID, now);
     step.chars += chars;
+    if (kind === 'tool') step.toolChars += chars;
     step.lastDeltaAt = now;
     if (step.firstCharAt === null) step.firstCharAt = now;
     if (kind === 'reasoning') step.sawReasoning = true;
@@ -2344,8 +2351,12 @@ const toolPartID = (messageID: string, callID: string): string => `${messageID}:
 const settleStep = (messageID: string, output: number, reasoning: number, now: number): void => {
   const generated = output + reasoning;
   if (!messageID || generated <= 0) return;
-  calibrate(currentModel, messageChars.get(messageID) ?? 0, generated);
   const step = stepFor(messageID, now);
+  // A tool whose input never streamed is missing output tokens from the counted
+  // chars; calibrating on them would inflate the ratio and the live rate.
+  if (!(step.hadTool && step.toolChars === 0)) {
+    calibrate(currentModel, messageChars.get(messageID) ?? 0, generated);
+  }
   step.output = output;
   step.reasoning = reasoning;
   step.settled = true;
@@ -2580,6 +2591,7 @@ const dispatchEvent = (event: RawEvent, now: number): void => {
       const target = mid ? stepFor(mid, now) : (latestOpenStepId() ? steps.get(latestOpenStepId()!) ?? null : null);
       pendingToolStep.set(`tool:${id}`, target ? target.id : '');
       if (target) {
+        target.hadTool = true;
         target.toolOpen += 1;
         if (target.toolSince === null) target.toolSince = now;
       }

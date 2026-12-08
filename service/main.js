@@ -2496,6 +2496,7 @@ function createCollector(id) {
     engineFigures: new Map,
     error: null,
     totals: emptyTotals(),
+    estimatedReasoning: 0,
     totalsFrom: "history",
     steps: [],
     stepsSeq: 0,
@@ -2506,6 +2507,7 @@ function createCollector(id) {
     chars: [],
     charsPerToken: DEFAULT_CHARS_PER_TOKEN,
     stream: null,
+    deltaParts: new Set,
     turnActive: false,
     turnStartedAt: 0,
     turnStartTriedAt: 0,
@@ -2604,46 +2606,63 @@ function partKey(type, data) {
 }
 function addChars(collector, type, data, at) {
   const delta = type.endsWith(".delta");
-  const n = delta ? typeof data.delta === "string" ? data.delta.length : 0 : typeof data.text === "string" ? data.text.length : 0;
+  let n;
+  if (delta) {
+    n = typeof data.delta === "string" ? data.delta.length : 0;
+  } else if (type === "session.tool.input.ended") {
+    if (typeof data.text === "string")
+      n = data.text.length;
+    else if (typeof data.input === "string")
+      n = data.input.length;
+    else if (data.input !== undefined && data.input !== null)
+      n = JSON.stringify(data.input).length;
+    else
+      n = 0;
+  } else {
+    n = typeof data.text === "string" ? data.text.length : 0;
+  }
   if (!n)
     return;
-  if (collector.stream) {
-    collector.stream.deltaParts ??= new Set;
-    const key = partKey(type, data);
-    if (!delta && collector.stream.deltaParts.has(key))
-      return;
-    if (delta)
-      collector.stream.deltaParts.add(key);
+  const parts = collector.stream ? collector.stream.deltaParts ??= new Set : collector.deltaParts ??= new Set;
+  const key = partKey(type, data);
+  if (!delta && parts.has(key))
+    return;
+  if (delta)
+    parts.add(key);
+  if (collector.stream && (type === "session.reasoning.delta" || type === "session.reasoning.ended") && (!data.assistantMessageID || !collector.stream.messageID || collector.stream.messageID === data.assistantMessageID)) {
+    collector.stream.reasoningChars += n;
   }
   const isTool = type === "session.tool.input.delta" || type === "session.tool.input.ended";
   if (isTool) {
     if (!collector.stream)
       return;
-    const key = typeof data.id === "string" ? data.id : "tool";
-    const used = collector.stream.toolChars.get(key) ?? 0;
+    collector.stream.toolCharsRaw += n;
+    const toolKey = typeof data.id === "string" ? data.id : "tool";
+    const used = collector.stream.toolChars.get(toolKey) ?? 0;
     const capped = Math.min(n, Math.max(0, TOOL_CHARS_MAX - used));
-    if (!capped)
-      return;
-    collector.stream.toolChars.set(key, used + capped);
-    addWindowChars(collector, data, capped, at);
+    collector.stream.toolChars.set(toolKey, used + capped);
+    addWindowChars(collector, data, capped, at, n);
     return;
   }
   addWindowChars(collector, data, n, at);
 }
-function addWindowChars(collector, data, n, at) {
-  if (collector.stream && typeof data.assistantMessageID === "string") {
-    if (!collector.stream.messageID)
+function addWindowChars(collector, data, windowN, at, rawN = windowN) {
+  if (collector.stream) {
+    if (typeof data.assistantMessageID === "string" && !collector.stream.messageID) {
       collector.stream.messageID = data.assistantMessageID;
-    if (collector.stream.messageID === data.assistantMessageID) {
-      collector.stream.chars += n;
+    }
+    if (!data.assistantMessageID || !collector.stream.messageID || collector.stream.messageID === data.assistantMessageID) {
+      collector.stream.chars += rawN;
     }
   }
-  const previous = collector.chars[collector.chars.length - 1];
-  const t = previous && previous.t > at ? previous.t : at;
-  collector.chars.push({ t, n });
-  const floor = t - LIVE_WINDOW_MS * 2;
-  while (collector.chars.length && collector.chars[0].t < floor)
-    collector.chars.shift();
+  if (windowN > 0) {
+    const previous = collector.chars[collector.chars.length - 1];
+    const t = previous && previous.t > at ? previous.t : at;
+    collector.chars.push({ t, n: windowN });
+    const floor = t - LIVE_WINDOW_MS * 2;
+    while (collector.chars.length && collector.chars[0].t < floor)
+      collector.chars.shift();
+  }
 }
 function noteFirstOutput(collector, type, at) {
   if (!collector.stream)
@@ -2676,13 +2695,13 @@ function sameShape(tokens) {
     cacheWrite: tokens?.cache?.write ?? 0
   };
 }
-function calibrate(collector, chars, tokens) {
+function calibrate(collector, chars, tokens, allowOverOne = false) {
   if (!chars || !tokens)
     return;
   const ratio = tokens / chars;
   if (!Number.isFinite(ratio) || ratio <= 0)
     return;
-  const clamped = Math.min(6, Math.max(0.02, ratio));
+  const clamped = Math.min(allowOverOne ? 6 : 1, Math.max(0.02, ratio));
   collector.charsPerToken = collector.charsPerToken * 0.7 + clamped * 0.3;
 }
 function raisedTotals(current, shape, cost = null, steps = null) {
@@ -2764,7 +2783,7 @@ function partSpan(message) {
     end = message.time.streamed;
   return start && end && end > start ? { start, end } : null;
 }
-function stepFromMessage(message) {
+function stepFromMessage(message, estReasoning = 0) {
   const tokens = message?.tokens;
   const created = message?.time?.created;
   const streamed = message?.time?.streamed;
@@ -2790,7 +2809,8 @@ function stepFromMessage(message) {
     tps: rate === null ? null : Math.round(rate * 10) / 10,
     ttftMs: span ? Math.max(0, span.start - created) : null,
     aborted: Boolean(message.error),
-    measured: true
+    measured: true,
+    estReasoning
   };
 }
 async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false } = {}) {
@@ -2825,8 +2845,10 @@ async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false 
     messages.sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0));
     const totals = emptyTotals();
     const steps = [];
-    let chars = 0;
-    let tokens = 0;
+    let calibChars = 0;
+    let calibTokens = 0;
+    let hasReportedReasoning = false;
+    let histEstReasoning = 0;
     for (const message of messages) {
       if (message?.type !== "assistant" || !message.tokens)
         continue;
@@ -2838,11 +2860,21 @@ async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false 
       totals.cacheWrite += shape.cacheWrite;
       totals.cost += typeof message.cost === "number" ? message.cost : 0;
       totals.steps += 1;
-      const step = stepFromMessage(message);
+      const split = messageCharsSplit(message);
+      let estReasoning = 0;
+      if (shape.reasoning === 0 && shape.output > 0 && split.reasoning > 0 && split.total > 0) {
+        estReasoning = Math.min(shape.output, Math.round(shape.output * (split.reasoning / split.total)));
+      }
+      histEstReasoning += estReasoning;
+      const step = stepFromMessage(message, estReasoning);
       if (step)
         steps.push(step);
-      chars += textChars(message);
-      tokens += shape.output + shape.reasoning;
+      if (split.total > 0) {
+        calibChars += split.total;
+        calibTokens += shape.output + shape.reasoning;
+        if (shape.reasoning > 0)
+          hasReportedReasoning = true;
+      }
     }
     collector.knownSteps = Math.max(collector.knownSteps, totals.steps);
     if (!stepsOnly) {
@@ -2852,9 +2884,12 @@ async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false 
         collector.totalsFrom = "history";
     }
     const seen = new Set(steps.map((step) => step.id));
+    let unseenEst = 0;
     for (const step of collector.steps) {
-      if (step.id && !seen.has(step.id))
+      if (step.id && !seen.has(step.id)) {
         steps.push(step);
+        unseenEst += step.estReasoning ?? 0;
+      }
     }
     steps.sort((a, b) => a.at - b.at);
     collector.steps = steps.slice(-MAX_STEPS);
@@ -2863,8 +2898,9 @@ async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false 
     collector.stepsSeq += 1;
     collector.lastStep = collector.steps.at(-1) ?? null;
     collector.lastTtftMs = [...collector.steps].reverse().find((step) => step.ttftMs > 0)?.ttftMs ?? null;
-    if (tokens > 0 && chars > 0)
-      calibrate(collector, chars, tokens);
+    collector.estimatedReasoning = Math.max(collector.estimatedReasoning, histEstReasoning + unseenEst);
+    if (calibTokens > 0 && calibChars > 0)
+      calibrate(collector, calibChars, calibTokens, hasReportedReasoning);
     collector.historyPartial = !complete;
     collector.historyCut = cutByDeadline;
     collector.historyAt = Date.now();
@@ -2881,19 +2917,24 @@ async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly = false 
   collector.loading = run;
   return run;
 }
-function textChars(message) {
-  if (!Array.isArray(message.content))
-    return 0;
-  let sum = 0;
+function messageCharsSplit(message) {
+  let total = 0;
+  let reasoning = 0;
+  if (!Array.isArray(message?.content))
+    return { total, reasoning };
   for (const part of message.content) {
-    if (typeof part?.text === "string")
-      sum += part.text.length;
+    if (part?.type === "reasoning") {
+      const len = typeof part.text === "string" ? part.text.length : typeof part.content === "string" ? part.content.length : 0;
+      reasoning += len;
+      total += len;
+    } else if (typeof part?.text === "string")
+      total += part.text.length;
     else if (typeof part?.content === "string")
-      sum += part.content.length;
+      total += part.content.length;
     else if (part?.state?.input !== undefined)
-      sum += JSON.stringify(part.state.input).length;
+      total += JSON.stringify(part.state.input).length;
   }
-  return sum;
+  return { total, reasoning };
 }
 function applyEvent(collector, event) {
   const type = event?.type;
@@ -2920,6 +2961,8 @@ function applyEvent(collector, event) {
     case "session.tool.called":
       collector.pendingTools += 1;
       collector.status = "tool";
+      if (collector.stream)
+        collector.stream.hadTool = true;
       startTool(collector, data, at);
       return;
     case "session.compaction.started":
@@ -2982,7 +3025,11 @@ function applyEvent(collector, event) {
         messageID: data.assistantMessageID ?? null,
         chars: 0,
         firstOutputAt: null,
-        toolChars: new Map
+        toolChars: new Map,
+        toolCharsRaw: 0,
+        reasoningChars: 0,
+        hadTool: false,
+        deltaParts: new Set
       };
       collector.ttftMs = null;
       collector.status = "streaming";
@@ -2998,6 +3045,16 @@ function applyEvent(collector, event) {
       const stream = collector.stream;
       if (tokens) {
         const output = tokens.output + tokens.reasoning;
+        let estReasoning = 0;
+        if (tokens.reasoning === 0 && tokens.output > 0 && stream?.reasoningChars > 0) {
+          if (stream.hadTool && stream.toolCharsRaw === 0) {
+            estReasoning = Math.min(tokens.output, Math.round(stream.reasoningChars * collector.charsPerToken));
+          } else if (stream.chars > 0) {
+            estReasoning = Math.min(tokens.output, Math.round(tokens.output * (stream.reasoningChars / stream.chars)));
+          } else {
+            estReasoning = Math.min(tokens.output, Math.round(stream.reasoningChars * collector.charsPerToken));
+          }
+        }
         const startedAt = stream?.started ?? stream?.firstOutputAt ?? at;
         const endAt = stream?.streamedAt ?? at;
         const ms = Math.max(0, endAt - startedAt);
@@ -3020,7 +3077,8 @@ function applyEvent(collector, event) {
           tps: rate === null ? null : Math.round(rate * 10) / 10,
           ttftMs: stream?.firstOutputAt && stream?.started ? Math.max(0, stream.firstOutputAt - stream.started) : null,
           aborted: data.error?.type === "aborted",
-          measured: true
+          measured: true,
+          estReasoning
         };
         const known = step.id && collector.steps.some((item) => item.id === step.id);
         if (!known) {
@@ -3039,9 +3097,11 @@ function applyEvent(collector, event) {
           } else {
             collector.totals = { ...collector.totals, steps: collector.totals.steps + 1 };
           }
+          collector.estimatedReasoning += estReasoning;
         }
-        if (stream?.chars)
-          calibrate(collector, stream.chars, output);
+        if (stream?.chars > 0 && !(stream.hadTool && stream.toolCharsRaw === 0)) {
+          calibrate(collector, stream.chars, output, tokens.reasoning > 0);
+        }
         collector.lastStep = step;
         if (step.ttftMs > 0)
           collector.lastTtftMs = step.ttftMs;
@@ -3204,8 +3264,15 @@ function snapshot(collector, now = Date.now(), tree = [collector], priceBook = n
   const totals = emptyTotals();
   for (const member of members) {
     totals.input += member.totals.input;
-    totals.output += member.totals.output;
-    totals.reasoning += member.totals.reasoning;
+    if (member.totals.reasoning > 0) {
+      totals.output += member.totals.output;
+      totals.reasoning += member.totals.reasoning;
+    } else {
+      const est = Math.min(member.totals.output, member.estimatedReasoning ?? 0);
+      const liveEst = member.stream?.reasoningChars > 0 ? Math.round(member.stream.reasoningChars * member.charsPerToken) : 0;
+      totals.output += Math.max(0, member.totals.output - est);
+      totals.reasoning += est + liveEst;
+    }
     totals.cacheRead += member.totals.cacheRead;
     totals.cacheWrite += member.totals.cacheWrite;
     totals.cost += member.totals.cost;
@@ -5633,6 +5700,8 @@ var stepFor = (messageID, now) => {
       reasoning: 0,
       firstCharAt: null,
       chars: 0,
+      toolChars: 0,
+      hadTool: false,
       lastDeltaAt: null,
       sawReasoning: false,
       toolSpans: [],
@@ -5984,6 +6053,8 @@ var recordChars = (messageID, partID, kind, chars, now) => {
   if (messageID) {
     const step = stepFor(messageID, now);
     step.chars += chars;
+    if (kind === "tool")
+      step.toolChars += chars;
     step.lastDeltaAt = now;
     if (step.firstCharAt === null)
       step.firstCharAt = now;
@@ -6031,8 +6102,10 @@ var settleStep = (messageID, output, reasoning, now) => {
   const generated = output + reasoning;
   if (!messageID || generated <= 0)
     return;
-  calibrate2(currentModel, messageChars.get(messageID) ?? 0, generated);
   const step = stepFor(messageID, now);
+  if (!(step.hadTool && step.toolChars === 0)) {
+    calibrate2(currentModel, messageChars.get(messageID) ?? 0, generated);
+  }
   step.output = output;
   step.reasoning = reasoning;
   step.settled = true;
@@ -6233,6 +6306,7 @@ var dispatchEvent = (event, now) => {
       const target = mid ? stepFor(mid, now) : latestOpenStepId() ? steps2.get(latestOpenStepId()) ?? null : null;
       pendingToolStep.set(`tool:${id}`, target ? target.id : "");
       if (target) {
+        target.hadTool = true;
         target.toolOpen += 1;
         if (target.toolSince === null)
           target.toolSince = now;
