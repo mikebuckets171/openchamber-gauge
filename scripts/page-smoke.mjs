@@ -134,7 +134,9 @@ try {
     await status.getByText('Last step 47.8 tok/s', {exact:true}).waitFor();
     await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
     for (const view of [status, rail]) {
-      await view.locator('.value.stale').filter({hasText:/^0$/}).waitFor();
+      // The landed turn's digits freeze at its final average, muted, until the
+      // next turn starts; only the dial animates down.
+      await view.locator('.value.stale').filter({hasText:/^45\.9$/}).waitFor();
     }
     // The landed turn stamps its receipt in under the trace.
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
@@ -195,7 +197,8 @@ try {
       await route.fulfill({json:state});
     });
     await status.getByText('too short to rate', {exact:true}).waitFor();
-    assert.equal(await status.locator('.value').innerText(), '0');
+    // The frozen turn average stays; the nulled engine figure is not inherited.
+    assert.equal(await status.locator('.value').innerText(), '45.9');
     connected = false;
     await status.getByText('reconnecting', {exact:true}).waitFor();
     assert.equal(await status.locator('.value').innerText(), '—');
