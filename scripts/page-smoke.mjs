@@ -41,16 +41,26 @@ try {
     for (const view of [status, rail]) {
       await view.getByText(/reading prompt 62%/).first().waitFor();
       assert.equal(await view.locator('.value').innerText(), '0');
-      assert.equal(await view.locator('.cap').innerText(), 'now');
       assert.equal(await view.locator('.hero').getAttribute('aria-expanded'), 'false');
-      assert.equal(await view.locator('.band').getAttribute('data-view'), 'progress');
-      assert.equal(await view.locator('.rule .fill').evaluate(el => el.style.width), '62%');
-      assert.equal(await view.locator('.dot').first().evaluate(el => getComputedStyle(el).animationName), 'none');
+      // The Instrument face: a 92×54 dial, a 60px hero, and the window's trace
+      // beside it — the strip's, never the rail's (its Output history draws one).
+      assert.deepEqual(await view.locator('canvas.dial').evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return [Math.round(box.width), Math.round(box.height)];
+      }), [92, 54]);
+      assert.equal(await view.locator('.hero').evaluate(el => getComputedStyle(el).minHeight), phone ? '64px' : '60px');
+      assert.equal(await view.locator('.sparkrow').isVisible(), view === status);
+      if (view === status) assert.equal(await view.locator('.win').innerText(), '30s');
       assert.equal(await view.locator('body').evaluate(el => el.ownerDocument.URL), 'about:srcdoc');
       assert.equal(await view.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
       assert.equal(await fact(view, 'reply').getByRole('button').count(), 0);
       const size = await view.locator('.value').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
-      assert.ok(view === status ? Math.round(size) === 20 : size > 24);
+      assert.ok(view === status ? Math.round(size) === 30 : size > 24);
+      if (view === status) {
+        // The strip's totals grid keeps its values at 14 px (§2).
+        assert.equal(await view.locator('.totals-grid .cell-value').first()
+          .evaluate(el => getComputedStyle(el).fontSize), '14px');
+      }
       assert.equal(await view.locator('.hero').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       assert.equal(await view.locator('body').evaluate(() => window.gaugeMotionProbe.handoffs), 0);
       const grid = view.getByRole('group', { name: 'Session totals' });
@@ -85,22 +95,28 @@ try {
     if (phone) {
       assert.ok((await status.locator('.hero').boundingBox()).height >= 44);
       assert.ok((await fact(status, 'memory').locator('button').boundingBox()).height >= 44);
-      assert.equal(await status.locator('.rule .fill').evaluate(el => getComputedStyle(el).transitionDuration), '0s');
+      // Reduce Motion: nothing eases, the digits land in their final colour.
+      assert.equal(await status.locator('.value').evaluate(el => getComputedStyle(el).transitionDuration), '0s');
     } else {
-      assert.equal(await fact(status, 'memory').locator('button').evaluate(el => getComputedStyle(el).transitionDelay.split(',')[0]), '0.08s');
+      // The rows enter one after another, sixty milliseconds apart.
+      assert.equal(await status.locator('[data-fact="memory"]').evaluate(el => getComputedStyle(el).animationDelay), '0.12s');
     }
     await pick('Write');
-    await status.locator('.band[data-view="curve"] button:enabled').waitFor();
+    await status.locator('.sparkrow:not([disabled])').waitFor();
     // Each frame polls on its own cadence.
     await rail.locator('.status-label').filter({hasText:'generating'}).waitFor();
-    assert.equal(await rail.locator('.band').getAttribute('data-view'), 'none');
+    assert.equal(await rail.locator('.sparkrow').isVisible(), false);
     await statusFrame.waitForFunction(() => Number(document.querySelector('#root').shadowRoot.querySelector('.value').textContent) > 10);
     assert.ok(Math.abs((await status.locator('.value').boundingBox()).x - origin.x) < 1);
     const clock = status.locator('.sparkrow');
     const clockBounds = await clock.boundingBox();
     assert.ok(Math.abs(clockBounds.width - (await status.locator('.hero').boundingBox()).width) < 1);
-    assert.ok((await status.locator('.spark-line').getAttribute('d')).includes('C'));
-    assert.ok((await status.locator('.prompt-marks').getAttribute('d')).includes('H'));
+    // The trace is drawn, not laid out: its canvas carries ink.
+    assert.ok(await status.locator('canvas.trace').evaluate(el => {
+      const data = el.getContext('2d').getImageData(0, 0, el.width, el.height).data;
+      for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
+      return false;
+    }));
     for (const label of ['5m', '1h', '30s']) {
       await clock.click();
       assert.equal(await clock.innerText(), label);
@@ -118,16 +134,19 @@ try {
     await status.getByText('Last step 47.8 tok/s', {exact:true}).waitFor();
     await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
     for (const view of [status, rail]) {
-      assert.equal(await view.locator('.cap').innerText(), 'now');
       await view.locator('.value.stale').filter({hasText:/^0$/}).waitFor();
     }
+    // The landed turn stamps its receipt in under the trace.
+    assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
+      'Took 48s · 45.9 tok/s avg · 1331 tokens');
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
     for (const frame of frames) {
       assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.receipts), phone ? 0 : 1);
     }
     await rail.locator('.live > summary').click();
-    await rail.locator('.band[data-view="curve"] button:enabled').waitFor();
+    // Folding the rail's Output history gives the strip face its trace back.
+    await rail.locator('.sparkrow:not([disabled])').waitFor();
     const foldedAt = await railFrame.evaluate(() => window.gaugeMotionProbe.readings);
     await railFrame.waitForFunction(n => window.gaugeMotionProbe.readings > n, foldedAt);
     assert.equal(await rail.locator('.live').evaluate(el => el.open), false);
@@ -153,12 +172,15 @@ try {
     await pick('Replay');
     await rail.locator('.axis-to').getByText('ended').waitFor();
     await status.locator('.win').filter({hasText:'ended'}).waitFor();
-    const chart = rail.locator('[data-role="live-line"]'), spark = status.locator('.spark-line');
-    const before = [await chart.getAttribute('d'), await spark.getAttribute('d')];
-    assert.ok(before.every(d => d?.includes('C')));
+    const chart = rail.locator('[data-role="live-line"]');
+    const sparkShot = () => statusFrame.evaluate(() => document.querySelector('#root').shadowRoot.querySelector('canvas.trace').toDataURL());
+    const beforeChart = await chart.getAttribute('d');
+    assert.ok(beforeChart?.includes('C'));
+    const beforeSpark = await sparkShot();
     const end = await railFrame.evaluate(() => window.gaugeMotionProbe.readings);
     await railFrame.waitForFunction(r => window.gaugeMotionProbe.readings >= r + 2, end);
-    assert.deepEqual([await chart.getAttribute('d'), await spark.getAttribute('d')], before);
+    assert.equal(await chart.getAttribute('d'), beforeChart);
+    assert.equal(await sparkShot(), beforeSpark);
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
     await page.route('**/sample?**', async route => {
@@ -184,6 +206,7 @@ try {
     await status.getByText('Open a chat to read its usage.').waitFor();
     assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'false');
     assert.equal(await status.locator('.totals-grid').isVisible(), false);
+    assert.equal(await status.locator('.receipt').isVisible(), false);
     assert.equal(await rail.locator('details[open]').count(), 0);
     await page.unroute('**/sample?**');
     await selectSession({id:'ses_another', model:'splash/test'});

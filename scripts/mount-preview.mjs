@@ -76,7 +76,7 @@ export function example(phase, now = Date.now(), phaseAt = now) {
     lastTurn: {
       split: { totalMs: 48_000, readMs: 5400, waitMs: 3600, writeMs: 29_000, toolMs: 10_000 },
       endedAt: root.turnActive ? ended - 65_000 : ended,
-      askMs: 0, tokensPerSecond: 45.9, source: 'tokens', ttftMs: 420,
+      askMs: 0, tokensPerSecond: 45.9, tokens: 1331, source: 'tokens', ttftMs: 420,
       lastStep: { source: 'engine', tps: root.turnActive ? 43.6 : 47.8 },
     },
     mac: { usedBytes: 39.6 * 2 ** 30, totalBytes: 48 * 2 ** 30, swapUsedBytes: 2 ** 29, pressure: phase === 'render' ? 'warning' : 'normal' },
