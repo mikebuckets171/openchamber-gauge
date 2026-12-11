@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { discoverSplash, parseServeRecord, parseSplashStatus, pickSplash, splitModelName } from './gauge';
+import { discoverSplash, parseServeLock, parseServeRecord, parseSplashStatus, pickSplash, splitModelName } from './gauge';
 
 describe('the runtime record', () => {
   test('names the port and the process that serves it', () => {
@@ -26,6 +26,21 @@ describe('the runtime record', () => {
     expect(parseServeRecord('serve-18301.json', { phase: 'ready', pid: '12608' })).toBeNull();
     expect(parseServeRecord('serve-18301.json', { phase: 'ready', pid: 12.5 })).toBeNull();
     expect(parseServeRecord('serve-99999.json', { phase: 'ready', pid: 12608 })).toBeNull();
+  });
+});
+
+describe('the launcher lock', () => {
+  test('names the model and the process that serves it', () => {
+    expect(parseServeLock('serve-53952.lock', { pid: 59264, port: 53952, model: 'omlx/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0f7b92d5:split' }))
+      .toEqual({ port: 53952, pid: 59264, model: 'omlx/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0f7b92d5:split' });
+  });
+
+  test('a lock that does not match its own port, or has no model, is ignored', () => {
+    expect(parseServeLock('serve-53952.lock', { pid: 59264, port: 53953, model: 'omlx/m:split' })).toBeNull();
+    expect(parseServeLock('serve-53952.lock', { pid: 59264, port: 53952, model: '' })).toBeNull();
+    expect(parseServeLock('serve-53952.lock', { pid: 59264, port: 53952, model: 42 })).toBeNull();
+    expect(parseServeLock('serve-53952.lock', { pid: 0, port: 53952, model: 'omlx/m:split' })).toBeNull();
+    expect(parseServeLock('serve-53952.json', { pid: 59264, port: 53952, model: 'omlx/m:split' })).toBeNull();
   });
 });
 
@@ -81,6 +96,11 @@ describe('the name to show', () => {
   test('a quantization that is not a plain name is dropped', () => {
     expect(splitModelName('org/model:not a quant')).toEqual({ name: 'model', quant: null });
   });
+
+  test('oMLX\'s launcher hash and split variant are not part of the name', () => {
+    expect(splitModelName('omlx/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0f7b92d5:split'))
+      .toEqual({ name: 'Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS', quant: null });
+  });
 });
 
 describe('finding the loaded server', () => {
@@ -130,6 +150,39 @@ describe('finding the loaded server', () => {
 
   test('no runtime folder means no model', async () => {
     expect(await discoverSplash(path.join(folder(), 'missing'), async () => null)).toEqual([]);
+  });
+
+  test('the newest record is read even behind more than sixteen stale ones', async () => {
+    const dir = folder();
+    const old = new Date(Date.now() - 86_400_000);
+    for (let index = 0; index < 20; index += 1) {
+      const name = `serve-${20000 + index}.json`;
+      write(dir, name, { phase: 'ready', pid: 999999 });
+      fs.utimesSync(path.join(dir, name), old, old);
+    }
+    write(dir, 'serve-19005.json', { phase: 'ready', pid: alive });
+    const found = await discoverSplash(dir, async (port) => (port === 19005 ? ({
+      pid: alive, port, model: 'org/model:IQ3_XXS', startedAt: 5, serving: false,
+    }) : null));
+    expect(found).toHaveLength(1);
+    expect(found[0].port).toBe(19005);
+  });
+
+  test('an oMLX engine that answers 401 is read from its launcher lock', async () => {
+    const dir = folder();
+    write(dir, 'serve-19006.json', { phase: 'ready', pid: alive });
+    write(dir, 'serve-19006.lock', { pid: alive, port: 19006, model: 'omlx/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0f7b92d5:split' });
+    const found = await discoverSplash(dir, async () => null);
+    expect(found).toHaveLength(1);
+    expect(found[0].model).toBe('omlx/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0f7b92d5:split');
+    expect(found[0].pid).toBe(alive);
+  });
+
+  test('a direct Splash lock is not used when its status says nothing is loaded', async () => {
+    const dir = folder();
+    write(dir, 'serve-19007.json', { phase: 'ready', pid: alive });
+    write(dir, 'serve-19007.lock', { pid: alive, port: 19007, model: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS' });
+    expect(await discoverSplash(dir, async () => null)).toEqual([]);
   });
 });
 

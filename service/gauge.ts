@@ -606,6 +606,9 @@ const pollComfy = async (now: number): Promise<void> => {
  */
 export type ServeRecord = { port: number; pid: number };
 
+/** The launcher's lock beside a record: the model it serves, and the process. */
+export type ServeLock = { port: number; pid: number; model: string };
+
 export type SplashStatus = {
   pid: number;
   port: number;
@@ -647,6 +650,27 @@ export const parseServeRecord = (file: string, body: unknown): ServeRecord | nul
   return { port, pid: pid as number };
 };
 
+/**
+ * The launcher's lock beside a record: the model it serves, and the process.
+ *
+ * oMLX starts each Splash engine with a private key it does not publish, so the
+ * engine's own `/status` answers 401. The lock is written by the launcher and
+ * names the model without a credential.
+ */
+export const parseServeLock = (file: string, body: unknown): ServeLock | null => {
+  const name = /^serve-(\d{1,5})\.lock$/.exec(file);
+  if (!name) return null;
+  const port = Number(name[1]);
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null;
+  const record = body as { pid?: unknown; port?: unknown; model?: unknown } | null;
+  if (!record || record.port !== port) return null;
+  const pid = record.pid;
+  if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return null;
+  const model = record.model;
+  if (typeof model !== 'string' || !model.trim()) return null;
+  return { port, pid: pid as number, model: model.trim() };
+};
+
 /** A Splash status body: the model it has loaded, or null when it has none. */
 export const parseSplashStatus = (body: unknown): SplashStatus | null => {
   const doc = body as Record<string, unknown> | null;
@@ -681,10 +705,15 @@ export const parseSplashStatus = (body: unknown): SplashStatus | null => {
 export const splitModelName = (model: string): { name: string; quant: string | null } => {
   const trimmed = model.trim();
   const colon = trimmed.lastIndexOf(':');
-  const quant = colon > 0 ? trimmed.slice(colon + 1) : '';
+  const variant = colon > 0 ? trimmed.slice(colon + 1) : '';
   const base = (colon > 0 ? trimmed.slice(0, colon) : trimmed).replace(/-GGUF$/i, '');
   const slash = base.indexOf('/');
-  const name = slash > 0 && !base.slice(slash + 1).includes('/') ? base.slice(slash + 1) : base;
+  let name = slash > 0 && !base.slice(slash + 1).includes('/') ? base.slice(slash + 1) : base;
+  // oMLX names its engine's model `omlx/<id>-<cache hash>:split`: the hash and
+  // the `split` variant are the launcher's, not the model's name or quantization.
+  const omlx = trimmed.startsWith('omlx/');
+  if (omlx) name = name.replace(/-[0-9a-f]{8}$/i, '');
+  const quant = omlx && variant === 'split' ? '' : variant;
   return { name, quant: /^[A-Za-z0-9_.-]{1,32}$/.test(quant) ? quant : null };
 };
 
@@ -695,6 +724,15 @@ const readJsonFile = (file: string): unknown => {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return null;
+  }
+};
+
+/** When a runtime file was last written: the newest record is the live server. */
+const recordTime = (dir: string, name: string): number => {
+  try {
+    return Math.round(fs.statSync(path.join(dir, name)).mtimeMs);
+  } catch {
+    return 0;
   }
 };
 
@@ -732,9 +770,15 @@ export const discoverSplash = async (
 ): Promise<SplashStatus[]> => {
   let names: string[];
   try {
+    // A record outlives its server, and the folder keeps every one ever written.
+    // The live server is the newest, so read the newest records first: a fixed
+    // slice of directory order can miss it behind a pile of stale ones.
     names = fs.readdirSync(dir)
       .filter((name) => name.startsWith('serve-') && name.endsWith('.json'))
-      .slice(0, 16);
+      .map((name) => ({ name, at: recordTime(dir, name) }))
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 16)
+      .map((entry) => entry.name);
   } catch {
     return [];
   }
@@ -744,10 +788,20 @@ export const discoverSplash = async (
     if (!record) continue;
     if (!processAlive(record.pid)) continue;
     const status = await read(record.port);
-    if (!status) continue;
-    // The port may have been taken by something else since the record was written.
-    if (status.pid !== record.pid || status.port !== record.port) continue;
-    found.push(status);
+    if (status) {
+      // The port may have been taken by something else since the record was written.
+      if (status.pid !== record.pid || status.port !== record.port) continue;
+      found.push(status);
+      continue;
+    }
+    // oMLX starts its engine with a private key, so a keyless /status answers
+    // 401. Its launcher's lock still names the model, and the record's pid is
+    // the process that serves it. A direct Splash lock is not used here: its
+    // /status answers, and a released model must not be reported as loaded.
+    const lockName = `serve-${record.port}.lock`;
+    const lock = parseServeLock(lockName, readJsonFile(path.join(dir, lockName)));
+    if (!lock || lock.pid !== record.pid || !lock.model.startsWith('omlx/')) continue;
+    found.push({ pid: record.pid, port: record.port, model: lock.model, startedAt: recordTime(dir, lockName), serving: false });
   }
   return found;
 };

@@ -48,14 +48,16 @@ spring, the chase, the landing crest or the step and counter animations.
 - OpenCode 2.0.25 or newer for the prompt reading; other versions keep the rest
 - Node.js 22 or newer
 - a local llama.cpp engine for the prompt reading: llama.cpp's own server,
-  llama-swap in front of one, or Splash in front of either
+  llama-swap in front of one, Splash in front of either, or oMLX in front of
+  Splash
 - macOS for the memory row; ComfyUI (any of 127.0.0.1:18188, :8188 or :8000) for
   the render row
 
 ## How it measures
 
 **Live speed** is the local engine's own counter while a reply streams: Splash's
-decode batches in `/metrics`, or llama.cpp's `n_decoded` per slot in `/slots`.
+decode batches in `/metrics`, llama.cpp's `n_decoded` per slot in `/slots`, or
+oMLX's pool totals in `/api/status`.
 The helper reads it only while exactly one request is decoding, so the number
 belongs to this reply; when the engine cannot be read, or another request shares
 it, Gauge falls back to Token Meter's estimate from streamed output over the
