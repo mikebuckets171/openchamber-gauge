@@ -31,6 +31,19 @@ at 320–1120 px; the manifest and generated bundles are checked before release.
 
 ## Next
 
+- Prompt reading on a shared engine is fixed in the source: the helper matches
+  oMLX's own `request_id` (from `X-oMLX-Request-ID` on the reply's response)
+  instead of counting the rows on its card, so the progress rows, the live rate
+  and the receipt's reading slice arrive while other chats are in flight, and a
+  row belonging to another chat is never written under this chat's key. An
+  engine's own reading time for a finished prompt (`prompt_eval_duration` /
+  `prompt_ms`) now feeds the receipt, which is the only figure available for a
+  prompt read faster than one poll interval. OpenChamber still runs the installed
+  build: the new one lands when the extension is pulled and its service restarts.
+- `gauge.reading` (`since`, `newTokens`, `share`) is on the feed for every
+  engine, null share when the engine reports no progress. The rail, dial and
+  status card do not draw it yet.
+
 - Qualify Instrument in OpenChamber. On the physical iPhone, check Status
   during a tool run and a compaction, the Gauge tab in the workspace drawer,
   and Gauge from the sessions list’s **More** menu. Browser checks do not

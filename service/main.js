@@ -351,6 +351,10 @@ var readProgressEntries = (dir, now) => {
         continue;
       if (e.kind !== "primary" && e.kind !== "compaction")
         continue;
+      if (typeof e.requestID !== "string" || e.requestID.length === 0 || e.requestID.length > 128)
+        continue;
+      if (e.requestID.endsWith(":done") || e.requestID.endsWith(":live"))
+        continue;
       if (!count(e.total) || e.total === 0 || !count(e.cache) || !count(e.processed))
         continue;
       if (e.cache > e.processed || e.processed > e.total)
@@ -363,6 +367,7 @@ var readProgressEntries = (dir, now) => {
       out.push({
         sessionKey: e.sessionKey,
         kind: e.kind,
+        requestID: e.requestID,
         total: e.total,
         cache: e.cache,
         processed: e.processed,
@@ -374,28 +379,49 @@ var readProgressEntries = (dir, now) => {
   return out;
 };
 var reads = new Map;
-var READS_CAP = 64;
+var READS_CAP = 256;
+var READS_TTL_MS = 10 * 60000;
+var readKey = (entry) => `${entry.sessionKey}:${entry.kind}:${entry.requestID}`;
+var pruneReads = (now) => {
+  for (const [key, record] of reads)
+    if (now - record.at > READS_TTL_MS)
+      reads.delete(key);
+  while (reads.size > READS_CAP) {
+    const oldest = reads.keys().next();
+    if (oldest.done)
+      break;
+    reads.delete(oldest.value);
+  }
+};
+var unreadMs = (record) => Math.max(0, (record.engineMs ?? record.ms) - record.taken);
 var noteRead = (entry) => {
-  const key = `${entry.sessionKey}:${entry.kind}`;
+  const key = readKey(entry);
   const record = reads.get(key);
   if (!record) {
-    if (reads.size >= READS_CAP)
-      reads.delete(reads.keys().next().value);
-    reads.set(key, { doneMs: 0, curMs: entry.timeMs, skipMs: 0, processed: entry.processed, total: entry.total, at: entry.observedAt });
+    reads.set(key, { ms: entry.timeMs, engineMs: null, taken: 0, at: entry.observedAt });
+    pruneReads(entry.observedAt);
     return;
   }
-  if (entry.observedAt <= record.at)
+  if (entry.timeMs > record.ms)
+    record.ms = entry.timeMs;
+  if (entry.observedAt > record.at)
+    record.at = entry.observedAt;
+  pruneReads(entry.observedAt);
+};
+var noteEnginePrefill = (entry) => {
+  if (!Number.isFinite(entry.prefillMs) || entry.prefillMs < 0)
     return;
-  if (entry.total !== record.total || entry.processed < record.processed || entry.timeMs < record.curMs) {
-    record.doneMs += Math.max(0, record.curMs - record.skipMs);
-    record.skipMs = 0;
-    record.curMs = entry.timeMs;
-  } else {
-    record.curMs = Math.max(record.curMs, entry.timeMs);
+  const key = readKey(entry);
+  const record = reads.get(key);
+  if (record) {
+    record.engineMs = Math.max(record.engineMs ?? 0, entry.prefillMs);
+    return;
   }
-  record.processed = entry.processed;
-  record.total = entry.total;
-  record.at = entry.observedAt;
+  if (reads.size >= READS_CAP)
+    pruneReads(Date.now());
+  if (reads.size >= READS_CAP)
+    return;
+  reads.set(key, { ms: 0, engineMs: entry.prefillMs, taken: 0, at: Date.now() });
 };
 var takeReadMs = (sessionIds) => {
   let sum = 0;
@@ -404,9 +430,11 @@ var takeReadMs = (sessionIds) => {
     for (const [key, record] of reads) {
       if (!key.startsWith(prefix))
         continue;
-      sum += record.doneMs + Math.max(0, record.curMs - record.skipMs);
-      record.doneMs = 0;
-      record.skipMs = record.curMs;
+      const ms = unreadMs(record);
+      if (ms <= 0)
+        continue;
+      sum += ms;
+      record.taken += ms;
     }
   }
   return sum;
@@ -450,8 +478,22 @@ var readEngineEntries = (dir, now) => {
         continue;
       if (typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0 || tps > 5000)
         continue;
-      const modelKey = typeof e.modelKey === "string" ? e.modelKey : null;
-      out.push({ id: e.requestID, sessionKey: e.sessionKey, modelKey, tokens, tps, endedAt: e.endedAtMs });
+      const hash = typeof e.modelKey === "string" ? e.modelKey : null;
+      const prefillMs = typeof done.prefillMs === "number" && Number.isFinite(done.prefillMs) && done.prefillMs >= 0 ? Math.round(done.prefillMs) : null;
+      const promptTokens = count(done.promptTokens) && done.promptTokens > 0 ? done.promptTokens : null;
+      const cached = count(done.cached) ? done.cached : null;
+      out.push({
+        id: e.requestID,
+        requestID: e.requestID.replace(/:done$/, ""),
+        sessionKey: e.sessionKey,
+        modelKey: hash,
+        tokens,
+        tps,
+        prefillMs,
+        promptTokens,
+        cached,
+        endedAt: e.endedAtMs
+      });
     }
   }
   return out;
@@ -4710,6 +4752,46 @@ function createMeter({ base, token, dataDir, graphKey }) {
   };
 }
 
+// service/src/reading.js
+var READING_MAX_MS = 10 * 60000;
+var READING_PROGRESS_FRESH_MS = 5000;
+var time = (value) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+function readingWindow(input) {
+  const now = time(input?.now);
+  if (now === null)
+    return null;
+  const step = input.step ?? null;
+  if (input.toolActive === true || input.waiting === true)
+    return null;
+  if (step && step.firstCharAt !== null && step.endAt === null)
+    return null;
+  const open = step !== null && step.endAt === null;
+  if (input.busy !== true && !open)
+    return null;
+  const anchors = [];
+  const progress = input.progress ?? null;
+  if (progress && Number.isFinite(progress.timeMs) && Number.isFinite(progress.observedAt)) {
+    const engineStart = progress.observedAt - progress.timeMs;
+    if (engineStart > 0)
+      anchors.push(engineStart);
+  }
+  const known = [input.toolEndedAt, input.stepEndedAt, input.lastCharAt, step?.startAt, input.turnExecAt, input.turnStartedAt];
+  for (const value of known) {
+    const at = time(value);
+    if (at !== null)
+      anchors.push(at);
+  }
+  if (anchors.length === 0)
+    return null;
+  const since = Math.min(Math.max(...anchors), now);
+  const fresh = progress !== null && Number.isFinite(progress.observedAt) && progress.observedAt <= now + 1000 && now - progress.observedAt <= READING_PROGRESS_FRESH_MS;
+  const share = fresh && Number.isFinite(progress.total) && progress.total > 0 && Number.isFinite(progress.processed) ? Math.min(1, Math.max(0, progress.processed / progress.total)) : null;
+  const newTokens = fresh && Number.isFinite(progress.total) && progress.total > 0 ? Math.max(0, progress.total - (Number.isFinite(progress.cache) ? progress.cache : 0)) : null;
+  if (now - since > READING_MAX_MS)
+    return null;
+  return { since, newTokens, share };
+}
+
 // service/main.ts
 var OPENCODE_URL = (process.env.OPENCHAMBER_OPENCODE_URL ?? "").replace(/\/+$/, "");
 var opencodeHeaders = (accept) => ({
@@ -5626,7 +5708,7 @@ var PREFILL_MAX_MS = 3000;
 var recordPrefillEntry = (state, entry) => {
   const track = state.prefills.get(entry.kind);
   if (!track || entry.processed < track.processed || entry.timeMs < track.timeMs || entry.total !== track.total) {
-    state.prefills.set(entry.kind, { total: entry.total, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+    state.prefills.set(entry.kind, { total: entry.total, cache: entry.cache, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
     return;
   }
   if (entry.observedAt > track.at) {
@@ -5642,6 +5724,7 @@ var recordPrefillEntry = (state, entry) => {
       }
     }
     track.processed = entry.processed;
+    track.cache = entry.cache;
     track.timeMs = entry.timeMs;
     track.at = entry.observedAt;
   }
@@ -5967,6 +6050,9 @@ var claimEngineFigures = (now, fresh = false) => {
     noteClaimed(found.id);
     step.engine = { tps: found.tps, tokens: found.tokens };
     noteEngineModel(step.model);
+    if (found.prefillMs !== null) {
+      noteEnginePrefill({ sessionKey: key, kind: "primary", requestID: found.requestID, prefillMs: found.prefillMs });
+    }
     meter.setEngineFigure(claimedFor, id, found.tps);
     schedulePersist();
   }
@@ -7079,6 +7165,35 @@ var chatModelReading = () => {
     return null;
   return { id, name: modelDisplayName(id) };
 };
+var currentReading = (now) => {
+  const newest = steps2.get(turnStepOrder[turnStepOrder.length - 1] ?? "");
+  let stepEndedAt = null;
+  for (let i = turnStepOrder.length - 1;i >= 0; i -= 1) {
+    const ended = steps2.get(turnStepOrder[i])?.endAt;
+    if (ended !== null && ended !== undefined) {
+      stepEndedAt = ended;
+      break;
+    }
+  }
+  let progress = null;
+  for (const track of activeSession.prefills.values()) {
+    if (!progress || track.at > progress.observedAt) {
+      progress = { total: track.total, cache: track.cache, processed: track.processed, timeMs: track.timeMs, observedAt: track.at };
+    }
+  }
+  return readingWindow({
+    now,
+    busy,
+    toolActive: toolActive(),
+    waiting: waitingKind() !== null,
+    step: newest ?? null,
+    lastCharAt: turnLastCharAt,
+    stepEndedAt,
+    turnExecAt,
+    turnStartedAt,
+    progress
+  });
+};
 var rateBody = (requested, now) => {
   if (requested !== null)
     enterSession(requested);
@@ -7109,7 +7224,7 @@ var rateBody = (requested, now) => {
       },
       lastTurn,
       cache: cacheWire(cache),
-      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading() }
+      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading(), reading: currentReading(now) }
     };
   } finally {
     leaveSession();
@@ -7170,6 +7285,7 @@ var meterState = async (session, url) => {
       gauge: {
         ...gaugeWire(members, now),
         chatModel: chatModelReading(),
+        reading: currentReading(now),
         lastTurn,
         engineTps,
         bands

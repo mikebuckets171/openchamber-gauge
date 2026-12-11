@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSplashMetrics, parseLlamaSlots, parseOmlxStatus, parseOmlxRows, resolveEngine, createLivePoller } from './live.js';
+import { parseSplashMetrics, parseLlamaSlots, parseOmlxStatus, parseOmlxRows, omlxRequestID, resolveEngine, createLivePoller } from './live.js';
 
 const metrics = (b1, b2, b3, b4, decoding) => [
   '# TYPE splash_scheduler_decode_b1_total counter',
@@ -113,14 +113,28 @@ test('the poller writes the engine rate only while one request decodes', async (
   assert.equal(live.at(-1).ttl, 2_000);
 });
 
-test('oMLX rows are read from its active-models card', () => {
+test('oMLX rows are read from its active-models card, with the engine\'s own request id', () => {
   const prefill = { active_models: { models: [{ id: 'm', prefilling: [{ request_id: 'a', processed: 32, total: 1000, speed: 40, eta: 24, elapsed: 0.7, detail: null }], generating: [] }] } };
-  assert.deepEqual(parseOmlxRows(prefill), [{ phase: 'prefill', processed: 32, total: 1000, elapsed: 0.7 }]);
+  assert.deepEqual(parseOmlxRows(prefill), [{ phase: 'prefill', processed: 32, total: 1000, elapsed: 0.7, requestId: 'a' }]);
   const generate = { active_models: { models: [{ id: 'm', prefilling: [], generating: [{ request_id: 'a', generated_tokens: 40, tokens_per_second: 52.43, prompt_tokens: 900 }] }] } };
-  assert.deepEqual(parseOmlxRows(generate), [{ phase: 'generate', tokens: 40, tps: 52.43 }]);
+  assert.deepEqual(parseOmlxRows(generate), [{ phase: 'generate', tokens: 40, tps: 52.43, requestId: 'a' }]);
+  // A card listing a model that is loaded but serving nothing carries the
+  // placeholders oMLX really writes (`pre 0/0@…`), not a reading.
+  assert.deepEqual(parseOmlxRows({ active_models: { models: [{ id: 'm', prefilling: [{ request_id: 'a', processed: 0, total: 0, elapsed: 0 }], generating: [] }] } }),
+    [{ phase: 'prefill', processed: 0, total: 0, elapsed: 0, requestId: 'a' }]);
   assert.deepEqual(parseOmlxRows({ active_models: { models: [{ id: 'm' }] } }), []);
   assert.equal(parseOmlxRows(null), null);
   assert.equal(parseOmlxRows({ status: 'ok' }), null);
+});
+
+test('the id oMLX names a request by comes from its own response headers', () => {
+  const response = new Response('data: [DONE]\n\n', {
+    headers: { 'content-type': 'text/event-stream', 'X-oMLX-Request-ID': '0196e0f1-8a2f-7000-88f2-9d0f1a2b3c4d' },
+  });
+  assert.equal(omlxRequestID(response), '0196e0f1-8a2f-7000-88f2-9d0f1a2b3c4d');
+  assert.equal(omlxRequestID(new Response('', { headers: { 'content-type': 'text/event-stream' } })), null);
+  // A header that is not an id (an engine that puts something else there) is not used.
+  assert.equal(omlxRequestID(new Response('', { headers: { 'X-oMLX-Request-ID': 'not an id!' } })), null);
 });
 
 test('the poller reads oMLX\'s own rows: prefill progress, then the row\'s rate', async () => {
@@ -182,6 +196,122 @@ test('a reply sharing the pool with another row leaves Gauge silent', async () =
   await new Promise((resolve) => setTimeout(resolve, 30));
   stop();
   assert.deepEqual(writes, []);
+});
+
+// The card lists every request the pool is serving. With the id oMLX gave this
+// request, the row carrying it is this reply's whichever else is running; the
+// rule that counted rows could only work while one chat was in flight, and on a
+// Mac with two chats open it wrote nothing, or someone else's prompt.
+test('with the request id, a reply reads its own row while other chats are in flight', async () => {
+  const writes = [];
+  const store = { update: (entry, ttl) => writes.push({ entry, ttl }) };
+  const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/status')) return json({ status: 'ok', version: '0.8.6rc1', active_requests: 3, total_completion_tokens: 8_100 });
+    if (url.endsWith('/admin/api/stats')) {
+      return json({ active_models: { models: [
+        { id: 'other-a', prefilling: [], generating: [{ request_id: 'other-a', generated_tokens: 900, tokens_per_second: 44.4 }] },
+        { id: 'mine', prefilling: [{ request_id: 'mine', processed: 60_544, total: 63_009, elapsed: 7.492 }], generating: [] },
+        { id: 'other-b', prefilling: [{ request_id: 'other-b', processed: 0, total: 0, elapsed: 0 }], generating: [] },
+      ] } });
+    }
+    return json({});
+  };
+  const stop = createLivePoller({
+    origin: 'http://127.0.0.1:18181', headers: { Authorization: 'Bearer k' }, model: 'm', store,
+    metadata: { requestID: 'r7', sessionKey: 's7', modelKey: 'k7' },
+    fetchImpl, now: () => 1_000, intervalMs: 1, engineRequestID: 'mine',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  stop();
+  const reading = writes.filter((write) => write.entry.total === 63_009);
+  assert.ok(reading.length >= 1, 'this reply reads its own row out of a pool serving three requests');
+  assert.equal(reading[0].entry.processed, 60_544);
+  assert.equal(reading[0].entry.timeMs, 7_492);
+  assert.equal(reading[0].ttl, 1_500);
+  // None of the other chats' figures land in this chat's store.
+  assert.ok(writes.every((write) => write.entry.tokens !== 900 && write.entry.tps !== 44.4),
+    JSON.stringify(writes.map((write) => write.entry)));
+});
+
+test('a row carrying another chat\'s request id is never written as this chat\'s reading', async () => {
+  const writes = [];
+  const store = { update: (entry, ttl) => writes.push({ entry, ttl }) };
+  const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/status')) return json({ status: 'ok', version: '0.8.6rc1', active_requests: 2, total_completion_tokens: 73_856 });
+    // Exactly one row on the card, and it belongs to the other chat: the shape
+    // that let Gauge write another chat's 76,670-token prompt under this session.
+    if (url.endsWith('/admin/api/stats')) {
+      return json({ active_models: { models: [{
+        id: 'other', prefilling: [{ request_id: 'other-chat', processed: 73_856, total: 76_670, elapsed: 7.492 }], generating: [],
+      }] } });
+    }
+    return json({});
+  };
+  const stop = createLivePoller({
+    origin: 'http://127.0.0.1:18181', headers: { Authorization: 'Bearer k' }, model: 'm', store,
+    metadata: { requestID: 'r8', sessionKey: 's8', modelKey: 'k8' },
+    fetchImpl, now: () => 1_000, intervalMs: 1, engineRequestID: 'mine',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  stop();
+  assert.deepEqual(writes, []);
+});
+
+test('when no row carries the id yet, the pool totals still answer for a single request', async () => {
+  let clock = 1_000, tokens = 100;
+  const writes = [];
+  const store = { update: (entry, ttl) => writes.push({ entry, ttl }) };
+  const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/status')) return json({ status: 'ok', version: '0.8.6rc1', active_requests: 1, total_completion_tokens: tokens });
+    if (url.endsWith('/admin/api/stats')) {
+      return json({ active_models: { models: [{ id: 'm', prefilling: [], generating: [{ request_id: 'not-mine', generated_tokens: 40, tokens_per_second: 52.43 }] }] } });
+    }
+    return json({});
+  };
+  const stop = createLivePoller({
+    origin: 'http://127.0.0.1:18181', headers: { Authorization: 'Bearer k' }, model: 'm', store,
+    metadata: { requestID: 'r9', sessionKey: 's9', modelKey: 'k9' },
+    fetchImpl, now: () => clock, intervalMs: 1, engineRequestID: 'mine',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  tokens += 120; clock += 2_000;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  stop();
+  const live = writes.filter((write) => write.entry.kind === 'live');
+  assert.ok(live.length >= 1, 'the counters took over when no row was ours');
+  assert.equal(live.at(-1).entry.tokens, 120);
+});
+
+test('an engine too busy to answer the first probes is not given up on', async () => {
+  let probes = 0;
+  const writes = [];
+  const store = { update: (entry, ttl) => writes.push({ entry, ttl }) };
+  const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/api/status')) {
+      // Mid-prefill the engine does not answer the first few lookups.
+      probes += 1;
+      if (probes <= 4) throw new Error('engine busy');
+      return json({ status: 'ok', version: '0.8.6rc1', active_requests: 1, total_completion_tokens: 0 });
+    }
+    if (url.endsWith('/admin/api/stats')) {
+      return json({ active_models: { models: [{ id: 'm', prefilling: [{ request_id: 'mine', processed: 4_000, total: 9_290, elapsed: 1.2 }], generating: [] }] } });
+    }
+    return json({});
+  };
+  const stop = createLivePoller({
+    origin: 'http://127.0.0.1:18181', headers: { Authorization: 'Bearer k' }, model: 'm', store,
+    metadata: { requestID: 'r10', sessionKey: 's10', modelKey: 'k10' },
+    fetchImpl, now: () => 1_000, intervalMs: 1, engineRequestID: 'mine',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  stop();
+  const reading = writes.find((write) => write.entry.total === 9_290);
+  assert.ok(reading, 'the reply kept asking, and the engine answered');
+  assert.equal(reading.entry.processed, 4_000);
 });
 
 test('a frame\'s own progress outranks the poller\'s rows', async () => {

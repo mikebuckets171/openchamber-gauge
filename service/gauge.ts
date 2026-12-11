@@ -111,6 +111,8 @@ const sampleMac = async (): Promise<void> => {
 
 export type PromptReading = {
   kind: 'primary' | 'compaction';
+  /** The helper's own id for the request this reading belongs to. */
+  requestID: string;
   total: number;
   cache: number;
   processed: number;
@@ -162,6 +164,10 @@ export const readProgressEntries = (dir: string, now: number): Array<PromptReadi
       const e = raw as Record<string, unknown>;
       if (!e || typeof e.sessionKey !== 'string') continue;
       if (e.kind !== 'primary' && e.kind !== 'compaction') continue;
+      // The request this reading belongs to: without it a reading from another
+      // chat's request could be tallied into this one's receipt.
+      if (typeof e.requestID !== 'string' || e.requestID.length === 0 || e.requestID.length > 128) continue;
+      if (e.requestID.endsWith(':done') || e.requestID.endsWith(':live')) continue;
       if (!count(e.total) || e.total === 0 || !count(e.cache) || !count(e.processed)) continue;
       if (e.cache > e.processed || e.processed > e.total) continue;
       if (typeof e.observedAtMs !== 'number' || e.observedAtMs > now + 1_000) continue;
@@ -170,6 +176,7 @@ export const readProgressEntries = (dir: string, now: number): Array<PromptReadi
       out.push({
         sessionKey: e.sessionKey,
         kind: e.kind,
+        requestID: e.requestID,
         total: e.total,
         cache: e.cache,
         processed: e.processed,
@@ -184,36 +191,67 @@ export const readProgressEntries = (dir: string, now: number): Array<PromptReadi
 /**
  * How long each chat has spent reading prompts since its last finished turn.
  *
- * A reply's receipt wants the reading as its own slice. Splash reports the
- * prefill time of the prompt it is reading; a turn can read several, so the
- * finished ones are added up and the running one counts at its latest value.
- * Readings are only taken while a page is looking, so a turn nobody watched
- * has no reading slice and that time stays in the wait.
+ * A reply's receipt wants the reading as its own slice, and every reading the
+ * helper writes names the request it came from, so each request is tallied on
+ * its own. For a request the engine's own reading time wins when it landed —
+ * the `prompt_eval_duration` / `prompt_ms` of its closing frame — and what the
+ * engine said while it was reading is what fills the gap when it did not. A
+ * turn reads several prompts (the reply's, a retry, a compaction), so the
+ * requests are added up. Readings are only gathered while a page is looking or
+ * a busy session is being tracked, so a turn nobody watched can still be
+ * credited from the engine's own figure.
  */
-type ReadRecord = { doneMs: number; curMs: number; skipMs: number; processed: number; total: number; at: number };
+type ReadRecord = { ms: number; engineMs: number | null; taken: number; at: number };
 const reads = new Map<string, ReadRecord>();
-const READS_CAP = 64;
+const READS_CAP = 256;
+/** A request nobody has claimed for this long belongs to no turn still running. */
+const READS_TTL_MS = 10 * 60_000;
+
+const readKey = (entry: { sessionKey: string; kind: string; requestID: string }): string =>
+  `${entry.sessionKey}:${entry.kind}:${entry.requestID}`;
+
+const pruneReads = (now: number): void => {
+  for (const [key, record] of reads) if (now - record.at > READS_TTL_MS) reads.delete(key);
+  while (reads.size > READS_CAP) {
+    const oldest = reads.keys().next();
+    if (oldest.done) break;
+    reads.delete(oldest.value);
+  }
+};
+
+/** What of this request's reading has not been handed over yet. */
+const unreadMs = (record: ReadRecord): number => Math.max(0, (record.engineMs ?? record.ms) - record.taken);
 
 export const noteRead = (entry: PromptReading & { sessionKey: string }): void => {
-  const key = `${entry.sessionKey}:${entry.kind}`;
+  const key = readKey(entry);
   const record = reads.get(key);
   if (!record) {
-    if (reads.size >= READS_CAP) reads.delete(reads.keys().next().value as string);
-    reads.set(key, { doneMs: 0, curMs: entry.timeMs, skipMs: 0, processed: entry.processed, total: entry.total, at: entry.observedAt });
+    reads.set(key, { ms: entry.timeMs, engineMs: null, taken: 0, at: entry.observedAt });
+    pruneReads(entry.observedAt);
     return;
   }
-  if (entry.observedAt <= record.at) return;
-  // Another prompt: its counters started over.
-  if (entry.total !== record.total || entry.processed < record.processed || entry.timeMs < record.curMs) {
-    record.doneMs += Math.max(0, record.curMs - record.skipMs);
-    record.skipMs = 0;
-    record.curMs = entry.timeMs;
-  } else {
-    record.curMs = Math.max(record.curMs, entry.timeMs);
-  }
-  record.processed = entry.processed;
-  record.total = entry.total;
-  record.at = entry.observedAt;
+  // The same request, a later frame: the engine's own elapsed for it only grows,
+  // so the latest value is that request's reading time. An out-of-order frame
+  // (a stale file still on disk) carries nothing new.
+  if (entry.timeMs > record.ms) record.ms = entry.timeMs;
+  if (entry.observedAt > record.at) record.at = entry.observedAt;
+  pruneReads(entry.observedAt);
+};
+
+/**
+ * The engine's own reading time for one finished request, from its closing
+ * frame. It replaces what was watched live for that request: what the engine
+ * says the prompt cost is the honest slice, and it arrives even for a prompt
+ * nobody was watching while it was read.
+ */
+export const noteEnginePrefill = (entry: { sessionKey: string; kind: string; requestID: string; prefillMs: number }): void => {
+  if (!Number.isFinite(entry.prefillMs) || entry.prefillMs < 0) return;
+  const key = readKey(entry);
+  const record = reads.get(key);
+  if (record) { record.engineMs = Math.max(record.engineMs ?? 0, entry.prefillMs); return; }
+  if (reads.size >= READS_CAP) pruneReads(Date.now());
+  if (reads.size >= READS_CAP) return;
+  reads.set(key, { ms: 0, engineMs: entry.prefillMs, taken: 0, at: Date.now() });
 };
 
 /** The reading time these sessions gathered, handed over once: the next turn starts from zero. */
@@ -223,10 +261,11 @@ export const takeReadMs = (sessionIds: string[]): number => {
     const prefix = `${sessionKey(id)}:`;
     for (const [key, record] of reads) {
       if (!key.startsWith(prefix)) continue;
-      sum += record.doneMs + Math.max(0, record.curMs - record.skipMs);
-      record.doneMs = 0;
-      // The same entry stays on disk until it expires; do not count it twice.
-      record.skipMs = record.curMs;
+      const ms = unreadMs(record);
+      if (ms <= 0) continue;
+      sum += ms;
+      // The same reading stays on disk until it expires; do not count it twice.
+      record.taken += ms;
     }
   }
   return sum;
@@ -240,6 +279,8 @@ export const takeReadMs = (sessionIds: string[]): number => {
  */
 export type EngineFigure = {
   id: string;
+  /** The helper's id for the request itself, without the `:done` marker. */
+  requestID: string;
   sessionKey: string;
   /** The hashed model id the request was made for (`modelKey`), so a figure only goes to a step of that model. */
   modelKey: string | null;
@@ -247,6 +288,11 @@ export type EngineFigure = {
   tokens: number;
   /** The engine's own rate: tokens over first token to done. */
   tps: number;
+  /** The engine's own reading time for the prompt, when it reported one. */
+  prefillMs: number | null;
+  /** Prompt tokens and how many of them came from the cache, when the engine reported them. */
+  promptTokens: number | null;
+  cached: number | null;
   endedAt: number;
 };
 
@@ -283,8 +329,23 @@ export const readEngineEntries = (dir: string, now: number): EngineFigure[] => {
       const tps = done.tps;
       if (!Number.isSafeInteger(tokens) || (tokens as number) <= 0) continue;
       if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0 || tps > 5_000) continue;
-      const modelKey = typeof e.modelKey === 'string' ? e.modelKey : null;
-      out.push({ id: e.requestID, sessionKey: e.sessionKey, modelKey, tokens: tokens as number, tps, endedAt: e.endedAtMs });
+      const hash = typeof e.modelKey === 'string' ? e.modelKey : null;
+      const prefillMs = typeof done.prefillMs === 'number' && Number.isFinite(done.prefillMs) && done.prefillMs >= 0
+        ? Math.round(done.prefillMs) : null;
+      const promptTokens = count(done.promptTokens) && (done.promptTokens as number) > 0 ? done.promptTokens as number : null;
+      const cached = count(done.cached) ? done.cached as number : null;
+      out.push({
+        id: e.requestID,
+        requestID: e.requestID.replace(/:done$/, ''),
+        sessionKey: e.sessionKey,
+        modelKey: hash,
+        tokens: tokens as number,
+        tps,
+        prefillMs,
+        promptTokens,
+        cached,
+        endedAt: e.endedAtMs,
+      });
     }
   }
   return out;

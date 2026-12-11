@@ -21,11 +21,19 @@ const outputStarted = body => {
     || (object(choice.delta) && Object.entries(choice.delta).some(([name, value]) => name !== 'role' && value != null && value !== '' && (!Array.isArray(value) || value.length > 0)))));
 };
 
+/** A duration the engine reported, in its own unit, turned into milliseconds; null when it is not there. */
+const toMs = (value, unit) => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  const ms = unit === 's' ? Math.round(value * 1000) : Math.round(value);
+  return ms >= 0 && ms <= 3_600_000 ? ms : null;
+};
+
 /**
  * The engine's own figures for the reply it just wrote, from the `timings`
  * object llama.cpp's server (and Splash, which copies its shape) puts in the
  * last frame of a streamed reply: tokens written, the time from the first token
  * to the last, and the rate the engine itself worked out from them.
+ * `prompt_ms` rides along as the engine's own reading time for the prompt.
  */
 export function parseTimings(value) {
   if (!object(value)) return null;
@@ -33,7 +41,8 @@ export function parseTimings(value) {
   if (!Number.isSafeInteger(tokens) || tokens <= 0) return null;
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
   if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0 || tps > 5_000) return null;
-  return { tokens, ms, tps };
+  const prefillMs = toMs(value.prompt_ms, 'ms');
+  return { tokens, ms, tps, ...(prefillMs !== null ? { prefillMs } : {}) };
 }
 
 /**
@@ -41,7 +50,8 @@ export function parseTimings(value) {
  * `usage` chunk — asked for with `stream_options: { include_usage: true }` —
  * carries the completion tokens, the generation seconds and the rate it
  * worked out, and its own chat window shows that same rate when the reply
- * lands.
+ * lands. `prompt_eval_duration` is oMLX's own reading time for the prompt, and
+ * `prompt_tokens_details.cached_tokens` how much of it came from the cache.
  */
 export function parseUsage(value) {
   if (!object(value)) return null;
@@ -52,7 +62,15 @@ export function parseUsage(value) {
   if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0 || tps > 5_000) return null;
   const ms = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
     ? Math.round(seconds * 1000) : Math.round((tokens / tps) * 1000);
-  return { tokens, ms, tps };
+  const prefillMs = toMs(value.prompt_eval_duration, 's');
+  const promptTokens = Number.isSafeInteger(value.prompt_tokens) && value.prompt_tokens > 0 ? value.prompt_tokens : null;
+  const cached = Number.isSafeInteger(value.prompt_tokens_details?.cached_tokens) ? value.prompt_tokens_details.cached_tokens : null;
+  return {
+    tokens, ms, tps,
+    ...(prefillMs !== null ? { prefillMs } : {}),
+    ...(promptTokens !== null ? { promptTokens } : {}),
+    ...(cached !== null && cached >= 0 ? { cached } : {}),
+  };
 }
 
 // This parser sees bytes already requested by the downstream consumer. It never

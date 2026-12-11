@@ -95,7 +95,7 @@ test('the engine\'s own figures for the reply are kept from its closing frame, b
   for (const original of originals) assert.equal((await reader.read()).value, original);
   const saved = [...plugin.store.entries.values()];
   assert.equal(saved.length, 1, 'only the closing figures stay; the prompt reading went when the reply started');
-  assert.deepEqual(saved[0].done, { tokens: 2894, ms: 57950.2, tps: 49.9 });
+  assert.deepEqual(saved[0].done, { tokens: 2894, ms: 57950.2, tps: 49.9, prefillMs: 14_999 });
   assert.equal(saved[0].sessionKey, key('session', 'ses_private'));
   assert.equal(saved[0].requestID.endsWith(':done'), true);
   assert.equal(typeof saved[0].endedAtMs, 'number');
@@ -155,7 +155,9 @@ test('an oMLX reply lands on its usage chunk with no timings frame at all', asyn
   for (let i = 0; i < total; i += 1) await reader.read();
   const saved = [...store.entries.values()];
   assert.equal(saved.length, 1);
-  assert.deepEqual(saved[0].done, { tokens: 24, ms: 330, tps: 72.63 });
+  // What oMLX named in that chunk, kept: its own reading time for the prompt,
+  // its prompt tokens, and how many of them came from the cache.
+  assert.deepEqual(saved[0].done, { tokens: 24, ms: 330, tps: 72.63, prefillMs: 90, promptTokens: 58, cached: 32 });
   assert.equal(saved[0].requestID.endsWith(':done'), true);
   assert.ok(!JSON.stringify(saved).match(/canonical\/model/));
 });
