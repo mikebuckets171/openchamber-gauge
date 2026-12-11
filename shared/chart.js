@@ -158,18 +158,13 @@ export function seriesPoints(data, key = 'series') {
 }
 
 /**
- * A smooth SVG path through {x, y} points, one cubic Bézier per segment, with
- * Fritsch-Carlson tangents. The tangents are chosen so the curve cannot rise
- * above the higher of its two samples or dip below the lower one: a chart of a
- * measured rate must not draw a rate the service never reported. The points
- * must have strictly increasing x.
+ * The same curve as cubic Bézier segments, one per pair of points, so a canvas
+ * trace and an SVG path can share the geometry exactly. See `smoothPath`.
  */
-export function smoothPath(points) {
+export function smoothSegments(points) {
   const list = Array.isArray(points) ? points : [];
-  const round = (value) => value.toFixed(1);
-  if (list.length === 0) return '';
-  if (list.length === 1) return `M ${round(list[0].x)},${round(list[0].y)}`;
   const n = list.length;
+  if (n < 2) return [];
   const dx = [];
   const slope = [];
   for (let i = 0; i < n - 1; i += 1) {
@@ -199,17 +194,31 @@ export function smoothPath(points) {
       }
     }
   }
+  return list.slice(0, -1).map((point, i) => ({
+    c1x: point.x + dx[i] / 3,
+    c1y: point.y + (m[i] * dx[i]) / 3,
+    c2x: list[i + 1].x - dx[i] / 3,
+    c2y: list[i + 1].y - (m[i + 1] * dx[i]) / 3,
+    x: list[i + 1].x,
+    y: list[i + 1].y,
+  }));
+}
+
+/**
+ * A smooth SVG path through {x, y} points, one cubic Bézier per segment, with
+ * Fritsch-Carlson tangents. The tangents are chosen so the curve cannot rise
+ * above the higher of its two samples or dip below the lower one: a chart of a
+ * measured rate must not draw a rate the service never reported. The points
+ * must have strictly increasing x.
+ */
+export function smoothPath(points) {
+  const list = Array.isArray(points) ? points : [];
+  const round = (value) => value.toFixed(1);
+  if (list.length === 0) return '';
+  if (list.length === 1) return `M ${round(list[0].x)},${round(list[0].y)}`;
   let d = `M ${round(list[0].x)},${round(list[0].y)}`;
-  for (let i = 0; i < n - 1; i += 1) {
-    const x0 = list[i].x;
-    const y0 = list[i].y;
-    const x1 = list[i + 1].x;
-    const y1 = list[i + 1].y;
-    const c1x = x0 + dx[i] / 3;
-    const c1y = y0 + (m[i] * dx[i]) / 3;
-    const c2x = x1 - dx[i] / 3;
-    const c2y = y1 - (m[i + 1] * dx[i]) / 3;
-    d += ` C ${round(c1x)},${round(c1y)} ${round(c2x)},${round(c2y)} ${round(x1)},${round(y1)}`;
+  for (const segment of smoothSegments(list)) {
+    d += ` C ${round(segment.c1x)},${round(segment.c1y)} ${round(segment.c2x)},${round(segment.c2y)} ${round(segment.x)},${round(segment.y)}`;
   }
   return d;
 }

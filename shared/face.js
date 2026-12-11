@@ -1,8 +1,12 @@
 // Live output and the last completed step have different clocks. Keep the
 // headline on Token Meter's live sample and Gauge's extra readings one tap away.
+// Gauge 3 "Instrument": the hero carries the dial, the trace under it draws the
+// window, and a turn landing stamps a receipt in.
 import css from './face.css' with { type: 'text' };
+import instrument from './instrument.css' with { type: 'text' };
 import { FACE_COPY, streamNotice } from './face-copy.js';
 import { mountClock } from './face-clock.js';
+import { mountDial } from './instrument.js';
 import { mountCells, paintCells } from './cells.js';
 import { easeToward } from './chart.js';
 import { doingWords, promptProgress } from './live-line.js';
@@ -21,7 +25,7 @@ const time = ms => {
   const secs = Math.round(ms / 1000);
   if (secs < 60) return `${ms < 10000 ? (ms / 1000).toFixed(1) : secs}s`;
   if (secs < 3600) return `${Math.floor(secs / 60)}m${secs % 60 ? ` ${secs % 60}s` : ''}`;
-  return `${Math.floor(secs / 3600)}h ${Math.floor(secs % 3600 / 60)}m`;
+  return `${Math.floor(secs / 3600)}h ${secs % 3600 / 60}m`;
 };
 const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
@@ -33,59 +37,73 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   root.id = 'root';
   root.innerHTML = `
     <button type="button" class="hero" aria-expanded="false" aria-controls="facts">
-      <span class="dot idle" aria-hidden="true"></span>
-      <span class="measure"><span class="value">—</span><span class="unit" hidden></span><span class="cap" hidden></span></span>
-      <span class="state"></span><span class="chev" aria-hidden="true"></span>
+      <canvas class="dial" aria-hidden="true"></canvas>
+      <span class="tx">
+        <span class="nm"><span class="value">—</span><span class="unit" hidden></span></span>
+        <span class="state"></span>
+      </span>
+      <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>
     </button>
-    <div class="notice-slot"><div class="notice" hidden></div></div>
-    <div class="band" data-view="none">
-      <div class="rule" hidden aria-hidden="true"><i class="fill"></i></div>
-      <button type="button" class="sparkrow tight" disabled>
-        <svg aria-hidden="true" preserveAspectRatio="none" data-chart="clock">
-          <defs><linearGradient id="gauge-spark-fill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" class="spark-fill-top"/><stop offset="1" class="spark-fill-floor"/>
-          </linearGradient></defs>
-          <path class="spark-area"/><path class="spark-line" fill="none" stroke-width="1.5" stroke-linejoin="round"/>
-          <path class="prompt-marks" fill="none" stroke-width="2"/>
-        </svg>
-        <span class="win" aria-hidden="true"></span>
-      </button>
-    </div>
-    <div class="rows" id="facts" role="group"></div>`;
-  shadow.append(el('style', '', css), root);
+    <button type="button" class="sparkrow" hidden disabled>
+      <canvas class="trace" aria-hidden="true"></canvas>
+      <span class="win" aria-hidden="true"></span>
+    </button>
+    <div class="receipt" hidden></div>
+    <div class="fold"><div class="fold-in"><div class="rows" id="facts" role="group"></div></div></div>`;
+  // The tokens live in their own file; the text loader cannot resolve a CSS
+  // @import, so face.js injects the two files as the one stylesheet.
+  shadow.append(el('style', '', `${instrument}\n${css}`), root);
   const find = selector => root.querySelector(selector);
-  const hero = find('.hero'), dot = find('.dot'), digits = find('.value'), unit = find('.unit');
-  const cap = find('.cap'), state = find('.state'), notice = find('.notice'), noticeSlot = find('.notice-slot');
-  const band = find('.band'), rule = find('.rule'), fill = find('.rule .fill');
-  const spark = find('.sparkrow'), clock = mountClock(spark, onWindow);
+  const hero = find('.hero'), digits = find('.value'), unit = find('.unit');
+  const state = find('.state');
+  const spark = find('.sparkrow'), receipt = find('.receipt'), foldBox = find('.fold');
+  const dial = mountDial(find('.dial'), root);
+  const clock = mountClock(spark, onWindow, root);
   const rows = find('.rows');
   const facts = new Map();
   let copy = FACE_COPY.en;
   let unfolded = false, openKey = null, first = true;
   let current = null, message = '', activity = '', activityNode = null;
-  let labelMotion = null, capMotion = null, receiptMotion = null;
+  let labelMotion = null, receiptMotion = null;
   let shown = null, target = null, stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
   const canMove = () => !first && !document.hidden && !reducedMotion.matches;
+
+  // The theme arrives on <html> as data-oc-theme; mirror it onto the host so
+  // the shadow's :host selectors see it, and re-read the tokens when it flips.
+  function syncTheme() {
+    const mode = document.documentElement?.dataset?.ocTheme ?? '';
+    if ((element.dataset.ocTheme ?? '') === mode) return;
+    element.dataset.ocTheme = mode;
+    dial.retheme();
+    clock.retheme();
+  }
+  new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['data-oc-theme'] });
 
   function fold() {
     const mac = current?.gauge?.mac;
     const alarm = mac?.pressure === 'warning' || mac?.pressure === 'critical';
     let order = 0;
+    let open = unfolded;
     hero.setAttribute('aria-expanded', String(unfolded));
     for (const [key, fact] of facts) {
       let visible = unfolded;
-      if (key === 'memory') visible = current?.gauge?.macSupported !== false && (unfolded || alarm);
+      if (key === 'memory') {
+        visible = current?.gauge?.macSupported !== false && (unfolded || alarm);
+        // A memory alarm shows its row even while the rest stay folded.
+        if (visible && !unfolded) open = true;
+      }
       if (key === 'tree') visible = unfolded && current?.subagents?.running > 0;
       if (!visible && openKey === key) openKey = null;
-      const open = visible && openKey === key;
+      const opened = visible && openKey === key;
       fact.row.hidden = !visible;
       fact.row.inert = !visible;
-      if (visible) fact.row.style.setProperty('--row-delay', `${Math.min(order++, 3) * 40}ms`);
-      fact.row.classList.toggle('open', open);
-      fact.button.setAttribute('aria-expanded', String(open));
-      fact.detail.inert = !open;
+      if (visible) fact.row.style.setProperty('--i', String(order++));
+      fact.row.classList.toggle('open', opened);
+      fact.button.setAttribute('aria-expanded', String(opened));
+      fact.detail.inert = !opened;
     }
+    root.dataset.fold = open ? 'open' : 'closed';
   }
   hero.addEventListener('click', () => {
     unfolded = !unfolded;
@@ -127,10 +145,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     return fills;
   }
   const reply = fact('reply'), tree = fact('tree'), model = fact('model'), memory = fact('memory');
-  const receipt = el('div', 'segs'), splitText = el('div', 'sub');
+  const receiptBar = el('div', 'segs'), splitText = el('div', 'sub');
   const segments = SLICES.map(key => el('i', `seg ${key}`));
-  receipt.append(...segments);
-  reply.detail.append(receipt, splitText);
+  receiptBar.append(...segments);
+  reply.detail.append(receiptBar, splitText);
   const mostly = item(reply.detail), average = item(reply.detail), firstWord = item(reply.detail), measured = item(reply.detail);
   const billed = item(model.detail), list = item(model.detail), hit = item(model.detail);
   const [stepCache, totalCache] = meters(model.detail, 2);
@@ -139,7 +157,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const usage = totals ? el('div', 'totals-grid') : null;
   if (usage) {
     usage.setAttribute('role', 'group');
-    rows.after(usage);
+    foldBox.after(usage);
   }
   const cells = usage && mountCells(usage);
   const [capacity] = meters(memory.detail, 1);
@@ -157,11 +175,37 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const slices = SLICES.filter(key => split && sliceMs(split, key) >= 50).map(key => `${time(sliceMs(split, key))} ${copy[key]}`);
     if (ask) slices.push(`${time(ask)} ${copy.askYou}`);
     text(splitText, slices.join(' · '));
-    receipt.hidden = !split;
+    receiptBar.hidden = !split;
     segments.forEach((seg, i) => { seg.style.width = width(split ? sliceMs(split, SLICES[i]) / split.totalMs : 0); });
-    if (!busy && turn?.endedAt && turn.endedAt !== priorEnd && priorBusy && canMove()) {
+    // The turn landed: the arc flashes green and the receipt stamps itself in.
+    const landed = !busy && turn?.endedAt && turn.endedAt !== priorEnd && priorBusy;
+    if (landed) dial.land();
+    if (landed && canMove()) {
       receiptMotion?.cancel();
-      receiptMotion = receipt.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: 200, easing: 'ease-out' });
+      receiptMotion = receiptBar.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: 200, easing: 'ease-out' });
+    }
+    const receiptBody = split ? [
+      `${copy.took} <b>${time(split.totalMs + (mostWasAsk ? ask : 0))}</b>`,
+      Number.isFinite(turn?.tokensPerSecond) ? `<b>${rate(turn.tokensPerSecond)}</b> ${copy.unit} ${copy.avg}` : '',
+      Number.isSafeInteger(turn?.tokens) && turn.tokens > 0 ? `<b>${turn.tokens}</b> ${copy.tokens}` : '',
+    ].filter(Boolean).join(' · ') : '';
+    if (receiptBody && !busy) {
+      if (receipt.dataset.body !== receiptBody) {
+        receipt.dataset.body = receiptBody;
+        receipt.innerHTML = receiptBody;
+      }
+      if (receipt.hidden) {
+        receipt.hidden = false;
+        if (!first && landed && canMove()) {
+          receipt.classList.remove('on');
+          void receipt.offsetWidth;
+          receipt.classList.add('on');
+        }
+      }
+    } else if (!receipt.hidden) {
+      receipt.hidden = true;
+      receipt.classList.remove('on');
+      receipt.dataset.body = '';
     }
     priorEnd = turn?.endedAt;
     priorBusy = busy;
@@ -222,46 +266,48 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   function animateText(node, from, to) {
     return canMove() ? node.animate([{ opacity: from }, { opacity: to }], { duration: 200, easing: 'ease-out' }) : null;
   }
-  function present(key, words, long = false) {
-    const previous = activityNode;
-    if (!words && !previous && labelMotion) return;
-    if (words && !long) {
+  // The status line: one line of words under the digits, ellipsised when it
+  // does not fit. A handoff crossfades; the full text stays on the title.
+  function present(key, words) {
+    state.title = words || '';
+    if (words) {
       state.hidden = false;
+      state.removeAttribute('aria-hidden');
       text(state, words);
-      long = state.scrollWidth > state.clientWidth + 1;
     }
-    const next = words ? long ? notice : state : null;
-    if (next === notice) { state.hidden = true; text(state, ''); }
-    notice.hidden = next !== notice;
-    text(notice, long ? words : '');
-    noticeSlot.style.height = `${long ? notice.offsetHeight : 0}px`;
-    if (activity === key && previous === next) return;
+    if (activity === key && ((words && activityNode === state) || (!words && !activityNode))) return;
+    const previous = activityNode;
     activity = key;
-    activityNode = next;
     labelMotion?.cancel();
     labelMotion = null;
-    if (!next && previous === state && canMove()) {
-      state.setAttribute('aria-hidden', 'true');
-      labelMotion = animateText(state, 1, 0);
-      labelMotion.onfinish = () => { if (!activityNode) { state.hidden = true; text(state, ''); labelMotion = null; } };
-    } else {
-      state.hidden = next !== state;
-      state.removeAttribute('aria-hidden');
-      if (next !== state) text(state, '');
-      if (next) labelMotion = animateText(next, 0, 1);
+    if (!words) {
+      activityNode = null;
+      if (previous === state && canMove()) {
+        state.setAttribute('aria-hidden', 'true');
+        labelMotion = animateText(state, 1, 0);
+        labelMotion.onfinish = () => { if (!activityNode) { state.hidden = true; text(state, ''); labelMotion = null; } };
+      } else {
+        state.hidden = true;
+        text(state, '');
+      }
+      return;
     }
+    activityNode = state;
+    if (canMove()) labelMotion = animateText(state, 0, 1);
   }
 
   function tick(now) {
     frame = null;
     if (document.hidden) return;
+    const dt = Math.min(.05, Math.max(0, (now - stamp) / 1000));
     if (shown !== target) {
       shown = canMove() ? easeToward(shown, target, Math.min(250, now - stamp), 140, .05) : target;
       text(digits, rate(shown));
     }
+    const moved = dial.frame(dt, now);
     stamp = now;
     clock.paint(now);
-    if (canMove() && (shown !== target || (!spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
+    if (canMove() && (moved || shown !== target || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
   }
   let scrollUntil = 0;
   const clockRunning = () => performance.now() < scrollUntil;
@@ -287,14 +333,6 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     text(unit, copy.unit);
     unit.hidden = target === null;
     digits.classList.toggle('stale', !writing || !(target > 0));
-    const caption = target === null ? '' : copy.now;
-    if (cap.textContent !== caption) {
-      text(cap, caption);
-      cap.hidden = !caption;
-      capMotion?.cancel();
-      capMotion = caption ? animateText(cap, 0, 1) : null;
-    }
-    dot.className = `dot ${unavailable || waiting || status === 'failed' ? 'wait' : writing || status === 'tool' || compacting || doing?.kind === 'tool' ? 'live' : 'idle'}`;
     let phase = status, words = '', share = null;
     if (!data) { phase = 'notice'; words = failure || copy.connecting; }
     else if (unavailable && !prompt && !job) { phase = 'connection'; words = unavailable; }
@@ -328,39 +366,63 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       if (last) words = copy.tooShort;
       else words = local?.lastTurn || data.totals?.steps ? copy.lastReply : copy.noReplyYet;
     }
-    present(phase, words, Boolean(failure));
+    present(phase, words);
+    // The dial's state, from the same branch chain the words came from.
+    const dialPhase = !data ? 'idle'
+      : phase === 'connection' ? 'dropped'
+        : waiting ? 'waiting'
+          : compacting ? (share !== null ? 'reading' : 'chase-read')
+            : prompt ? 'reading'
+              : phase === 'tool' ? 'tool'
+                : status === 'failed' ? 'failed'
+                  : phase === 'render' ? 'render'
+                    : writing ? 'writing' : 'idle';
+    dial.set({
+      phase: dialPhase,
+      share,
+      speed: writing && !unavailable && Number.isFinite(data?.live?.tps) ? Math.max(0, data.live.tps) : 0,
+      peak: data?.rates?.peak,
+      lastSpeed: Number.isFinite(prior) ? prior : local?.lastTurn?.tokensPerSecond,
+    });
     const history = data && (data.series?.v?.length || last || local?.lastTurn || writing);
-    const progress = share !== null && !(prompt && target > 0);
-    // Opening Output history in the rail enlarges the clock. Keep the prompt
-    // track, but don't draw a second output graph above the one being inspected.
-    const view = progress ? 'progress' : history && !waiting && !expandedClock?.open ? 'curve' : 'none';
-    band.dataset.view = view;
-    spark.disabled = view !== 'curve';
-    spark.classList.toggle('tight', spark.disabled);
-    rule.hidden = !progress;
-    fill.style.width = width(share);
-    clock.update(data, copy);
+    // Opening Output history in the rail enlarges the clock there; the strip
+    // never draws a second output graph above the one being inspected.
+    const showTrace = Boolean(history) && !expandedClock?.open;
+    spark.hidden = !showTrace;
+    spark.disabled = !showTrace;
+    clock.update(data, copy, dialPhase);
     paintFacts(data);
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
-    const saved = data?.recording;
-    scrollUntil = data?.series?.v?.length && !(saved?.state === 'saved' && data.generatedAt - saved.endedAt >= 60000)
+    // Keep the loop alive for the trace's own cadence only while it slides; a
+    // frozen frame is drawn once by update() and needs no frames after it.
+    scrollUntil = data?.series?.v?.length && clock.animating()
       ? performance.now() + 1500 : 0;
-    if (frame === null && canMove() && (target !== shown || (!spark.disabled && clockRunning()))) {
-      stamp = performance.now();
-      frame = requestAnimationFrame(tick);
-    }
+    kick();
   }
+  // The loop runs only while something moves: digits, the dial's springs, a
+  // chase, a flash, the ceiling, or the streaming clock's cadence.
+  function kick() {
+    if (frame !== null || !canMove()) return;
+    if (target === shown && !dial.busy() && (spark.hidden || spark.disabled || !clockRunning())) return;
+    stamp = performance.now();
+    frame = requestAnimationFrame(tick);
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
 
   function reset() {
     if (frame !== null) cancelAnimationFrame(frame);
     frame = null;
     first = true;
     root.setAttribute('data-still', '');
-    for (const motion of [labelMotion, capMotion, receiptMotion]) motion?.cancel();
-    labelMotion = capMotion = receiptMotion = null;
+    for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
+    labelMotion = receiptMotion = null;
     openKey = activityNode = priorEnd = target = shown = null;
     activity = '';
     unfolded = priorBusy = false;
+    receipt.hidden = true;
+    receipt.classList.remove('on');
+    receipt.dataset.body = '';
+    dial.reset();
     clock.reset();
     render(null);
   }
@@ -371,13 +433,15 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     hero.title = copy.facts;
     rows.setAttribute('aria-label', copy.facts);
     usage?.setAttribute('aria-label', copy.sessionTotals);
+    syncTheme();
     render(current, message);
   }
   reducedMotion.addEventListener('change', () => {
     if (reducedMotion.matches) {
-      for (const motion of [labelMotion, capMotion, receiptMotion]) motion?.cancel();
+      for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
       labelMotion = null;
       state.hidden = activityNode !== state;
+      dial.still();
     }
     render(current, message);
   });
@@ -388,6 +452,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     requestAnimationFrame(() => render(current, message));
   }).observe(element);
   expandedClock?.addEventListener('toggle', () => render(current, message));
+  syncTheme();
   reset();
   return { render, reset, configure, get seconds() { return clock.seconds; } };
 }

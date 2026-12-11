@@ -19,7 +19,7 @@
 }
 .totals-grid .cell-value {
   color: var(--oc-fg);
-  font-size: var(--counter-size, 1rem);
+  font-size: var(--counter-size, 14px);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.25;

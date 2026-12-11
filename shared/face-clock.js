@@ -1,14 +1,20 @@
-import { createCurveMotion, nextScale, seriesPoints, smoothPath } from './chart.js';
-import { drawPromptBands, reducedMotion, replayEnd } from './readings.js';
+import { createCurveMotion, nextScale, seriesPoints, smoothSegments } from './chart.js';
+import { reducedMotion, replayEnd } from './readings.js';
+import { readPalette, rgba } from './instrument.js';
 
-// The width follows Work Status. Draw in CSS pixels so a fold or a wider rail
-// never stretches the stroke; the left fade and flat tint are Gauge 1.6's.
-export function mountClock(button, onWindow) {
-  const svg = button.querySelector('svg');
-  const line = svg.querySelector('.spark-line');
-  const area = svg.querySelector('.spark-area');
-  const marks = svg.querySelector('.prompt-marks');
+// The strip's trace: Gauge 3's Instrument drawing (area gradient, gradient
+// line, prompt bands) on a canvas, over the clock's own window, points and
+// ended-axis pipeline. The width follows Work Status; it draws in CSS pixels
+// so a fold or a wider rail never stretches the stroke.
+const HEIGHT = 30;
+const TOP = 3;
+const BOTTOM = 2;
+
+export function mountClock(button, onWindow, root) {
+  const canvas = button.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
   const label = button.querySelector('.win');
+  let palette = readPalette(root);
   const motion = createCurveMotion();
   const windows = [30, 300, 3600];
   let seconds = windows[0];
@@ -19,44 +25,131 @@ export function mountClock(button, onWindow) {
   let drawn = 0;
   let end = null;
   let copy;
+  let phase = 'idle';
+  let signature = '';
+  let wasMoving = false;
+
+  // The trace takes the dial's phase colour: reading and compaction amber,
+  // tool violet, render pink, everything else the writing blue.
+  const phaseColour = () => phase === 'reading' || phase === 'chase-read' ? palette.read
+    : phase === 'tool' ? palette.tool
+      : phase === 'render' ? palette.render : palette.write;
+
+  function fit() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const width = Math.max(1, canvas.getBoundingClientRect().width);
+    const bw = Math.round(width * dpr), bh = Math.round(HEIGHT * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return width;
+  }
+
+  function strokeCurve(xy) {
+    ctx.moveTo(xy[0].x, xy[0].y);
+    for (const segment of smoothSegments(xy)) {
+      ctx.bezierCurveTo(segment.c1x, segment.c1y, segment.c2x, segment.c2y, segment.x, segment.y);
+    }
+  }
+
+  function draw(width, from, span, visible, heights, bands, resting) {
+    ctx.clearRect(0, 0, width, HEIGHT);
+    // Prompt-read spans: full-height bands at 6% of their colour.
+    for (const [start, stop] of bands ?? []) {
+      if (stop <= from || start >= from + span) continue;
+      const x0 = (Math.max(from, start) - from) * width / span;
+      const x1 = (Math.min(from + span, stop) - from) * width / span;
+      if (x1 - x0 <= 0) continue;
+      ctx.fillStyle = rgba(palette.read, .06);
+      ctx.fillRect(x0, 0, x1 - x0 + .5, HEIGHT);
+    }
+    if (visible.length < 2) {
+      // No curve to draw: the settled line along the floor, as before.
+      ctx.beginPath();
+      ctx.moveTo(0, HEIGHT - BOTTOM);
+      ctx.lineTo(width, HEIGHT - BOTTOM);
+      ctx.strokeStyle = resting ? rgba(palette.muted, .8) : rgba(phaseColour(), .45);
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      return;
+    }
+    const xy = heights.map(point => ({
+      x: (point.t - from) * width / span,
+      y: HEIGHT - BOTTOM - Math.min(1, Math.max(0, point.v)) * (HEIGHT - TOP - BOTTOM),
+    }));
+    // A stopped recording ends on the floor even while its earlier points ease.
+    if (visible.at(-1).v === 0) xy.at(-1).y = HEIGHT - BOTTOM;
+    const colour = phaseColour();
+    const area = ctx.createLinearGradient(0, 0, 0, HEIGHT);
+    area.addColorStop(0, rgba(colour, .30));
+    area.addColorStop(1, rgba(colour, 0));
+    ctx.beginPath();
+    strokeCurve(xy);
+    ctx.lineTo(xy.at(-1).x, HEIGHT);
+    ctx.lineTo(xy[0].x, HEIGHT);
+    ctx.closePath();
+    ctx.fillStyle = area;
+    ctx.fill();
+    const line = ctx.createLinearGradient(0, 0, width, 0);
+    line.addColorStop(0, rgba(colour, .25));
+    line.addColorStop(1, rgba(colour, 1));
+    ctx.beginPath();
+    strokeCurve(xy);
+    ctx.strokeStyle = resting ? rgba(palette.muted, .8) : line;
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+
+  // The window's right edge slides toward the present only while a turn is
+  // actively producing samples. Once a turn ends — or under reduced motion — it
+  // pins to the last sample and the frame freezes, so an idle face draws nothing
+  // however often answers arrive (§5).
+  const sliding = () => end === null && !reducedMotion.matches
+    && (state?.status === 'streaming' || Boolean(state?.turn?.active));
 
   function paint(stamp, force = false) {
     if (!state || button.disabled) return;
-    const moving = !reducedMotion.matches && end === null;
+    const moving = sliding();
     const interval = state.status === 'streaming' && seconds === 30 ? 30 : 200;
-    if (!force && (!moving || stamp - drawn < interval)) return;
+    // While a reply streams, redraw on the clock's own cadence. At rest, the
+    // picture is computed and compared: nothing is drawn unless it changed,
+    // the window just came to rest (its eased heights snap once), or a caller
+    // forces it. Idle frames stay zero however often answers arrive.
+    if (moving && !force && stamp - drawn < interval) return;
+    const settle = !moving && wasMoving;
+    wasMoving = moving;
     const elapsed = moving ? Math.min(1500, Math.max(0, stamp - received)) : 0;
     const span = seconds * 1000;
     const latest = points.at(-1)?.t;
-    const snapshotEdge = reducedMotion.matches && latest && state.generatedAt - latest < span ? latest : state.generatedAt;
-    const now = end ?? snapshotEdge + elapsed;
+    // A replay pins to its fixed ended timestamp; a live turn slides to the
+    // present; a frozen frame pins to the last sample inside the window.
+    const now = end !== null ? end
+      : moving ? state.generatedAt + elapsed
+        : latest && state.generatedAt - latest < span ? latest : state.generatedAt;
     const from = now - span;
-    const width = Math.max(1, svg.clientWidth);
-    const height = 18;
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    drawPromptBands(marks, state.gauge?.bands, from, now, width);
+    const width = fit();
     const visible = points.filter(point => point.t >= from && point.t <= now);
     const peak = Math.max(1, ...visible.map(point => point.v));
     ceiling = moving ? nextScale(ceiling, [peak], Math.min(200, stamp - drawn)) : peak;
     drawn = stamp;
     const heights = motion(visible.map(point => ({ t: point.t, v: point.v / ceiling })), stamp, !moving);
     const resting = !visible.some(point => point.v > 0);
-    button.toggleAttribute('data-resting', resting);
-    let path = `M0,17 H${width}`;
-    let fill = '';
-    if (!resting) {
-      const xy = heights.map(point => ({ x: (point.t - from) * width / span, y: 17 - 16 * point.v }));
-      // A stopped recording ends on the floor even while its earlier points ease.
-      if (visible.at(-1).v === 0) xy.at(-1).y = 17;
-      path = smoothPath(xy);
-      fill = `${path} L${xy.at(-1).x.toFixed(1)},18 L${xy[0].x.toFixed(1)},18 Z`;
-    }
-    if (line.getAttribute('d') !== path) line.setAttribute('d', path);
-    if (area.getAttribute('d') !== fill) area.setAttribute('d', fill);
+    const bands = state.gauge?.bands;
+    const next = [seconds, end ?? '', canvas.width, canvas.height, phase, resting,
+      visible.length, visible[0]?.t ?? 0, visible.at(-1)?.t ?? 0, visible.at(-1)?.v ?? 0,
+      Math.round(ceiling * 10), bands?.length ?? 0, bands?.at(-1)?.[1] ?? 0].join('|');
+    // At rest the picture is compared and drawn only when it changed; while the
+    // window slides it is drawn on the cadence above, eased, every time.
+    if (!force && !moving && !settle && next === signature) return;
+    signature = next;
+    draw(width, from, span, visible, heights, bands, resting);
   }
 
-  function update(data, labels) {
+  function update(data, labels, nextPhase, force = false) {
     const at = performance.now();
+    if (nextPhase) phase = nextPhase;
     if (state !== data) received = at;
     state = data;
     copy = labels;
@@ -67,23 +160,38 @@ export function mountClock(button, onWindow) {
     label.textContent = end === null ? windowLabel : `${windowLabel} · ${copy.ended}`;
     button.setAttribute('aria-label', `${copy.clockAria}: ${label.textContent}`);
     button.title = end === null ? label.textContent : `${label.textContent} · ${new Date(end).toLocaleString()}`;
-    paint(at, true);
+    paint(at, force);
   }
 
   function reset() {
     seconds = windows[0];
     ceiling = 1;
     state = null;
+    phase = 'idle';
+    signature = '';
+    wasMoving = false;
     motion([], 0);
-    for (const path of [line, area, marks]) path.removeAttribute('d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  /** A theme flipped: re-read the tokens and redraw the settled frame. */
+  function retheme() {
+    palette = readPalette(root);
+    signature = '';
+    paint(performance.now(), true);
   }
 
   button.addEventListener('click', () => {
     seconds = windows[(windows.indexOf(seconds) + 1) % windows.length];
     ceiling = 1;
     motion([], 0);
-    update(state, copy);
+    update(state, copy, undefined, true);
     onWindow?.();
   });
-  return { update, paint, reset, get seconds() { return seconds; } };
+  /** True while the trace itself moves: a live window edge or a streaming cadence. */
+  function animating() {
+    return sliding();
+  }
+
+  return { update, paint, reset, retheme, animating, get seconds() { return seconds; } };
 }
