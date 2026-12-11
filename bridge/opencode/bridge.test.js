@@ -19,9 +19,10 @@ function source(parts) {
   return { response: new Response(new ReadableStream({ pull(c) { reads++; if (parts.length) c.enqueue(parts.shift()); else c.close(); }, cancel(reason) { cancelled = reason; } }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream', 'x-test': 'preserved' } }), get reads() { return reads; }, get cancelled() { return cancelled; } };
 }
 const event = (extra = {}) => ({ sessionID: 'ses_private', kind: 'primary', model: { providerID: 'splish', id: 'alias/model' }, request: new Request('http://127.0.0.1:8000/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-opencode-session-id': 'ses_private', authorization: 'Bearer secret-token' }, body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'PRIVATE PROMPT' }] }) }), ...extra });
-async function setup(store = memory(), shared = {}, version = '2.0.25') {
+const refusing = async () => new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+async function setup(store = memory(), shared = {}, version = '2.0.25', fetchImpl = refusing) {
   const hooks = new Map(), options = [];
-  const dispose = await makePlugin({ storeFactory: () => store, shared })
+  const dispose = await makePlugin({ storeFactory: () => store, shared, fetchImpl })
     .setup({ app: { version }, session: { hook: async (name, callback, filter) => { hooks.set(name, callback); options.push(filter); } } });
   return { hooks, options, store, dispose };
 }
@@ -132,6 +133,72 @@ test('the closing figures are read from the Anthropic and Responses dialects too
     assert.deepEqual(saved[0].done, { tokens: 412, ms: 8240, tps: 50 }, dialect);
     assert.equal((await reader.read()).done, true, dialect);
   }
+});
+
+// oMLX's usage chunk, as its server writes it — the figures its own chat
+// window shows when the reply lands (measured against a live oMLX 0.8.6).
+const omlxUsage = { prompt_tokens: 58, completion_tokens: 24, total_tokens: 82, input_tokens: 58, output_tokens: 24,
+  prompt_tokens_details: { cached_tokens: 32 }, completion_tokens_details: { reasoning_tokens: 24 },
+  time_to_first_token: 0.09, total_time: 0.43, prompt_eval_duration: 0.09, generation_duration: 0.33,
+  prompt_tokens_per_second: 274.33, generation_tokens_per_second: 72.63 };
+
+test('an oMLX reply lands on its usage chunk with no timings frame at all', async () => {
+  const store = memory();
+  const parts = [
+    encode(`data: ${JSON.stringify({ model: 'canonical/model', choices: [{ index: 0, delta: { content: 'Hi' } }] })}\n\n`),
+    encode(`data: ${JSON.stringify({ model: 'canonical/model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`),
+    encode(`data: ${JSON.stringify({ model: 'canonical/model', choices: [], usage: omlxUsage })}\n\n`),
+    encode('data: [DONE]\n\n'),
+  ];
+  const reader = observeStream(source(parts).response, { metadata, store }).body.getReader();
+  const total = parts.length; // source() shifts `parts` as it enqueues them
+  for (let i = 0; i < total; i += 1) await reader.read();
+  const saved = [...store.entries.values()];
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].done, { tokens: 24, ms: 330, tps: 72.63 });
+  assert.equal(saved[0].requestID.endsWith(':done'), true);
+  assert.ok(!JSON.stringify(saved).match(/canonical\/model/));
+});
+
+test('a usage chunk without a rate leaves nothing behind', async () => {
+  const store = memory();
+  const parts = [
+    encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'x' } }] })}\n\n`),
+    encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`),
+    encode(`data: ${JSON.stringify({ choices: [], usage: { completion_tokens: 24 } })}\n\n`),
+    encode('data: [DONE]\n\n'),
+  ];
+  const reader = observeStream(source(parts).response, { metadata, store }).body.getReader();
+  const total = parts.length;
+  for (let i = 0; i < total; i += 1) await reader.read();
+  assert.equal(store.entries.size, 0);
+});
+
+test('an oMLX origin is also asked for its usage chunk', async () => {
+  const plugin = await setup(memory(), {}, '2.0.25', async (url) =>
+    url.endsWith('/api/status')
+      ? new Response(JSON.stringify({ status: 'ok', version: '0.8.6rc1', active_requests: 0, total_completion_tokens: 0 }), { headers: { 'content-type': 'application/json' } })
+      : refusing(url));
+  for (const round of [1, 2]) {
+    const input = event();
+    await plugin.hooks.get('http.request')(input);
+    assert.deepEqual(await input.request.clone().json(), { stream: true, messages: [{ role: 'user', content: 'PRIVATE PROMPT' }], return_progress: true, stream_options: { include_usage: true } }, `round ${round}`);
+  }
+  await plugin.dispose();
+  // Engines that are not oMLX get only `return_progress: true` — asserted by
+  // every version case above, whose fetches all refuse.
+});
+
+test('an origin that answers slowly is not waited for', async () => {
+  const plugin = await setup(memory(), {}, '2.0.25', async () => {
+    await new Promise(resolve => { const timer = setTimeout(resolve, 5_000); timer.unref?.(); });
+    return refusing('http://127.0.0.1:8000');
+  });
+  const started = Date.now(), input = event();
+  await plugin.hooks.get('http.request')(input);
+  assert.ok(Date.now() - started < 3_000, 'the request went on its own way');
+  assert.deepEqual(await input.request.clone().json(), { stream: true, messages: [{ role: 'user', content: 'PRIVATE PROMPT' }], return_progress: true });
+  await plugin.dispose();
 });
 
 test('a reply without timings, or with nonsense ones, leaves nothing behind', async () => {

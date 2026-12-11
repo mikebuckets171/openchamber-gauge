@@ -4,19 +4,26 @@
 // A local engine already knows how many tokens it has decoded, so this reads
 // that number instead. Splash reports it in `/metrics` as decode batches by
 // width; llama.cpp reports it per slot in `/slots`. oMLX, which fronts one
-// Splash engine per model, reports the pool's own totals in `/api/status`.
-// Each is read only while exactly one request is decoding, so the rate belongs
-// to this reply and not to another chat sharing the engine.
+// Splash engine per model, is asked differently: its stats endpoint answers
+// with the same per-request rows its own dashboard shows — prefill progress
+// while the prompt is read, then the generated tokens with the rate over
+// oMLX's own 3 s window — so Gauge can show exactly the figures oMLX shows.
+// The pool's totals in `/api/status` remain the fallback when those rows are
+// not there. Each figure is used only while exactly one request is active, so
+// it belongs to this reply and not to another chat sharing the engine.
 //
 // Nothing here starts inference, changes a request or keeps a prompt. The
 // counters are server-wide; the poller subtracts its own baseline and writes
-// only the reply's own rate to the helper's store.
+// only the reply's own figures to the helper's store.
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const MAX_RATE = 5_000;
 const DEFAULT_INTERVAL_MS = 400;
 const LIVE_TTL_MS = 2_000;
+const PREFILL_TTL_MS = 1_500;
 const PROBE_TIMEOUT_MS = 1_500;
+// oMLX's own live-rate window: `DECODE_RATE_WINDOW_S` in omlx/request.py.
+const RATE_WINDOW_MS = 3_000;
 
 const loopback = (url) => {
   try {
@@ -98,6 +105,31 @@ export function parseOmlxStatus(value) {
   return { tokens: value.total_completion_tokens, active: value.active_requests };
 }
 
+/**
+ * The active-models rows of oMLX's `/admin/api/stats`: the per-request rows
+ * its own dashboard shows. A Splash-hosted model reports them from the engine
+ * itself — prefill progress while its prompt is read, then its generated
+ * tokens and the rate over oMLX's 3 s window. A malformed body is null; a
+ * pool serving nothing is the empty list.
+ */
+export function parseOmlxRows(value) {
+  const models = value !== null && typeof value === 'object'
+    && value.active_models !== null && typeof value.active_models === 'object'
+    ? value.active_models.models : null;
+  if (!Array.isArray(models)) return null;
+  const rows = [];
+  for (const model of models) {
+    if (model === null || typeof model !== 'object') continue;
+    for (const row of Array.isArray(model.prefilling) ? model.prefilling : []) {
+      if (row !== null && typeof row === 'object') rows.push({ phase: 'prefill', processed: row.processed, total: row.total, elapsed: row.elapsed });
+    }
+    for (const row of Array.isArray(model.generating) ? model.generating : []) {
+      if (row !== null && typeof row === 'object') rows.push({ phase: 'generate', tokens: row.generated_tokens, tps: row.tokens_per_second });
+    }
+  }
+  return rows;
+}
+
 const isLlamaProps = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && typeof value.src !== 'string' && (value.error === null || typeof value.error !== 'object')
   && (typeof value.total_slots === 'number' || Array.isArray(value.slots)
@@ -140,18 +172,46 @@ export async function resolveEngine(origin, headers, model, { fetchImpl = fetch,
 }
 
 /**
- * Poll the engine's own counters while a reply streams and write its rate to
- * the helper's store. Returns a stop function; it never throws.
+ * Tokens per second over the engine's own window: the reply's token movement,
+ * capped at the last `windowMs`. A reply younger than the window is measured
+ * from its first tokens; an older one over the window alone. This is oMLX's
+ * rule (`live_decode_rate`), applied to the pool-total fallback as well so
+ * Gauge's live number and oMLX's move together.
+ */
+const windowedTps = (samples, windowMs) => {
+  if (samples.length < 2) return null;
+  const last = samples[samples.length - 1], first = samples[0];
+  let start = first;
+  for (let i = 1; i < samples.length; i += 1) {
+    if (samples[i].tokens > first.tokens) { start = samples[i - 1]; break; }
+  }
+  for (let i = samples.length - 1; i > 0; i -= 1) {
+    if (samples[i].at <= last.at - windowMs && samples[i].at >= start.at) { start = samples[i]; break; }
+  }
+  const ms = last.at - start.at;
+  if (ms <= 0 || last.tokens <= start.tokens) return null;
+  return (last.tokens - start.tokens) / (ms / 1000);
+};
+
+/**
+ * Poll the engine's own counters while a reply streams and write this reply's
+ * figures to the helper's store. Returns a stop function; it never throws.
+ *
+ * oMLX is read from its own rows first — the same figures its dashboard and
+ * chat window show — and from the pool's totals only when those rows are
+ * absent. `progressAllowed` lets a frame's own `prompt_progress` win: once
+ * one has been written the poller stops writing progress of its own.
  */
 export function createLivePoller({
   origin, headers, model, store, metadata,
   fetchImpl = fetch, now = Date.now, intervalMs = DEFAULT_INTERVAL_MS,
+  progressAllowed = () => true,
 }) {
   let stopped = false;
   let timer = null;
   let engine = null;
   let baseline = null;
-  let last = null;
+  let samples = [];
   let resolving = null;
   let resolveAttempts = 0;
 
@@ -176,6 +236,58 @@ export function createLivePoller({
     return body === null ? null : parseLlamaSlots(body);
   };
 
+  const writeCounter = (reading) => {
+    if (!reading) return;
+    const active = engine.kind === 'splash' ? reading.decoding
+      : engine.kind === 'omlx' ? reading.active : reading.processing;
+    const at = now();
+    if (baseline === null) baseline = reading.tokens;
+    const last = samples[samples.length - 1];
+    // A tick that saw nothing new carries no new rate: the window stays as it is.
+    if (last && last.at === at && last.tokens === reading.tokens) return;
+    samples.push({ at, tokens: reading.tokens });
+    // Keep everything inside the window plus the newest sample at or before
+    // its start: that sample is where a longer reply's window begins.
+    const windowStart = at - RATE_WINDOW_MS;
+    while (samples.length > 1 && samples[1].at <= windowStart) samples.shift();
+    // Only one request decoding: the rate is this reply's, not another chat's.
+    if (active === 1) {
+      const tokens = reading.tokens - baseline;
+      const tps = windowedTps(samples, RATE_WINDOW_MS);
+      if (tokens > 0 && tps !== null && tps > 0 && tps <= MAX_RATE) {
+        store.update({
+          ...metadata,
+          requestID: `${metadata.requestID}:live`,
+          kind: 'live',
+          tps: Math.round(tps * 10) / 10,
+          tokens,
+        }, LIVE_TTL_MS);
+      }
+    }
+  };
+
+  // oMLX's row is the reply itself: prefill progress while the prompt is
+  // read, then its generated tokens and oMLX's own windowed rate.
+  const writeRow = (row) => {
+    if (row.phase === 'prefill') {
+      if (!progressAllowed()) return;
+      if (!Number.isSafeInteger(row.total) || row.total <= 0
+        || !Number.isSafeInteger(row.processed) || row.processed < 0 || row.processed > row.total) return;
+      const elapsed = typeof row.elapsed === 'number' && Number.isFinite(row.elapsed) && row.elapsed >= 0 ? row.elapsed : 0;
+      store.update({ ...metadata, total: row.total, cache: 0, processed: row.processed, timeMs: Math.round(elapsed * 1000) }, PREFILL_TTL_MS);
+      return;
+    }
+    if (!Number.isSafeInteger(row.tokens) || row.tokens <= 0
+      || typeof row.tps !== 'number' || !Number.isFinite(row.tps) || row.tps <= 0 || row.tps > MAX_RATE) return;
+    store.update({
+      ...metadata,
+      requestID: `${metadata.requestID}:live`,
+      kind: 'live',
+      tps: Math.round(row.tps * 10) / 10,
+      tokens: row.tokens,
+    }, LIVE_TTL_MS);
+  };
+
   const tick = async () => {
     if (stopped) return;
     try {
@@ -192,28 +304,19 @@ export function createLivePoller({
           return;
         }
       }
-      const reading = await sample();
-      if (stopped) return;
-      if (reading) {
-        const active = engine.kind === 'splash' ? reading.decoding
-          : engine.kind === 'omlx' ? reading.active : reading.processing;
-        const at = now();
-        if (baseline === null) baseline = reading.tokens;
-        // Only one request decoding: the rate is this reply's, not another chat's.
-        if (active === 1 && last && at > last.at) {
-          const tokens = reading.tokens - baseline;
-          const tps = (reading.tokens - last.tokens) / ((at - last.at) / 1000);
-          if (tokens > 0 && Number.isFinite(tps) && tps > 0 && tps <= MAX_RATE) {
-            store.update({
-              ...metadata,
-              requestID: `${metadata.requestID}:live`,
-              kind: 'live',
-              tps: Math.round(tps * 10) / 10,
-              tokens,
-            }, LIVE_TTL_MS);
-          }
+      if (engine.kind === 'omlx') {
+        const body = await fetchImpl(`${engine.base}/admin/api/stats`, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+          .then(json).catch(() => null);
+        const rows = parseOmlxRows(body);
+        if (rows !== null) {
+          // A pool serving more than one request cannot say which row is this
+          // reply's; like the counters, Gauge stays silent for that tick.
+          if (rows.length === 1) writeRow(rows[0]);
+        } else {
+          writeCounter(await sample());
         }
-        last = { tokens: reading.tokens, at };
+      } else {
+        writeCounter(await sample());
       }
     } catch { /* a counter that cannot be read is not a failure of the reply */ }
     if (!stopped) timer = setTimeout(() => void tick(), intervalMs);
