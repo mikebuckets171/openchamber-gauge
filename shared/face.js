@@ -10,7 +10,7 @@ import { mountDial } from './instrument.js';
 import { mountCells, paintCells } from './cells.js';
 import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
-import { EASE_IN, EASE_OUT, rise, rollText } from './motion.js';
+import { EASE_IN, rise, rollText } from './motion.js';
 import { sameModelId } from './models.ts';
 import { reducedMotion, replayEnd, turnInProgress } from './readings.js';
 import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
@@ -442,7 +442,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // Only a settled figure is muted: a live phase keeps its own colour from
     // the first frame, so writing never starts grey.
     const livePhase = writing || dialPhase === 'reading' || dialPhase === 'tool'
-      || dialPhase === 'compaction' || dialPhase === 'render';
+      || dialPhase === 'compaction' || dialPhase === 'chase-read' || dialPhase === 'render';
     digits.classList.toggle('stale', !livePhase);
     // While a prompt is read or a render runs, the big number is what the dial
     // shows: how far along it is.
@@ -455,7 +455,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
     // A phase with no rate of its own counts its own seconds: a tool running, a
     // compaction, or a prompt read by an engine that reports no progress.
-    const elapsed = dialPhase === 'tool' || dialPhase === 'compaction' ? doing?.ms
+    const elapsed = phase === 'compaction' || dialPhase === 'tool' ? doing?.ms
       : dialPhase === 'reading' && share === null && readingNow ? now - readingNow.since : null;
     if (Number.isFinite(elapsed)) {
       figure = String(Math.max(0, Math.floor(elapsed / 1000)));

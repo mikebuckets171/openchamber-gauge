@@ -1035,7 +1035,7 @@ function drawLive(data) {
     stops += `<stop offset="${pct}%" stop-color="var(--g-${colour})" /><stop offset="${pct}%" stop-color="var(--g-${kind})" />`;
     colour = kind;
   }
-  if (nodes.seg.dataset.stops !== stops) {
+  if (nodes.seg && nodes.seg.dataset.stops !== stops) {
     nodes.seg.dataset.stops = stops;
     nodes.seg.innerHTML = stops;
   }
@@ -1830,7 +1830,14 @@ function render(data) {
   const lastSub = lastStep?.sub ? ' · subagent' : (data.subagents?.count ?? 0) > 0 ? ' · main' : '';
   const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
   const engine = data.gauge?.engineTps;
-  if (engine > 0 || Number.isFinite(lastStep?.tps)) {
+  const heroAvg = data.gauge?.lastTurn?.tokensPerSecond;
+  const engineAvg = data.gauge?.lastTurn?.engineAverage && Number.isFinite(heroAvg) ? heroAvg : null;
+  if (engineAvg > 0) {
+    // The hero's figure is the engine's own mean, so the line under it leads
+    // with the same number instead of a second, different speed.
+    ui.lastRate.textContent = `avg ${engineAvg.toFixed(1)} tok/s`;
+    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
+  } else if (engine > 0 || Number.isFinite(lastStep?.tps)) {
     ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} tok/s` : `last ${Math.round(lastStep.tps)} tok/s`;
     ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
   } else {

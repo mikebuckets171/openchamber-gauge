@@ -110,10 +110,97 @@ try {
       // The rows enter one after another, sixty milliseconds apart.
       assert.equal(await status.locator('[data-fact="memory"]').evaluate(el => getComputedStyle(el).animationDelay), '0.12s');
     }
+    // D1: a reading with no engine progress counts its own seconds, never a
+    // made-up percentage, and never falls back to the last step's speed.
+    await pick('Read (no %)');
+    for (const view of [status, rail]) {
+      await view.getByText('reading prompt', { exact: true }).waitFor();
+      assert.equal(await view.locator('.unit').innerText(), 's');
+      assert.match(await view.locator('.value').innerText(), /^\d+$/);
+      assert.equal(/last step/i.test(await view.locator('.state').innerText()), false);
+      const dial = await view.locator('canvas.dial').evaluate(async el => {
+        const until = performance.now() + 4000;
+        while (performance.now() < until) {
+          const d = el.__gaugeDial();
+          if (d.phase === 'reading' && Math.abs(d.pos) < .01) return d;
+          await new Promise(done => requestAnimationFrame(done));
+        }
+        return el.__gaugeDial();
+      });
+      assert.equal(dial.phase, 'reading');
+      assert.ok(Math.abs(dial.pos) < .01, `needle parked at ${dial.pos}`);
+    }
+    // D2: a tool counts its own seconds, in its own colour, not "0 tok/s".
+    await pick('Run tool');
+    for (const view of [status, rail]) {
+      await view.getByText(/Running shell/).first().waitFor();
+      assert.equal(await view.locator('.unit').innerText(), 's');
+      assert.equal(await view.locator('.value').innerText(), '12');
+      assert.equal(await view.locator('.value').evaluate(el => el.classList.contains('stale')), false);
+      assert.equal(await view.locator('.value').evaluate(el => el.getRootNode().querySelector('#root').dataset.phase), 'tool');
+    }
+    await pick('Compact');
+    for (const view of [status, rail]) {
+      await view.getByText(/Compacting/).first().waitFor();
+      assert.equal(await view.locator('.unit').innerText(), 's');
+      assert.equal(await view.locator('.value').innerText(), '40');
+    }
+    // D3: at rest every digit is one glyph in its own window, with no ghost.
+    await pick('Finish');
+    await status.getByText('Last reply', { exact: true }).waitFor();
+    for (const view of [status, rail]) {
+      const cells = await view.locator('.value').evaluate(async el => {
+        const read = () => ({
+          was: el.querySelectorAll('[data-was]').length,
+          rolling: el.querySelectorAll('.roll').length,
+          glyphs: el.querySelectorAll('.d .g').length,
+          text: el.textContent,
+        });
+        const until = performance.now() + 3000;
+        while (performance.now() < until) {
+          const now = read();
+          if (!now.was && !now.rolling) return now;
+          await new Promise(done => setTimeout(done, 50));
+        }
+        return read();
+      });
+      assert.equal(cells.was, 0, 'no ghost glyph is left behind');
+      assert.equal(cells.rolling, 0);
+      assert.equal(cells.glyphs, cells.text.length);
+    }
+    // D4: the number never goes blank between a reading and the first rate.
+    await pick('Read (%)');
+    await status.getByText(/18k new tokens/).first().waitFor();
+    const sampling = statusFrame.evaluate(async () => {
+      const value = document.querySelector('#root').shadowRoot.querySelector('.value');
+      let blank = 0, frames = 0, doubles = 0;
+      const until = performance.now() + 1400;
+      await new Promise(done => {
+        const step = () => {
+          frames += 1;
+          if (!value.textContent.trim()) blank += 1;
+          // D3: no cell may show two glyphs above half opacity at once.
+          for (const cell of value.querySelectorAll('.d')) {
+            const glyph = cell.querySelector('.g');
+            const incoming = glyph ? Number(getComputedStyle(glyph).opacity) : 0;
+            const outgoing = Number(getComputedStyle(cell, '::after').opacity);
+            if (incoming > .5 && outgoing > .5) { doubles += 1; break; }
+          }
+          if (performance.now() < until) requestAnimationFrame(step); else done();
+        };
+        requestAnimationFrame(step);
+      });
+      return { blank, frames, doubles };
+    });
+    await pick('Write');
+    const handoff = await sampling;
+    assert.ok(handoff.frames > 20, `sampled ${handoff.frames} frames`);
+    assert.equal(handoff.blank, 0, 'the headline never went blank');
+    assert.equal(handoff.doubles, 0, 'no cell showed two glyphs at once');
     await pick('Write');
     await status.locator('.sparkrow:not([disabled])').waitFor();
     // Each frame polls on its own cadence.
-    await rail.locator('.status-label').filter({hasText:'generating'}).waitFor();
+    await rail.locator('.status-label').filter({hasText:'writing'}).waitFor();
     assert.equal(await rail.locator('.sparkrow').isVisible(), false);
     await statusFrame.waitForFunction(() => {
       const root = document.querySelector('#root').shadowRoot;
@@ -136,16 +223,57 @@ try {
     }
     // A poll can move the curve and the progress value, never replay a handoff.
     for (const frame of frames) {
-      const before = await frame.evaluate(() => window.gaugeMotionProbe.readings);
+      const before = await frame.evaluate(() => ({
+        readings: window.gaugeMotionProbe.readings,
+        handoffs: window.gaugeMotionProbe.handoffs,
+      }));
       // WebKit stops animation frames below the phone viewport; bridge replies still arrive there.
-      await frame.waitForFunction(n => window.gaugeMotionProbe.readings >= n + 2, before, { polling: 100 });
-      assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.handoffs), phone ? 0 : 1);
+      await frame.waitForFunction(n => window.gaugeMotionProbe.readings >= n + 2, before.readings, { polling: 100 });
+      assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.handoffs), before.handoffs);
+    }
+    // D5: the lit arc ends at the needle, never past it.
+    for (const frame of frames) {
+      const d = await frame.evaluate(() => {
+        const host = document.querySelector('#root').shadowRoot ? document.querySelector('#root') : document.querySelector('.gauge-face');
+        return host.shadowRoot.querySelector('canvas.dial').__gaugeDial();
+      });
+      assert.equal(d.phase, 'writing');
+      assert.ok(Math.abs(d.lit - d.pos) < 1 / 24, `lit ${d.lit} vs needle ${d.pos}`);
     }
     await pick('Run tool');
     await status.getByText('Running shell · 12s', { exact: true }).waitFor();
+    await rail.locator('.status-label').filter({ hasText: 'Running shell' }).waitFor();
+    // D6: a tool recolours only its own stretch; the writing before it stays blue.
+    const segStops = await railFrame.evaluate(() =>
+      [...document.querySelectorAll('#tm-live-seg stop')].map(stop => stop.getAttribute('stop-color')));
+    assert.ok(segStops.includes('var(--g-tool)'), `tool stop: ${segStops}`);
+    assert.ok(segStops.includes('var(--g-write)'), `write stop: ${segStops}`);
+    // D8: the receipt opens its own row, so the counters glide instead of jumping.
+    const receiptsBefore = await Promise.all(frames.map(frame => frame.evaluate(() => window.gaugeMotionProbe.receipts)));
+    const gridSampling = statusFrame.evaluate(async () => {
+      const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
+      const tops = [];
+      const until = performance.now() + 1800;
+      await new Promise(done => {
+        const step = () => {
+          tops.push(grid.getBoundingClientRect().top);
+          if (performance.now() < until) requestAnimationFrame(step); else done();
+        };
+        requestAnimationFrame(step);
+      });
+      let jump = 0;
+      for (let i = 1; i < tops.length; i += 1) jump = Math.max(jump, Math.abs(tops[i] - tops[i - 1]));
+      return { jump, frames: tops.length, moved: Math.abs(tops.at(-1) - tops[0]) };
+    });
     await pick('Finish');
+    const gridMove = await gridSampling;
+    assert.ok(gridMove.frames > 20, `sampled ${gridMove.frames} frames`);
+    // The receipt's 26 px opens over 320 ms: no frame may carry the whole row.
+    // Reduce Motion is a finished still, so the row is simply there.
+    if (!phone) assert.ok(gridMove.jump <= 8, `the counter grid jumped ${gridMove.jump}px in one frame`);
+    assert.ok(gridMove.moved > 20, `the grid moved ${gridMove.moved}px`);
     await status.getByText('Last reply', {exact:true}).waitFor();
-    await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
+    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
     for (const view of [status, rail]) {
       // The landed turn's digits freeze at its final average, muted, until the
       // next turn starts; the needle sweeps back to zero.
@@ -218,8 +346,8 @@ try {
     await page.unroute('**/sample?**');
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
-    for (const frame of frames) {
-      assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.receipts), phone ? 0 : 1);
+    for (const [index, frame] of frames.entries()) {
+      assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.receipts), phone ? receiptsBefore[index] : receiptsBefore[index] + 1);
     }
     await rail.locator('.live > summary').click();
     // Folding the rail's Output history gives the strip face its trace back.
@@ -228,7 +356,7 @@ try {
     await railFrame.waitForFunction(n => window.gaugeMotionProbe.readings > n, foldedAt);
     assert.equal(await rail.locator('.live').evaluate(el => el.open), false);
     await rail.locator('.live > summary').click();
-    await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
+    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
     await rail.locator('.live-range').focus();
     await page.keyboard.press('Enter');
     await rail.locator('.axis-from').getByText('5 min ago', { exact: true }).waitFor();

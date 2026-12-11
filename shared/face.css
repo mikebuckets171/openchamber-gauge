@@ -68,7 +68,8 @@
 .value:not(.stale) { color: var(--oc-fg, inherit); }
 #root[data-phase="reading"] .value { color: var(--g-read); }
 #root[data-phase="tool"] .value { color: var(--g-tool); }
-#root[data-phase="compaction"] .value { color: var(--g-read); }
+#root[data-phase="compaction"] .value,
+#root[data-phase="chase-read"] .value { color: var(--g-read); }
 #root[data-phase="render"] .value { color: var(--g-render); }
 /* One digit's window: the glyph rolls through it and is clipped at both ends,
    with a two-pixel fade so an edge never reads as a cut. */
@@ -79,11 +80,11 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 2px, #000 calc(100% - 2px), transparent 100%);
   mask-image: linear-gradient(to bottom, transparent 0, #000 2px, #000 calc(100% - 2px), transparent 100%);
 }
-.d .g { display: block; }
+.d .g { display: inline-block; }
 /* The glyph that just left, drawn outside the node's text. */
 .d::after { content: attr(data-was); position: absolute; inset: 0; opacity: 0; pointer-events: none; }
-.d.roll .g { animation: roll-in 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * 55ms); }
-.d.roll::after { animation: roll-out 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * 55ms); }
+.d.roll .g { animation: roll-in 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
+.d.roll::after { animation: roll-out 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
 @keyframes roll-in {
   from { opacity: 0; transform: translateY(calc(var(--dir, 1) * 100%)); }
   to { opacity: 1; transform: none; }

@@ -32,14 +32,17 @@ export function rollText(node, value, { move = true, direction = 1, stagger = 0,
     if (!move || (!all && was === char)) return cell;
     cell.style.setProperty('--i', String(i));
     cell.style.setProperty('--dir', String(direction));
+    cell.style.setProperty('--stagger', `${stagger}ms`);
     if (was && was !== char) cell.dataset.was = was;
     cell.classList.add('roll');
     // The roll is over when the incoming glyph lands; the ghost goes with it.
-    cell.addEventListener('animationend', event => {
+    const done = event => {
       if (event.animationName !== 'roll-in') return;
+      cell.removeEventListener('animationend', done);
       cell.classList.remove('roll');
       delete cell.dataset.was;
-    }, { once: true });
+    };
+    cell.addEventListener('animationend', done);
     return cell;
   });
   node.replaceChildren(...slots);

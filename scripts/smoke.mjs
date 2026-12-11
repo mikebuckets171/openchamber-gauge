@@ -925,6 +925,14 @@ check(
     patched.lastTurn.tokensPerSecond !== patched.lastTurn.lastStep.tps,
     JSON.stringify({ average: patched.lastTurn.tokensPerSecond, last: patched.lastTurn.lastStep }),
   );
+  // D10: with an engine figure on every step, the hero is the engine's own
+  // token-weighted mean — the number its window shows per request.
+  check(
+    'the hero average is the engine\'s own token-weighted mean when every step has one',
+    patched.lastTurn.engineAverage === true
+      && Math.abs(patched.lastTurn.tokensPerSecond - (1110 + 1801) / (1110 / 48.1 + 1801 / 49.3)) < 0.01,
+    JSON.stringify({ average: patched.lastTurn.tokensPerSecond, engineAverage: patched.lastTurn.engineAverage }),
+  );
   fs.rmSync(path.join(PROGRESS_DIR, 'writer.json'), { force: true });
 }
 

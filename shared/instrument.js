@@ -507,6 +507,8 @@ export function mountDial(canvas, root, scaleLabel) {
       moved = true;
     }
     if (chasing()) moved = true;
+    // The reading band travels on its own clock, even through its faded ends.
+    if (banding()) moved = true;
     aim(ts);
     if (unsettled()) { relax(dt); moved = true; }
     if (moved) draw(ts);
@@ -558,7 +560,7 @@ export function mountDial(canvas, root, scaleLabel) {
     mark, markAt: ratio(lastSpeed),
     ig: Number.isFinite(ig) ? ig : null,
     env: envelope(),
-    lit: phase === 'writing' ? Math.max(spring.pos, envelope()) : null,
+    lit: phase === 'writing' ? clamp01(spring.pos) : null,
   });
 
   return { set, frame, busy, land, ignite, reset, retheme, still };
