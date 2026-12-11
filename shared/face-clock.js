@@ -53,14 +53,18 @@ export function mountClock(button, onWindow, root) {
 
   function draw(width, from, span, visible, heights, bands, resting) {
     ctx.clearRect(0, 0, width, HEIGHT);
-    // Prompt-read spans: full-height bands at 6% of their colour.
+    // Prompt-read spans: a two-pixel mark on the baseline, not a full-height
+    // band — a band read as a rendering glitch, especially in light theme.
     for (const [start, stop] of bands ?? []) {
       if (stop <= from || start >= from + span) continue;
       const x0 = (Math.max(from, start) - from) * width / span;
       const x1 = (Math.min(from + span, stop) - from) * width / span;
-      if (x1 - x0 <= 0) continue;
-      ctx.fillStyle = rgba(palette.read, .06);
-      ctx.fillRect(x0, 0, x1 - x0 + .5, HEIGHT);
+      const w = Math.max(2, x1 - x0);
+      ctx.fillStyle = rgba(palette.read, .7);
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x0, HEIGHT - 2, w, 2, 1);
+      else ctx.rect(x0, HEIGHT - 2, w, 2);
+      ctx.fill();
     }
     if (visible.length < 2) {
       // No curve to draw: the settled line along the floor, as before.

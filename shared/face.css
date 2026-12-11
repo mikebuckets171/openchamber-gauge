@@ -106,9 +106,14 @@
   position: absolute;
   top: 0;
   right: 0;
+  z-index: 1;
+  padding: 0 4px;
+  border-radius: 4px;
+  /* A knockout so the trace line passes behind the label, not through it. */
+  background: color-mix(in srgb, var(--oc-bg, #000) 88%, transparent);
   color: var(--oc-muted, #888);
   font-size: 11px;
-  line-height: 1.2;
+  line-height: 1.35;
   white-space: nowrap;
   pointer-events: none;
 }
