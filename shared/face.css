@@ -143,7 +143,14 @@
   from { opacity: 0; transform: scale(1.07); filter: blur(5px); }
   to { opacity: 1; transform: none; filter: none; }
 }
-@keyframes sweep { to { transform: translateX(100%); } }
+/* The sweep fades in and out at its edges, so nothing of it can stay in a
+   still after it crosses. */
+@keyframes sweep {
+  0% { opacity: 0; transform: translateX(-100%); }
+  20% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translateX(100%); }
+}
 
 /* The rows fold as one: the grid opens, each line enters a beat after the
    last. A memory alarm keeps its row while the rest stay folded away. */

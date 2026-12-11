@@ -66,7 +66,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let current = null, message = '', activity = '', activityNode = null;
   let labelMotion = null, receiptMotion = null;
   let shown = null, target = null, stamp = 0, frame = null;
-  let priorBusy = false, priorEnd = null;
+  let priorBusy = false, priorEnd = null, frozenAvg = null;
   const canMove = () => !first && !document.hidden && !reducedMotion.matches;
 
   // The theme arrives on <html> as data-oc-theme; mirror it onto the host so
@@ -326,8 +326,19 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const reading = prompt ? promptProgress(prompt) : null;
     const prior = local?.engineTps ?? last?.tps;
     const unavailable = streamNotice(data?.stream, copy);
+    // A landing freezes the digits: they switch at once to the landed turn's
+    // final average and stay muted there until the next turn starts, while only
+    // the needle and the ticks animate down (§3). Counting them down through
+    // the tail read as a slow reply. A dropped connection still wins: its dash
+    // replaces the frozen number.
+    const busy = Boolean(data?.turn?.active || status === 'streaming' || status === 'tool');
+    const landedTurn = data?.gauge?.lastTurn;
+    if (busy) frozenAvg = null;
+    else if (landedTurn?.endedAt && landedTurn.endedAt !== priorEnd && priorBusy
+      && Number.isFinite(landedTurn.tokensPerSecond)) frozenAvg = landedTurn.tokensPerSecond;
     target = null;
     if (!unavailable && Number.isFinite(data?.live?.tps)) target = writing ? Math.max(0, data.live.tps) : 0;
+    if (frozenAvg !== null && !unavailable) { target = shown = frozenAvg; }
     if (!canMove() || shown === null || target === null || (prompt && target === 0)) shown = target;
     text(digits, rate(shown));
     text(unit, copy.unit);
@@ -416,7 +427,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     root.setAttribute('data-still', '');
     for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
     labelMotion = receiptMotion = null;
-    openKey = activityNode = priorEnd = target = shown = null;
+    openKey = activityNode = priorEnd = target = shown = frozenAvg = null;
     activity = '';
     unfolded = priorBusy = false;
     receipt.hidden = true;
