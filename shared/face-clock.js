@@ -67,6 +67,18 @@ export function mountClock(button, onWindow, root) {
     ctx.restore();
   }
 
+  // The left edge fades out, as Gauge 1.6's trace did: the line arrives from
+  // the window's past instead of starting at a hard edge.
+  function fadeLeft(width) {
+    const fade = ctx.createLinearGradient(0, 0, width * .35, 0);
+    fade.addColorStop(0, 'rgba(0,0,0,1)');
+    fade.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, width * .35, HEIGHT);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
   function paintLine(width, from, span, visible, heights, bands, resting, live) {
     // Prompt-read spans: a two-pixel mark on the baseline, not a full-height
     // band — a band read as a rendering glitch, especially in light theme.
@@ -91,6 +103,7 @@ export function mountClock(button, onWindow, root) {
       ctx.lineWidth = 1.4;
       ctx.lineCap = 'round';
       ctx.stroke();
+      fadeLeft(width);
       return;
     }
     const xy = heights.map(point => ({
@@ -135,6 +148,7 @@ export function mountClock(button, onWindow, root) {
         ctx.fill();
       }
     }
+    fadeLeft(width);
   }
 
   // The window's right edge slides toward the present only while a turn is
