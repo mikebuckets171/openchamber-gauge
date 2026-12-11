@@ -4,6 +4,7 @@ import { compact, duration, moneyValue, percent, seconds } from '../../shared/su
 import { createCurveMotion, rateCeiling, rateTickLabel, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
 import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
+import { EASE_OUT, rise } from '../../shared/motion.js';
 import { mountFace } from '../../shared/face.js';
 import { streamNotice } from '../../shared/face-copy.js';
 import { drawPromptBands, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
@@ -88,6 +89,8 @@ let drawnSlot = 0;
 let drawnBars = [];
 let drawnHoverCol = null;
 let stableReadings = null;
+// The rail's entrance plays once per frame, not again on a chat switch.
+let entered = false;
 let landingMotion = [];
 let plotFrame = null;
 let lastPlotFrame = 0;
@@ -1683,6 +1686,23 @@ function paintPlots(stamp) {
   schedulePlots();
 }
 
+/** Sections arrive in turn, the history draws itself in and the meters stand up. */
+function enterRail() {
+  if (reducedMotion.matches) return;
+  [...ui.app.querySelectorAll('.rail-section:not([hidden]), .foot')].forEach((section, i) => {
+    rise(section, { delay: 120 + i * 90, distance: 12, duration: 700 });
+  });
+  if (ui.output.open) {
+    ui.live.parentElement.animate([{ clipPath: 'inset(-8px 100% -8px 0)' }, { clipPath: 'inset(-8px -8px -8px 0)' }],
+      { duration: 1100, delay: 220, easing: EASE_OUT, fill: 'backwards' });
+  }
+  const step = Math.min(34, 520 / Math.max(1, drawnBars.length));
+  drawnBars.forEach((bar, i) => {
+    landingMotion.push(bar.animate([{ transform: 'scaleY(0)' }, { transform: 'scaleY(1)' }],
+      { duration: 620, delay: 360 + i * step, easing: EASE_OUT, fill: 'backwards' }));
+  });
+}
+
 function render(data) {
   if (!ui) return;
   if (data.ok === false) {
@@ -1780,7 +1800,8 @@ function render(data) {
       : 'no finished step yet';
   }
 
-  paintCells(rowNodes, data);
+  paintCells(rowNodes, data, Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
+  if (!entered && !document.hidden) { entered = true; enterRail(); }
   if (landed && stableReadings && !reducedMotion.matches && !document.hidden) {
     cancelLandingMotion();
     if (ui.history.open) {

@@ -8,9 +8,9 @@ import { FACE_COPY, streamNotice } from './face-copy.js';
 import { mountClock } from './face-clock.js';
 import { mountDial } from './instrument.js';
 import { mountCells, paintCells } from './cells.js';
-import { easeToward } from './chart.js';
 import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
+import { EASE_IN, EASE_OUT, rise, rollText } from './motion.js';
 import { sameModelId } from './models.ts';
 import { reducedMotion, replayEnd, turnInProgress } from './readings.js';
 import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
@@ -68,8 +68,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let copy = FACE_COPY.en;
   let unfolded = false, openKey = null, first = true;
   let current = null, message = '', activity = '', activityNode = null;
-  let labelMotion = null, receiptMotion = null;
-  let shown = null, target = null, stamp = 0, frame = null;
+  let labelMotion = null, receiptMotion = null, receiptExit = null;
+  let stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
   // The power-on sweep runs once per frame, not again on a chat switch.
   let ignited = false;
@@ -102,7 +102,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       if (key === 'tree') visible = unfolded && current?.subagents?.running > 0;
       if (!visible && openKey === key) openKey = null;
       const opened = visible && openKey === key;
-      fact.row.hidden = !visible;
+      showRow(fact, visible);
       fact.row.inert = !visible;
       if (visible) fact.row.style.setProperty('--i', String(order++));
       fact.row.classList.toggle('open', opened);
@@ -110,6 +110,23 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       fact.detail.inert = !opened;
     }
     root.dataset.fold = open ? 'open' : 'closed';
+  }
+  function showRow(fact, visible) {
+    if (visible) {
+      fact.leaving?.cancel();
+      fact.leaving = null;
+      fact.row.hidden = false;
+    } else if (!fact.row.hidden && !fact.leaving) {
+      if (!canMove()) { fact.row.hidden = true; return; }
+      fact.leaving = fact.row.animate(
+        [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-5px)' }],
+        { duration: 260, easing: EASE_IN, fill: 'forwards' });
+      fact.leaving.onfinish = () => {
+        fact.row.hidden = true;
+        fact.leaving?.cancel();
+        fact.leaving = null;
+      };
+    }
   }
   hero.addEventListener('click', () => {
     unfolded = !unfolded;
@@ -196,24 +213,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       Number.isSafeInteger(turn?.tokens) && turn.tokens > 0
         ? `<b>${turn.tokens.toLocaleString(element.lang === 'zh' ? 'zh-CN' : 'en-US')}</b> ${copy.tokens}` : '',
     ].filter(Boolean).join(' · ') : '';
-    if (receiptBody && !busy) {
-      if (receipt.dataset.body !== receiptBody) {
-        receipt.dataset.body = receiptBody;
-        receipt.innerHTML = receiptBody;
-      }
-      if (receipt.hidden) {
-        receipt.hidden = false;
-        if (!first && landed && canMove()) {
-          receipt.classList.remove('on');
-          void receipt.offsetWidth;
-          receipt.classList.add('on');
-        }
-      }
-    } else if (!receipt.hidden) {
-      receipt.hidden = true;
-      receipt.classList.remove('on');
-      receipt.dataset.body = '';
-    }
+    showReceipt(busy ? '' : receiptBody, Boolean(landed));
     priorEnd = turn?.endedAt;
     priorBusy = busy;
     mostly('mostly', mostWasAsk ? copy.askYou : main ? copy[main] : dash);
@@ -246,7 +246,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     totalCache.style.width = width(allHit);
     if (usage) {
       usage.hidden = !data?.totals;
-      if (!usage.hidden) paintCells(cells, data);
+      if (!usage.hidden) paintCells(cells, data, canMove());
     }
 
     const mac = gauge?.mac;
@@ -272,19 +272,35 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     return Boolean(landed);
   }
 
-  // The landed average settles into place a digit at a time. The value itself
-  // changes at once; this never counts through other numbers.
-  function roll(node) {
-    node.replaceChildren(...[...node.textContent].map(char => el('span', 'roll', char)));
-    [...node.children].forEach((span, i) => span.animate(
-      [{ opacity: 0, transform: 'translateY(.45em)' }, { opacity: 1, transform: 'none' }],
-      { duration: 400, delay: i * 45, easing: 'cubic-bezier(.2, 1.5, .35, 1)', fill: 'backwards' },
-    ));
+  // The receipt opens its own space as it rises, and closes it as it leaves, so
+  // the counters below glide instead of jumping.
+  const OPEN = { height: '26px', opacity: 1, transform: 'none' };
+  const SHUT = { height: '0px', opacity: 0, transform: 'translateY(8px)' };
+  function clearReceipt() {
+    receiptExit?.cancel();
+    receiptExit = null;
+    receipt.hidden = true;
+    receipt.dataset.body = '';
+  }
+  function showReceipt(body, landed) {
+    if (body) {
+      if (receipt.dataset.body !== body) {
+        receipt.dataset.body = body;
+        receipt.innerHTML = body;
+      }
+      const returning = Boolean(receiptExit);
+      receiptExit?.cancel();
+      receiptExit = null;
+      if (!receipt.hidden && !returning) return;
+      receipt.hidden = false;
+      if (canMove()) receipt.animate([SHUT, OPEN], { duration: 620, delay: landed ? 320 : 0, easing: EASE_OUT, fill: 'backwards' });
+    } else if (!receipt.hidden && !receiptExit) {
+      if (!canMove()) { clearReceipt(); return; }
+      receiptExit = receipt.animate([OPEN, SHUT], { duration: 340, easing: EASE_OUT, fill: 'forwards' });
+      receiptExit.onfinish = clearReceipt;
+    }
   }
 
-  function animateText(node, from, to) {
-    return canMove() ? node.animate([{ opacity: from }, { opacity: to }], { duration: 200, easing: 'ease-out' }) : null;
-  }
   // The status line: one line of words under the digits, ellipsised when it
   // does not fit. A handoff crossfades; the full text stays on the title.
   function present(key, words) {
@@ -303,7 +319,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       activityNode = null;
       if (previous === state && canMove()) {
         state.setAttribute('aria-hidden', 'true');
-        labelMotion = animateText(state, 1, 0);
+        labelMotion = state.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: EASE_IN });
         labelMotion.onfinish = () => { if (!activityNode) { state.hidden = true; text(state, ''); labelMotion = null; } };
       } else {
         state.hidden = true;
@@ -312,21 +328,17 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       return;
     }
     activityNode = state;
-    if (canMove()) labelMotion = animateText(state, 0, 1);
+    if (canMove()) labelMotion = rise(state);
   }
 
   function tick(now) {
     frame = null;
     if (document.hidden) return;
     const dt = Math.min(.05, Math.max(0, (now - stamp) / 1000));
-    if (shown !== target) {
-      shown = canMove() ? easeToward(shown, target, Math.min(250, now - stamp), 140, .05) : target;
-      text(digits, rate(shown));
-    }
     const moved = dial.frame(dt, now);
     stamp = now;
     clock.paint(now);
-    if (canMove() && (moved || shown !== target || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
+    if (canMove() && (moved || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
   }
   let scrollUntil = 0;
   const clockRunning = () => performance.now() < scrollUntil;
@@ -398,20 +410,17 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
                      : status === 'streaming' ? 'writing' : 'idle';
     const writing = dialPhase === 'writing';
     const liveRate = !unavailable && Number.isFinite(data?.live?.tps) ? Math.max(0, data.live.tps) : null;
-    target = showingAverage ? averageRate : writing || liveRate === null ? liveRate : 0;
-    // Live digits can ease; after a reply, show its settled average at once.
-    if (!writing || !canMove() || shown === null || target === null) shown = target;
-    text(digits, rate(shown));
-    text(unit, `${copy.unit}${showingAverage ? ` ${copy.avg}` : writing ? ` ${copy.now}` : ''}`);
+    const target = showingAverage ? averageRate : writing || liveRate === null ? liveRate : 0;
+    let figure = rate(target);
+    let units = `${copy.unit}${showingAverage ? ` ${copy.avg}` : writing ? ` ${copy.now}` : ''}`;
     unit.hidden = target === null;
     digits.classList.toggle('stale', !writing || !(target > 0));
     // While a prompt is read or a render runs, the big number is what the dial
     // shows: how far along it is.
     root.dataset.phase = dialPhase;
     if ((dialPhase === 'reading' || dialPhase === 'render') && share !== null) {
-      target = shown = null;
-      text(digits, String(Math.round(share * 100)));
-      text(unit, '%');
+      figure = String(Math.round(share * 100));
+      units = '%';
       unit.hidden = false;
       digits.classList.remove('stale');
     }
@@ -431,9 +440,18 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     spark.disabled = !showTrace;
     clock.update(data, copy, dialPhase);
     const landed = paintFacts(data, replaying);
+    // The value changes at once and its changed digits roll in the direction it
+    // moved. A landing rolls every digit, one after another.
+    const down = Number(figure) < Number(digits.textContent);
+    // A new kind of figure arrives alone; the old one only rolls out within its own kind.
+    const sameKind = unit.textContent === units;
+    rollText(digits, figure, { move: canMove(), direction: down ? -1 : 1, all: landed && canMove(), stagger: landed ? 55 : 0, ghost: sameKind && !landed });
+    if (unit.textContent !== units) {
+      unit.textContent = units;
+      if (canMove()) rise(unit, { distance: 4, duration: 360 });
+    }
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
-    if (data && !ignited && !document.hidden) { ignited = true; dial.ignite(); }
-    if (landed && canMove()) roll(digits);
+    if (data && !ignited && !document.hidden) { ignited = true; enter(); }
     // Keep the loop alive for the trace's own cadence only while it slides; a
     // frozen frame is drawn once by update() and needs no frames after it.
     scrollUntil = data?.series?.v?.length && clock.animating()
@@ -441,11 +459,18 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     kick();
     return landed;
   }
+  // Powering on: the dial sweeps, the line draws itself, the counters follow.
+  function enter() {
+    if (reducedMotion.matches) return;
+    dial.ignite();
+    clock.reveal();
+    [...(usage?.children ?? [])].forEach((cell, i) => rise(cell, { delay: 180 + i * 45, duration: 620 }));
+  }
   // The loop runs only while something moves: digits, the dial's springs, a
   // chase, a flash, the ceiling, or the streaming clock's cadence.
   function kick() {
     if (frame !== null || !canMove()) return;
-    if (target === shown && !dial.busy() && (spark.hidden || spark.disabled || !clockRunning())) return;
+    if (!dial.busy() && (spark.hidden || spark.disabled || !clockRunning())) return;
     stamp = performance.now();
     frame = requestAnimationFrame(tick);
   }
@@ -458,12 +483,11 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     root.setAttribute('data-still', '');
     for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
     labelMotion = receiptMotion = null;
-    openKey = activityNode = priorEnd = target = shown = null;
+    openKey = activityNode = priorEnd = null;
     activity = '';
     unfolded = priorBusy = false;
-    receipt.hidden = true;
-    receipt.classList.remove('on');
-    receipt.dataset.body = '';
+    clearReceipt();
+    for (const fact of facts.values()) { fact.leaving?.cancel(); fact.leaving = null; }
     dial.reset();
     clock.reset();
     render(null);

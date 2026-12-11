@@ -8,6 +8,9 @@
   a render runs, the needle and the big number both show how far along it is.
 - New motion: a power-on sweep, a green crest when a reply lands, digits that
   drop into place, a smooth comet while tools run and a glowing head on the line.
+- Nothing snaps: digits roll like a counter, colour eases between phases,
+  ticks and the needle fade out with a short trail, rows and the receipt ease
+  open and closed, and the rail's sections arrive in turn when first opened.
 - Quieter chart grid and reference lines. The receipt no longer repeats the
   average, and captions are in sentence case.
 

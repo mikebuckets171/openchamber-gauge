@@ -232,7 +232,10 @@
       .ref.average, .steps-avg { color: var(--g-ref-avg); }
       .ref.peak, .steps-peak { color: var(--g-ref-peak); }
       .step-refs span:empty { display: none; }
-      .thin-bar { transform-box: fill-box; transform-origin: center bottom; }
+      .thin-bar, [data-bar='step'] { transform-box: fill-box; transform-origin: center bottom; }
+      /* Opening a section brings its content up, also where the height can't ease. */
+      .meter:not([data-still]) .rail-section[open] > .block { animation: section-in .5s cubic-bezier(.16, 1, .3, 1); }
+      @keyframes section-in { from { opacity: 0; transform: translateY(-6px); } }
       .block {
         display: flex;
         flex-direction: column;

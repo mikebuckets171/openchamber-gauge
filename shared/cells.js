@@ -52,7 +52,21 @@ export function mountCells(grid) {
   return nodes;
 }
 
-export function paintCells(nodes, data) {
+const lastRead = new WeakMap();
+/** Fill the grid; with `move`, a figure that changed settles in from just below. */
+export function paintCells(nodes, data, move = false) {
+  paint(nodes, data);
+  for (const { value } of nodes.values()) {
+    const next = value.textContent;
+    if (move && lastRead.has(value) && lastRead.get(value) !== next) {
+      value.animate([{ opacity: .45, transform: 'translateY(.3em)' }, { opacity: 1, transform: 'none' }],
+        { duration: 520, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+    }
+    lastRead.set(value, next);
+  }
+}
+
+function paint(nodes, data) {
   const totals = data.totals ?? {};
   const prompt = totals.prompt || 0;
   const generated = totals.generated || 0;

@@ -57,6 +57,11 @@ export const rgba = (colour, alpha) => `rgba(${colour[0]},${colour[1]},${colour[
 const mix = (a, b, k) => [0, 1, 2].map(i => Math.round(a[i] + (b[i] - a[i]) * k));
 const clamp01 = x => Math.max(0, Math.min(1, x));
 const ease = x => 1 - (1 - x) ** 3;
+const glide = x => x < .5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2;
+// The needle's spring: one small overshoot, then still.
+const STIFF = 110, DAMP = 13.5;
+// How long the power-on sweep takes up and back.
+const SWEEP_UP = .55, SWEEP_BACK = .65;
 
 /**
  * The dial on one canvas. Phases: writing, reading (a prompt, or compaction
@@ -86,8 +91,12 @@ export function mountDial(canvas, root, scaleLabel) {
   let ceiling = 50, ceilingTarget = 50;
   let pos = 0, vel = 0;
   // Clocks for the three one-off moves, in seconds; Infinity when not running.
-  let ig = Infinity, wave = Infinity, boot = Infinity;
+  let ig = Infinity, wave = Infinity, boot = Infinity, ping = Infinity;
   let fl = 0, landFrom = 0;
+  // What is drawn eases toward what is meant: colour, the lit arc, each tick's
+  // light and the needle's brightness. So nothing switches in a single frame.
+  let hue = [...palette.write], light = 0, sweep = 0;
+  const glow = new Float32Array(N), want = new Float32Array(N);
   let lastTs = 0;
   let drawnKey = '';
 
@@ -98,29 +107,95 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  /** The ignition envelope: 0→1 in 320ms cubic out, then 1→0 in 630ms. */
+  /** The ignition envelope: 0→1 in 360ms, then 1→0 in 640ms. */
   function envelope() {
     if (!Number.isFinite(ig)) return 0;
-    return ig < .32 ? ease(ig / .32) : ig < .95 ? 1 - ease((ig - .32) / .63) : 0;
+    return ig < .36 ? glide(ig / .36) : ig < 1 ? 1 - glide((ig - .36) / .64) : 0;
   }
 
   const ratio = value => clamp01(value / Math.max(1, ceiling));
   // Where the needle belongs: the live speed, the share read or rendered, or —
   // at rest — the average the big number shows.
   function targetPos() {
-    if (boot < .42) return 1;
     if (phase === 'writing') return speed / Math.max(1, ceiling);
     if (phase === 'reading' || phase === 'render') return shown;
     if (phase === 'idle') return ratio(lastSpeed);
     return 0;
   }
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
+  const booting = () => Number.isFinite(boot);
+  const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
+    : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
+      : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.write;
+  const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
+  /** How far round the arc is lit right now. */
+  function litNow() {
+    if (booting()) return clamp01(pos);
+    if (phase === 'reading' || phase === 'render') return shown;
+    return phase === 'writing' ? Math.max(pos, envelope()) : 0;
+  }
+
+  /** Work out what each tick should look like. */
+  function aim(ts) {
+    const lit = litNow();
+    const tinted = phase === 'waiting' || phase === 'failed';
+    const ghost = phase === 'idle' && !booting() ? ratio(lastSpeed) : 0;
+    // The comet: one lap of the dial every 1.5s, its head fading in so ticks
+    // never pop. Reduce Motion holds a solid block instead.
+    const chase = phase === 'tool' || phase === 'chase-read';
+    const tail = LAST / 4;
+    const head = reducedMotion.matches ? tail : (ts / 1500 % 1) * N;
+    for (let i = 0; i < N; i++) {
+      const f = i / LAST;
+      let a = 0;
+      if (tinted) a = .4;
+      else if (chase && !booting()) {
+        const d = (head - i + N) % N;
+        a = reducedMotion.matches ? (d <= tail ? 1 : 0) : d < tail ? (1 - d / tail) ** 1.3 : d > N - 1 ? d - (N - 1) : 0;
+      } else if (lit > 0) {
+        // The last tick fills in gradually, so the arc glides between ticks.
+        a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
+      } else if (f <= ghost) a = .34;
+      want[i] = a;
+    }
+  }
+
+  const unsettled = () => {
+    for (let i = 0; i < N; i++) if (Math.abs(glow[i] - want[i]) > .004) return true;
+    const to = targetHue();
+    return Math.abs(litNow() - sweep) > .002 || Math.abs(targetLight() - light) > .01
+      || Math.abs(to[0] - hue[0]) + Math.abs(to[1] - hue[1]) + Math.abs(to[2] - hue[2]) > 2;
+  };
+
+  /** Move what is drawn toward what is meant: quickly up, softly away. */
+  function relax(dt) {
+    const to = targetHue();
+    const k = Math.min(1, dt * 9);
+    for (let c = 0; c < 3; c++) hue[c] += (to[c] - hue[c]) * k;
+    light += (targetLight() - light) * Math.min(1, dt * 8);
+    const lit = litNow();
+    sweep += (lit - sweep) * Math.min(1, dt * (lit < sweep ? 11 : 28));
+    for (let i = 0; i < N; i++) {
+      glow[i] = want[i] >= glow[i] ? glow[i] + (want[i] - glow[i]) * Math.min(1, dt * 30)
+        : Math.max(want[i], glow[i] - dt * 2.8);
+    }
+    if (!unsettled()) snap();
+  }
+
+  function snap() {
+    hue = [...targetHue()];
+    light = targetLight();
+    sweep = litNow();
+    glow.set(want);
+  }
+
+  const shade = () => hue.map(Math.round);
 
   /** True while anything moves; the host's rAF loop runs only then. */
   function busy() {
     return Math.abs(vel) > .001 || Math.abs(targetPos() - pos) > .001 || Math.abs(share - shown) > .001
-      || Number.isFinite(ig) || Number.isFinite(wave) || Number.isFinite(boot) || fl > 0
-      || ceiling !== ceilingTarget || chasing();
+      || Number.isFinite(ig) || Number.isFinite(wave) || booting() || Number.isFinite(ping) || fl > 0
+      || ceiling !== ceilingTarget || chasing() || unsettled();
   }
 
   function arc(radius, from, to, colour, alpha, width) {
@@ -160,20 +235,28 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.lineCap = 'round';
   }
 
-  function drawNeedle(colour, hubColour) {
-    const angle = Math.PI + Math.max(-.02, Math.min(1.03, pos)) * Math.PI;
+  function needle(at, colour, alpha) {
+    const angle = Math.PI + Math.max(-.02, Math.min(1.03, at)) * Math.PI;
     const x = Math.cos(angle), y = Math.sin(angle);
-    const at = (along, across) => [CX + x * along - y * across, CY + y * along + x * across];
-    ctx.fillStyle = rgba(colour, 1);
+    const point = (along, across) => [CX + x * along - y * across, CY + y * along + x * across];
+    ctx.fillStyle = rgba(colour, alpha);
     ctx.beginPath();
-    ctx.moveTo(...at(-R * G.tail, G.base * .28));
-    ctx.lineTo(...at(0, G.base / 2));
-    ctx.lineTo(...at(R * G.needle, .6));
-    ctx.lineTo(...at(R * G.needle, -.6));
-    ctx.lineTo(...at(0, -G.base / 2));
-    ctx.lineTo(...at(-R * G.tail, -G.base * .28));
+    ctx.moveTo(...point(-R * G.tail, G.base * .28));
+    ctx.lineTo(...point(0, G.base / 2));
+    ctx.lineTo(...point(R * G.needle, .6));
+    ctx.lineTo(...point(R * G.needle, -.6));
+    ctx.lineTo(...point(0, -G.base / 2));
+    ctx.lineTo(...point(-R * G.tail, -G.base * .28));
     ctx.closePath();
     ctx.fill();
+  }
+
+  function drawNeedle(colour, hubColour) {
+    // A fast needle leaves a short trail, so the eye can follow where it came from.
+    if (!reducedMotion.matches && Math.abs(vel) > .5) {
+      for (let k = 3; k > 0; k--) needle(pos - vel * .016 * k, colour, .06 * (4 - k));
+    }
+    needle(pos, colour, 1);
     ctx.fillStyle = rgba(palette.bg, 1);
     ctx.strokeStyle = rgba(colour, 1);
     ctx.lineWidth = G.stroke;
@@ -202,29 +285,15 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.clearRect(0, 0, W, H);
     ctx.lineCap = 'round';
     label();
-    const booting = Number.isFinite(boot);
-    let colour = palette.write, lit = 0, tint = null, chase = false;
-    if (phase === 'reading') { lit = shown; colour = palette.read; }
-    else if (phase === 'render') { lit = shown; colour = palette.render; }
-    else if (phase === 'chase-read') { chase = true; colour = palette.read; }
-    else if (phase === 'tool') { chase = true; colour = palette.tool; }
-    else if (phase === 'waiting') tint = palette.warning;
-    else if (phase === 'failed') tint = palette.error;
-    else if (phase === 'writing') lit = Math.max(pos, envelope());
-    // The power-on sweep lights whatever the needle passes.
-    if (booting && !chase && !tint && phase !== 'dropped') lit = clamp01(pos);
-    const ghost = phase === 'idle' && !booting ? ratio(lastSpeed) : 0;
+    const colour = shade();
+    const ghost = phase === 'idle' && !booting() ? ratio(lastSpeed) : 0;
+    const chase = (phase === 'tool' || phase === 'chase-read') && !booting();
     const track = R + G.orbit;
     if (G.orbit) arc(track, 0, 1, palette.tick, palette.tick[3], 2);
-
-    // The comet: one lap of the dial every 1.5s, its head fading in so ticks
-    // never pop. Reduce Motion holds a solid block instead.
-    const tail = LAST / 4;
-    const head = reducedMotion.matches ? tail : (ts / 1500 % 1) * N;
-    if (lit > 0) bloom(0, lit, colour, 1);
-    if (ghost > 0) bloom(0, ghost, palette.write, .45);
+    if (sweep > .004) bloom(0, sweep, colour, 1);
+    if (ghost > 0) bloom(0, ghost, colour, .45);
     if (chase && !reducedMotion.matches) {
-      const front = Math.min(1, head / LAST);
+      const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
       bloom(Math.max(0, front - .22), front, colour, 1);
       if (G.orbit) {
         arc(track, Math.max(0, front - .22), front, colour, .9, 2.5);
@@ -233,31 +302,22 @@ export function mountDial(canvas, root, scaleLabel) {
       }
     }
 
+    const lit = litNow();
+    const tip = mix(colour, palette.peak, .45);
     for (let i = 0; i < N; i++) {
-      const stop = stops[i], { f } = stop;
+      const stop = stops[i];
       tickLine(stop, rgba(palette.tick, palette.tick[3]));
-      if (tint) tickLine(stop, rgba(tint, .4));
-      else if (chase) {
-        const d = (head - i + N) % N;
-        const alpha = reducedMotion.matches ? (d <= tail ? 1 : 0)
-          : d < tail ? (1 - d / tail) ** 1.3 : d > N - 1 ? d - (N - 1) : 0;
-        if (alpha > 0) tickLine(stop, rgba(colour, alpha));
-      } else if (lit > 0) {
-        // The last tick fills in gradually, so the arc glides between ticks.
-        const cover = clamp01((lit - f) * LAST + 1);
-        const front = f > lit - 1 / LAST;
-        if (cover > 0) {
-          const base = .45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2;
-          tickLine(stop, rgba(front ? mix(colour, palette.peak, .45) : colour, base * cover));
-        }
-      } else if (f <= ghost) tickLine(stop, rgba(palette.write, .34));
+      if (glow[i] > .004) {
+        const front = !chase && lit > 0 && stop.f <= lit + 1 / LAST && stop.f > lit - 1 / LAST;
+        tickLine(stop, rgba(front ? tip : colour, glow[i]));
+      }
     }
 
     // Landing: a crest runs up the arc to where the reply peaked, and leaves
     // green behind it that fades into the resting picture.
+    const top = Math.max(landFrom, ratio(lastSpeed));
     if (fl > 0) {
-      const top = Math.max(landFrom, ratio(lastSpeed));
-      const front = top * ease(Number.isFinite(wave) ? clamp01(wave) : 1);
+      const front = top * glide(Number.isFinite(wave) ? clamp01(wave) : 1);
       bloom(0, front, palette.land, 1.5 * fl);
       for (const stop of stops) {
         if (stop.f > front + .001) break;
@@ -267,22 +327,35 @@ export function mountDial(canvas, root, scaleLabel) {
       if (G.orbit) arc(track, 0, front, palette.land, fl, 2.5);
     }
 
+    // The comet has its own head, so the retreating arc doesn't keep one.
     if (G.orbit) {
-      if (lit > 0) {
-        arc(track, 0, lit, colour, .9, 2.5);
-        dot(track, lit, colour, .22, 8);
-        dot(track, lit, colour, 1, 3);
-      } else if (ghost > 0) arc(track, 0, ghost, palette.write, .4, 2.5);
+      if (sweep > .004 && lit > 0) {
+        arc(track, 0, sweep, colour, .9, 2.5);
+        dot(track, sweep, colour, .22, 8);
+        dot(track, sweep, colour, 1, 3);
+      } else if (sweep > .004) arc(track, 0, sweep, colour, .9 - .5 * (1 - light), 2.5);
+      else if (ghost > 0) arc(track, 0, ghost, colour, .4, 2.5);
       // The session's best step, held on the rim like a tachometer's marker.
-      if (best > 0 && (phase === 'writing' || phase === 'idle') && !booting) {
+      if (best > 0 && (phase === 'writing' || phase === 'idle') && !booting()) {
         dot(track, ratio(best), palette.bg, 1, 4.5);
         dot(track, ratio(best), palette.error, 1, 2.6);
       }
-    } else if (lit > 0) dot(R, lit, colour, .25, 5);
+    } else if (sweep > .004 && lit > 0) dot(R, sweep, colour, .25, 5);
 
-    const live = phase === 'writing' || phase === 'reading' || phase === 'render' || booting;
-    drawNeedle(live ? palette.peak : mix(palette.peak, palette.bg, .38),
-      live ? colour : phase === 'idle' && lastSpeed > 0 ? palette.write : palette.muted);
+    // The crest arrives with one soft ring where it stops.
+    if (Number.isFinite(ping)) {
+      const angle = Math.PI * (1 + top), r = G.orbit ? track : R;
+      const p = ease(ping);
+      ctx.strokeStyle = rgba(palette.land, .8 * (1 - p));
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(CX + Math.cos(angle) * r, CY + Math.sin(angle) * r, 2 + p * (G.orbit ? 16 : 6), 0, 7);
+      ctx.stroke();
+    }
+
+    const resting = mix(palette.peak, palette.bg, .38);
+    drawNeedle(mix(resting, palette.peak, light),
+      light > .5 ? colour : phase === 'idle' && lastSpeed > 0 ? palette.write : palette.muted);
   }
 
   /** Take one answer's worth of state. Drawing happens only when the picture changes. */
@@ -301,14 +374,16 @@ export function mountDial(canvas, root, scaleLabel) {
       // Reopening a recording or first mounting the dial doesn't replay it.
       ceiling = ceilingTarget;
       shown = share;
-      ig = wave = Infinity;
+      ig = wave = ping = Infinity;
       fl = 0;
       // The power-on sweep keeps the needle until it ends.
-      if (!Number.isFinite(boot)) { pos = targetPos(); vel = 0; }
+      if (!booting()) { pos = targetPos(); vel = 0; }
     } else {
-      if (phase === 'writing' && was !== 'writing') { ig = 0; wave = Infinity; fl = 0; }
+      if (phase === 'writing' && was !== 'writing') { ig = 0; wave = ping = Infinity; fl = 0; }
       if (phase !== 'writing') ig = Infinity;
     }
+    aim(lastTs);
+    if ((next.still || reducedMotion.matches) && !booting()) snap();
     canvas.classList.toggle('dim', phase === 'dropped');
     const key = [phase, share.toFixed(3), lastSpeed, best, ceilingTarget, reducedMotion.matches, canvas.width].join('|');
     if (key !== drawnKey || busy()) { drawnKey = key; draw(lastTs); }
@@ -318,6 +393,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function land() {
     if (reducedMotion.matches) return;
     wave = 0;
+    ping = Infinity;
     fl = 1;
     landFrom = clamp01(pos);
   }
@@ -326,7 +402,9 @@ export function mountDial(canvas, root, scaleLabel) {
   function ignite() {
     if (reducedMotion.matches || phase === 'dropped') return;
     boot = 0;
-    pos = vel = 0;
+    pos = vel = sweep = light = 0;
+    glow.fill(0);
+    aim(lastTs);
     draw(lastTs);
   }
 
@@ -345,30 +423,41 @@ export function mountDial(canvas, root, scaleLabel) {
       if (reducedMotion.matches || Math.abs(share - shown) <= .001) shown = share;
       moved = true;
     }
-    if (Number.isFinite(boot)) {
-      boot += dt;
-      if (boot >= 1.1) boot = Infinity;
-      moved = true;
-    }
     const target = targetPos();
-    if (reducedMotion.matches) {
+    if (booting()) {
+      // Up to full and back down to the reading, eased at both ends.
+      boot += dt;
+      const before = pos;
+      pos = boot < SWEEP_UP ? glide(boot / SWEEP_UP)
+        : 1 + (target - 1) * glide(clamp01((boot - SWEEP_UP) / SWEEP_BACK));
+      vel = dt > 0 ? (pos - before) / dt : 0;
+      if (boot >= SWEEP_UP + SWEEP_BACK) { boot = Infinity; vel = 0; }
+      moved = true;
+    } else if (reducedMotion.matches) {
       if (pos !== target || vel !== 0) { pos = target; vel = 0; moved = true; }
     } else if (Math.abs(vel) > .001 || Math.abs(target - pos) > .001) {
-      vel += ((target - pos) * 95 - vel * 10) * dt;
+      vel += ((target - pos) * STIFF - vel * DAMP) * dt;
       pos += vel * dt;
       moved = true;
     } else if (pos !== target || vel !== 0) { pos = target; vel = 0; moved = true; }
     if (Number.isFinite(ig)) {
       ig += dt;
-      if (ig >= .95) ig = Infinity;
+      if (ig >= 1) ig = Infinity;
       moved = true;
     }
     if (Number.isFinite(wave)) {
       wave += dt / .55;
-      if (wave >= 1) wave = Infinity;
+      if (wave >= 1) { wave = Infinity; ping = 0; }
       moved = true;
     } else if (fl > 0) { fl = Math.max(0, fl - dt * 1.1); moved = true; }
+    if (Number.isFinite(ping)) {
+      ping += dt / .7;
+      if (ping >= 1) ping = Infinity;
+      moved = true;
+    }
     if (chasing()) moved = true;
+    aim(ts);
+    if (unsettled()) { relax(dt); moved = true; }
     if (moved) draw(ts);
     return moved;
   }
@@ -377,11 +466,13 @@ export function mountDial(canvas, root, scaleLabel) {
     phase = 'idle';
     share = shown = speed = lastSpeed = best = 0;
     pos = vel = 0;
-    ig = wave = boot = Infinity;
+    ig = wave = boot = ping = Infinity;
     fl = 0;
     ceiling = ceilingTarget = 50;
     drawnKey = '';
     canvas.classList.remove('dim');
+    aim(lastTs);
+    snap();
     draw(lastTs);
   }
 
@@ -389,18 +480,22 @@ export function mountDial(canvas, root, scaleLabel) {
   function retheme() {
     palette = readPalette(root);
     drawnKey = '';
+    aim(lastTs);
+    snap();
     draw(lastTs);
   }
 
   /** Reduce Motion switched on mid-flight: settle everything to its still frame. */
   function still() {
-    ig = wave = boot = Infinity;
+    ig = wave = boot = ping = Infinity;
     fl = 0;
     ceiling = ceilingTarget;
     shown = share;
     pos = targetPos();
     vel = 0;
     drawnKey = '';
+    aim(lastTs);
+    snap();
     draw(lastTs);
   }
 

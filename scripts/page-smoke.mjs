@@ -153,7 +153,12 @@ try {
       assert.equal(await view.locator('.unit').innerText(), 'tok/s avg');
     }
     assert.equal(await bars.count(), 15);
-    // The landed turn stamps its receipt in under the trace.
+    // The landed turn raises its receipt under the trace; WebKit reads nothing
+    // from it until it has opened.
+    await statusFrame.waitForFunction(() => {
+      const receipt = document.querySelector('#root').shadowRoot.querySelector('.receipt');
+      return Math.round(receipt.getBoundingClientRect().height) === 26;
+    });
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
       'Took 48s · 1,331 tokens');
     await fact(status, 'reply').getByRole('button').click();
@@ -196,6 +201,8 @@ try {
     const sparkShot = () => statusFrame.evaluate(() => document.querySelector('#root').shadowRoot.querySelector('canvas.trace').toDataURL());
     const beforeChart = await chart.getAttribute('d');
     assert.ok(beforeChart?.includes('C'));
+    // The line eases from the render's colour first; then it must hold still.
+    await page.waitForTimeout(800);
     const beforeSpark = await sparkShot();
     const end = await railFrame.evaluate(() => window.gaugeMotionProbe.readings);
     await railFrame.waitForFunction(r => window.gaugeMotionProbe.readings >= r + 2, end);

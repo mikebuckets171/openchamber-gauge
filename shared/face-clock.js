@@ -28,6 +28,10 @@ export function mountClock(button, onWindow, root) {
   let phase = 'idle';
   let signature = '';
   let wasMoving = false;
+  // The line's colour eases between phases, and the first picture draws itself in.
+  let hue = null, hueAt = 0, mixing = false, revealAt = null;
+  const shade = () => (hue ?? phaseColour()).map(Math.round);
+  const revealed = stamp => revealAt === null ? 1 : Math.min(1, Math.max(0, (stamp - revealAt) / 1000));
 
   // The trace takes the dial's phase colour: reading and compaction amber,
   // tool violet, render pink, everything else the writing blue.
@@ -51,8 +55,19 @@ export function mountClock(button, onWindow, root) {
     }
   }
 
-  function draw(width, from, span, visible, heights, bands, resting, live) {
+  function draw(width, from, span, visible, heights, bands, resting, live, shown) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    if (shown < 1) {
+      ctx.beginPath();
+      ctx.rect(0, 0, width * (1 - (1 - shown) ** 3) + 6, HEIGHT);
+      ctx.clip();
+    }
+    paintLine(width, from, span, visible, heights, bands, resting, live);
+    ctx.restore();
+  }
+
+  function paintLine(width, from, span, visible, heights, bands, resting, live) {
     // Prompt-read spans: a two-pixel mark on the baseline, not a full-height
     // band — a band read as a rendering glitch, especially in light theme.
     for (const [start, stop] of bands ?? []) {
@@ -72,7 +87,7 @@ export function mountClock(button, onWindow, root) {
       ctx.beginPath();
       ctx.moveTo(0, HEIGHT - BOTTOM);
       ctx.lineTo(width, HEIGHT - BOTTOM);
-      ctx.strokeStyle = resting ? rgba(palette.muted, .8) : rgba(phaseColour(), .45);
+      ctx.strokeStyle = resting ? rgba(palette.muted, .8) : rgba(shade(), .45);
       ctx.lineWidth = 1.4;
       ctx.lineCap = 'round';
       ctx.stroke();
@@ -84,7 +99,7 @@ export function mountClock(button, onWindow, root) {
     }));
     // A stopped recording ends on the floor even while its earlier points ease.
     if (visible.at(-1).v === 0) xy.at(-1).y = HEIGHT - BOTTOM;
-    const colour = phaseColour();
+    const colour = shade();
     const area = ctx.createLinearGradient(0, 0, 0, HEIGHT);
     area.addColorStop(0, rgba(colour, .30));
     area.addColorStop(1, rgba(colour, 0));
@@ -128,12 +143,25 @@ export function mountClock(button, onWindow, root) {
   function paint(stamp, force = false) {
     if (!state || button.disabled) return;
     const moving = sliding();
-    const interval = state.status === 'streaming' && seconds === 30 ? 30 : 200;
+    // A live 30s window follows every display frame.
+    const interval = state.status === 'streaming' && seconds === 30 ? 0 : 200;
     // While a reply streams, redraw on the clock's own cadence. At rest, the
     // picture is computed and compared: nothing is drawn unless it changed,
     // the window just came to rest (its eased heights snap once), or a caller
     // forces it. Idle frames stay zero however often answers arrive.
-    if (moving && !force && stamp - drawn < interval) return;
+    const goal = phaseColour();
+    if (!hue || reducedMotion.matches) hue = [...goal];
+    else {
+      const k = Math.min(1, Math.max(0, stamp - hueAt) / 1000 * 9);
+      for (let c = 0; c < 3; c++) hue[c] += (goal[c] - hue[c]) * Math.min(.3, k);
+    }
+    hueAt = stamp;
+    mixing = goal.some((value, c) => Math.abs(value - hue[c]) > 2);
+    if (!mixing) hue = [...goal];
+    const reveal = reducedMotion.matches ? 1 : revealed(stamp);
+    if (reveal >= 1) revealAt = null;
+    const changing = mixing || reveal < 1;
+    if (moving && !force && !changing && stamp - drawn < interval) return;
     const settle = !moving && wasMoving;
     wasMoving = moving;
     const elapsed = moving ? Math.min(1500, Math.max(0, stamp - received)) : 0;
@@ -159,9 +187,9 @@ export function mountClock(button, onWindow, root) {
       Math.round(ceiling * 10), bands?.length ?? 0, bands?.at(-1)?.[1] ?? 0].join('|');
     // At rest the picture is compared and drawn only when it changed; while the
     // window slides it is drawn on the cadence above, eased, every time.
-    if (!force && !moving && !settle && next === signature) return;
+    if (!force && !moving && !settle && !changing && next === signature) return;
     signature = next;
-    draw(width, from, span, visible, heights, bands, resting, moving);
+    draw(width, from, span, visible, heights, bands, resting, moving, reveal);
   }
 
   function update(data, labels, nextPhase, force = false) {
@@ -187,6 +215,9 @@ export function mountClock(button, onWindow, root) {
     phase = 'idle';
     signature = '';
     wasMoving = false;
+    hue = null;
+    mixing = false;
+    revealAt = null;
     motion([], 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   }
@@ -195,6 +226,7 @@ export function mountClock(button, onWindow, root) {
   function retheme() {
     palette = readPalette(root);
     signature = '';
+    hue = null;
     paint(performance.now(), true);
   }
 
@@ -205,10 +237,17 @@ export function mountClock(button, onWindow, root) {
     update(state, copy, undefined, true);
     onWindow?.();
   });
-  /** True while the trace itself moves: a live window edge or a streaming cadence. */
-  function animating() {
-    return sliding();
+  /** Draw the line in from the left, with the dial's power-on sweep. */
+  function reveal() {
+    if (reducedMotion.matches || !state) return;
+    revealAt = performance.now();
+    paint(revealAt);
   }
 
-  return { update, paint, reset, retheme, animating, get seconds() { return seconds; } };
+  /** True while the trace itself moves: a live window edge, a colour change or the draw-in. */
+  function animating() {
+    return sliding() || mixing || revealAt !== null;
+  }
+
+  return { update, paint, reset, retheme, reveal, animating, get seconds() { return seconds; } };
 }
