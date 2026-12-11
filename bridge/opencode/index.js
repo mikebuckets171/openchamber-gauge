@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import { createStore, key } from './store.js';
 import { observeStream } from './stream.js';
-import { resolveEngine } from './live.js';
+import { omlxRequestID, resolveEngine } from './live.js';
 import { createProgressLookup, progressEndpoint } from './providers.js';
 
 const SHARED = Symbol.for('gauge.prompt-progress.1');
@@ -103,14 +103,22 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
       // the answer decides which option Gauge adds to the request. A request
       // never waits for a slow engine — the answer arrives for the next one.
       const KIND_TTL_MS = 60_000, FIRST_LOOK_MS = 1_000, engineKinds = new Map();
+      // The last kind an origin answered with, kept however long it took. An
+      // engine that has answered once keeps the options Gauge adds for it: a
+      // slow answer must not send the next request out without them.
+      const knownKinds = new Map();
       const engineKind = async (target, event) => {
         const hit = engineKinds.get(target.origin);
+        const known = knownKinds.get(target.origin) ?? null;
         const entry = hit && Date.now() - hit.at < KIND_TTL_MS ? hit
-          : { at: Date.now(), value: resolveEngine(target.origin, event.request.headers, event.model.id, { fetchImpl })
-            .then(found => found?.kind ?? null, () => null) };
+          : { at: Date.now(), known, value: resolveEngine(target.origin, event.request.headers, event.model.id, { fetchImpl })
+            .then(found => { const kind = found?.kind ?? null; if (kind) knownKinds.set(target.origin, kind); return kind; }, () => null) };
         engineKinds.set(target.origin, entry);
         const soon = new Promise(resolve => { const timer = setTimeout(() => resolve(null), FIRST_LOOK_MS); timer.unref?.(); });
-        return await Promise.race([entry.value, soon]);
+        const asked = await Promise.race([entry.value, soon]);
+        // No answer within the request's own patience is not "no engine": what
+        // this origin said last time is the better guess than nothing.
+        return asked ?? entry.known ?? null;
       };
       try {
         const filter = config ? [{ providerID: config.providerID }] : [];
@@ -140,8 +148,12 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
           const requestID = randomUUID();
           const metadata = { requestID, sessionKey: key('session', event.sessionID), providerID: target.providerID,
             endpointKey: target.endpointKey, modelKey: key('model', event.model.id), kind: event.kind };
+          // oMLX names every request it serves, in this response's own headers and
+          // in each row of its active-models card. That id is how the poller picks
+          // this reply's row out of a pool serving several chats at once.
           event.response = observeStream(event.response, { metadata, store, signal: event.request.signal,
-            live: { origin: target.origin, headers: event.request.headers, model: event.model.id, fetchImpl },
+            live: { origin: target.origin, headers: event.request.headers, model: event.model.id, fetchImpl,
+              engineRequestID: omlxRequestID(event.response) },
             onObserver: finish => active.set(requestID, finish), onClose: () => active.delete(requestID) });
         }, ...filter);
         return teardown;

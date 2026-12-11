@@ -22,6 +22,8 @@ const DEFAULT_INTERVAL_MS = 400;
 const LIVE_TTL_MS = 2_000;
 const PREFILL_TTL_MS = 1_500;
 const PROBE_TIMEOUT_MS = 1_500;
+/** How many times one reply keeps asking an engine that has not answered yet. */
+const MAX_RESOLVE_ATTEMPTS = 12;
 // oMLX's own live-rate window: `DECODE_RATE_WINDOW_S` in omlx/request.py.
 const RATE_WINDOW_MS = 3_000;
 
@@ -111,6 +113,11 @@ export function parseOmlxStatus(value) {
  * itself — prefill progress while its prompt is read, then its generated
  * tokens and the rate over oMLX's 3 s window. A malformed body is null; a
  * pool serving nothing is the empty list.
+ *
+ * Each row carries the engine's own `request_id`, which is the same id oMLX
+ * answers the request's own response headers with (`X-oMLX-Request-ID`). That
+ * is what tells one chat's row from another's: the card lists every request
+ * the pool is serving, and on a Mac with two chats open both are in it at once.
  */
 export function parseOmlxRows(value) {
   const models = value !== null && typeof value === 'object'
@@ -121,14 +128,26 @@ export function parseOmlxRows(value) {
   for (const model of models) {
     if (model === null || typeof model !== 'object') continue;
     for (const row of Array.isArray(model.prefilling) ? model.prefilling : []) {
-      if (row !== null && typeof row === 'object') rows.push({ phase: 'prefill', processed: row.processed, total: row.total, elapsed: row.elapsed });
+      if (row !== null && typeof row === 'object') rows.push({
+        phase: 'prefill', processed: row.processed, total: row.total, elapsed: row.elapsed,
+        requestId: typeof row.request_id === 'string' ? row.request_id : null,
+      });
     }
     for (const row of Array.isArray(model.generating) ? model.generating : []) {
-      if (row !== null && typeof row === 'object') rows.push({ phase: 'generate', tokens: row.generated_tokens, tps: row.tokens_per_second });
+      if (row !== null && typeof row === 'object') rows.push({
+        phase: 'generate', tokens: row.generated_tokens, tps: row.tokens_per_second,
+        requestId: typeof row.request_id === 'string' ? row.request_id : null,
+      });
     }
   }
   return rows;
 }
+
+/** The id oMLX names this very request by, from its own response headers. */
+export const omlxRequestID = (response) => {
+  const value = response?.headers?.get?.('x-omlx-request-id');
+  return typeof value === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(value) ? value : null;
+};
 
 const isLlamaProps = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && typeof value.src !== 'string' && (value.error === null || typeof value.error !== 'object')
@@ -198,14 +217,20 @@ const windowedTps = (samples, windowMs) => {
  * figures to the helper's store. Returns a stop function; it never throws.
  *
  * oMLX is read from its own rows first — the same figures its dashboard and
- * chat window show — and from the pool's totals only when those rows are
- * absent. `progressAllowed` lets a frame's own `prompt_progress` win: once
- * one has been written the poller stops writing progress of its own.
+ * chat window show — and from the pool's totals only when no row of ours is
+ * there. `engineRequestID` is the id oMLX named this request by in its response
+ * headers: the card lists every request the pool is serving, so with the id the
+ * row that carries it is this reply's whatever else is running, and a row that
+ * carries someone else's id is never written to this chat's store. Without an
+ * id (an engine that names nothing) Gauge keeps the old rule, which is that a
+ * pool serving exactly one request can say the row is ours.
+ * `progressAllowed` lets a frame's own `prompt_progress` win: once one has been
+ * written the poller stops writing progress of its own.
  */
 export function createLivePoller({
   origin, headers, model, store, metadata,
   fetchImpl = fetch, now = Date.now, intervalMs = DEFAULT_INTERVAL_MS,
-  progressAllowed = () => true,
+  progressAllowed = () => true, engineRequestID = null,
 }) {
   let stopped = false;
   let timer = null;
@@ -267,18 +292,19 @@ export function createLivePoller({
   };
 
   // oMLX's row is the reply itself: prefill progress while the prompt is
-  // read, then its generated tokens and oMLX's own windowed rate.
+  // read, then its generated tokens and oMLX's own windowed rate. Answers
+  // whether anything was written for it.
   const writeRow = (row) => {
     if (row.phase === 'prefill') {
-      if (!progressAllowed()) return;
+      if (!progressAllowed()) return false;
       if (!Number.isSafeInteger(row.total) || row.total <= 0
-        || !Number.isSafeInteger(row.processed) || row.processed < 0 || row.processed > row.total) return;
+        || !Number.isSafeInteger(row.processed) || row.processed < 0 || row.processed > row.total) return false;
       const elapsed = typeof row.elapsed === 'number' && Number.isFinite(row.elapsed) && row.elapsed >= 0 ? row.elapsed : 0;
       store.update({ ...metadata, total: row.total, cache: 0, processed: row.processed, timeMs: Math.round(elapsed * 1000) }, PREFILL_TTL_MS);
-      return;
+      return true;
     }
     if (!Number.isSafeInteger(row.tokens) || row.tokens <= 0
-      || typeof row.tps !== 'number' || !Number.isFinite(row.tps) || row.tps <= 0 || row.tps > MAX_RATE) return;
+      || typeof row.tps !== 'number' || !Number.isFinite(row.tps) || row.tps <= 0 || row.tps > MAX_RATE) return false;
     store.update({
       ...metadata,
       requestID: `${metadata.requestID}:live`,
@@ -286,6 +312,7 @@ export function createLivePoller({
       tps: Math.round(row.tps * 10) / 10,
       tokens: row.tokens,
     }, LIVE_TTL_MS);
+    return true;
   };
 
   const tick = async () => {
@@ -296,11 +323,12 @@ export function createLivePoller({
         engine = await resolving;
         resolving = null;
         if (!engine) {
-          // A probe that failed once may be a cold engine; try a couple more
-          // times before giving up on this reply.
+          // A probe that failed once may be a cold engine, or an engine too busy
+          // mid-prefill to answer: keep asking while the reply is open, just
+          // less often. Giving up early lost the whole reply's reading.
           resolveAttempts += 1;
-          if (resolveAttempts >= 3) { stop(); return; }
-          if (!stopped) timer = setTimeout(() => void tick(), intervalMs);
+          if (resolveAttempts >= MAX_RESOLVE_ATTEMPTS) { stop(); return; }
+          if (!stopped) timer = setTimeout(() => void tick(), resolveAttempts >= 3 ? Math.min(intervalMs * 5, 2_000) : intervalMs);
           return;
         }
       }
@@ -308,13 +336,17 @@ export function createLivePoller({
         const body = await fetchImpl(`${engine.base}/admin/api/stats`, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
           .then(json).catch(() => null);
         const rows = parseOmlxRows(body);
-        if (rows !== null) {
-          // A pool serving more than one request cannot say which row is this
-          // reply's; like the counters, Gauge stays silent for that tick.
-          if (rows.length === 1) writeRow(rows[0]);
-        } else {
-          writeCounter(await sample());
-        }
+        // Whose rows are this reply's. With the id oMLX gave this request, it is
+        // the rows carrying that id — whichever else the pool is serving. Without
+        // an id, only a pool serving exactly one request can say the row is ours.
+        const mine = rows === null ? []
+          : engineRequestID !== null ? rows.filter((row) => row.requestId === engineRequestID)
+          : rows.length === 1 ? rows : [];
+        let written = false;
+        for (const row of mine) written = writeRow(row) || written;
+        // Nothing of ours to read from the card: fall back to the pool's totals,
+        // which the counters only use while exactly one request is active.
+        if (!written) writeCounter(await sample());
       } else {
         writeCounter(await sample());
       }

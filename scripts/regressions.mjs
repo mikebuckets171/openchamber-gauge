@@ -3,6 +3,7 @@
 //
 // Run: node scripts/regressions.mjs  (from the package root, after `bun run build`)
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -662,6 +663,102 @@ const freePort = async () => {
   const result = await Promise.race([exited, sleep(12_000).then(() => null)]);
   check('a changed file ends the service cleanly', result !== null && result[0] === 0, JSON.stringify(result));
   check('it leaves only once the file has stopped changing', leftAt - lastWriteAt >= 1_800, `${leftAt - lastWriteAt} ms after the last write`);
+}
+
+// --- the window between sending and the first word --------------------------
+// The stretch a reader sees as "reading": from this step's start (the step that
+// follows a tool call starts with its request) to its first word. The page gets
+// that window from every engine; the share and the count of new tokens come only
+// from an engine that reports progress, and nothing at all is shown while a tool
+// runs or the words are arriving.
+{
+  const progressDir = path.join(root, 'reading-progress');
+  fs.mkdirSync(progressDir, { recursive: true });
+  const helperKey = (sessionId) => createHash('sha256').update(`gauge-session-v1\0${sessionId}`).digest('hex');
+  /** One row of the helper's progress store, as the bridge writes it. */
+  const writeRow = (row) => {
+    const now = Date.now();
+    fs.writeFileSync(path.join(progressDir, 'reader.json'), JSON.stringify({
+      schemaVersion: 1, writerID: 'reading-test', updatedAtMs: now, expiresAtMs: now + 60_000,
+      entries: [{
+        requestID: row.requestID, sessionKey: helperKey('ses_reading'), providerID: 'splash',
+        endpointKey: 'chat.completions', modelKey: 'm', kind: 'primary',
+        total: row.total, cache: row.cache, processed: row.processed, timeMs: row.timeMs,
+        observedAtMs: now, expiresAtMs: now + 15_000,
+      }],
+    }));
+  };
+  const feed = await makeFeed();
+  const svc = await startService({
+    port: await freePort(), dataDir: path.join(root, 'reading-data'), feedUrl: feed.origin,
+    env: { GAUGE_PROGRESS_DIR: progressDir },
+  });
+  await svc.watch({ sessionId: 'ses_reading' });
+  check('the reading-window feed attaches', await svc.live());
+  feed.running(['ses_reading']);
+  const startedAt = Date.now();
+  feed.emit('session.execution.started', { sessionID: 'ses_reading' });
+  feed.emit('session.step.started', {
+    sessionID: 'ses_reading', assistantMessageID: 'msgRead', started: startedAt,
+    model: { id: 'read-model', providerID: 'splash' },
+  });
+  const waiting = await svc.rate('ses_reading');
+  const beforeWord = waiting.gauge?.reading;
+  check('a chat mid-request has a reading window before its first word, with no invented share',
+    Number.isFinite(beforeWord?.since) && beforeWord.share === null && beforeWord.newTokens === null,
+    JSON.stringify(beforeWord));
+  check('and it is anchored at this step, not at some older reading',
+    beforeWord.since >= startedAt - 1_000 && beforeWord.since <= Date.now() + 1_000,
+    JSON.stringify({ since: beforeWord?.since, startedAt }));
+
+  // The engine's own row for this request: its share and its count of new tokens.
+  writeRow({ requestID: 'req-read', total: 1000, cache: 400, processed: 600, timeMs: 900 });
+  let withEngine = waiting;
+  for (let i = 0; i < 40 && withEngine.gauge?.reading?.share === null; i += 1) {
+    await sleep(150);
+    withEngine = await svc.rate('ses_reading');
+  }
+  const reported = withEngine.gauge?.reading;
+  check('the engine\'s own progress becomes the share and the count of new tokens',
+    reported?.share === 0.6 && reported?.newTokens === 600, JSON.stringify(reported));
+
+  // A tool executing is not the chat reading.
+  feed.emit('session.tool.called', { sessionID: 'ses_reading', assistantMessageID: 'msgRead', id: 'toolRead' });
+  await sleep(400);
+  const during = await svc.rate('ses_reading');
+  check('a running tool is not a reading window', during.gauge?.reading === null, JSON.stringify(during.gauge?.reading));
+  const toolDoneAt = Date.now();
+  feed.emit('session.tool.success', { sessionID: 'ses_reading', assistantMessageID: 'msgRead', id: 'toolRead' });
+  await sleep(400);
+  const afterTool = await svc.rate('ses_reading');
+  check('the window reopens the moment the tool returns, before the next step exists',
+    afterTool.gauge?.reading !== null, JSON.stringify(afterTool.gauge?.reading));
+
+  // The first word ends it.
+  feed.emit('session.text.delta', {
+    sessionID: 'ses_reading', assistantMessageID: 'msgRead', ordinal: 0, delta: 'x'.repeat(80),
+  });
+  await sleep(400);
+  const writing = await svc.rate('ses_reading');
+  check('the window closes at the first word', writing.gauge?.reading === null, JSON.stringify(writing.gauge?.reading));
+  feed.emit('session.step.ended', {
+    sessionID: 'ses_reading', assistantMessageID: 'msgRead',
+    tokens: { input: 1000, output: 120, reasoning: 0, cache: { read: 400, write: 0 } }, cost: 0,
+  });
+  feed.emit('session.execution.succeeded', { sessionID: 'ses_reading' });
+  await sleep(400);
+  const idle = await svc.rate('ses_reading');
+  check('a finished turn has no reading window', idle.gauge?.reading === null, JSON.stringify(idle.gauge?.reading));
+  // The reading time the engine reported for the prompt is the receipt's slice.
+  const receipt = idle.lastTurn?.split;
+  // The engine said 900 ms for this prompt: the slice is that, less whatever the
+  // overlap rules shave so the slices still add up to the turn.
+  check('the turn\'s receipt carries the reading the engine reported',
+    receipt !== undefined && receipt.readMs >= 800 && receipt.readMs <= 900, JSON.stringify(receipt));
+  check('the tool that ran is still its own slice', (receipt?.toolMs ?? 0) >= 300 && (receipt?.totalMs ?? 0) >= 1_000,
+    JSON.stringify({ toolMs: receipt?.toolMs, totalMs: receipt?.totalMs, toolDoneAt }));
+  await svc.stop();
+  feed.server.close();
 }
 
 for (const server of servers) {

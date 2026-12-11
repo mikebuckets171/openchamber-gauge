@@ -29,10 +29,11 @@ import { createServiceHost } from '@openchamber/sdk';
 import { modelDisplayName } from '../shared/models';
 import { splitTurn, type TurnSplit } from '../shared/receipt';
 import { tokensFromChars } from '../shared/tokens';
-import { engineFigures, gaugeWire, liveRateFor, modelKey, noteDemand, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
+import { engineFigures, gaugeWire, liveRateFor, modelKey, noteDemand, noteEnginePrefill, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
 import { createMeter } from './src/meter.js';
 import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed, wantsEngineFigure } from './src/speed.js';
+import { readingWindow } from './src/reading.js';
 
 /**
  * The read-only OpenCode connection OpenChamber gives an approved service.
@@ -1528,20 +1529,22 @@ const timelineSlice = (
 /** A reading stretched over more than this is stale, not a prompt being read. */
 const PREFILL_MAX_MS = 3_000;
 
-type PrefillTrack = { total: number; processed: number; timeMs: number; at: number };
+type PrefillTrack = { total: number; cache: number; processed: number; timeMs: number; at: number };
 
 /**
  * Stamp one progress frame into the session mirrored right now: the processed
  * delta over the engine's own reading-time delta is that stretch's rate.
  * The same reading fed to `noteRead` for receipts; this is the picture side.
+ * The frame's own `total`/`cache` stay with the track, so a page can say how
+ * much of this prompt is new without asking the engine again.
  */
-const recordPrefillEntry = (state: SessionState, entry: { kind: string; total: number; processed: number; timeMs: number; observedAt: number }): void => {
+const recordPrefillEntry = (state: SessionState, entry: { kind: string; total: number; cache: number; processed: number; timeMs: number; observedAt: number }): void => {
   const track = state.prefills.get(entry.kind);
   // A new prompt starts its counters over: its first frame becomes the base,
   // and no rate spans the reset. Without this a smaller second prompt in the
   // same chat would never clear the first one's maximum.
   if (!track || entry.processed < track.processed || entry.timeMs < track.timeMs || entry.total !== track.total) {
-    state.prefills.set(entry.kind, { total: entry.total, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
+    state.prefills.set(entry.kind, { total: entry.total, cache: entry.cache, processed: entry.processed, timeMs: entry.timeMs, at: entry.observedAt });
     return;
   }
   if (entry.observedAt > track.at) {
@@ -1560,6 +1563,7 @@ const recordPrefillEntry = (state: SessionState, entry: { kind: string; total: n
       }
     }
     track.processed = entry.processed;
+    track.cache = entry.cache;
     track.timeMs = entry.timeMs;
     track.at = entry.observedAt;
   }
@@ -2009,6 +2013,12 @@ const claimEngineFigures = (now: number, fresh = false): void => {
     noteClaimed(found.id);
     step.engine = { tps: found.tps, tokens: found.tokens };
     noteEngineModel(step.model);
+    // The engine's own reading time for this request's prompt: it replaces what
+    // was watched live for the receipt's reading slice, and it arrives even for
+    // a prompt nobody was watching while it was read.
+    if (found.prefillMs !== null) {
+      noteEnginePrefill({ sessionKey: key, kind: 'primary', requestID: found.requestID, prefillMs: found.prefillMs });
+    }
     // The step's history row takes the engine's own rate too (service/src/meter.js).
     meter.setEngineFigure(claimedFor, id, found.tps);
     schedulePersist();
@@ -3396,6 +3406,44 @@ const chatModelReading = (): { id: string; name: string } | null => {
   return { id, name: modelDisplayName(id) };
 };
 
+/**
+ * Whether the chat this answer is about is reading its prompt right now, and how
+ * far the engine has gotten through it — the page's `gauge.reading`.
+ *
+ * The window runs from this step's own start (the step that follows a tool call
+ * starts when its request does, so the stretch after a tool returns is covered)
+ * until the step's first word. Null while words are arriving, a tool is running,
+ * or the chat waits on a person. `share` and `newTokens` are the engine's own
+ * numbers and stay null when the engine reports no progress at all: a model
+ * Gauge cannot read progress from gets a window, never an invented percentage.
+ */
+const currentReading = (now: number): { since: number; newTokens: number | null; share: number | null } | null => {
+  const newest = steps.get(turnStepOrder[turnStepOrder.length - 1] ?? '');
+  let stepEndedAt: number | null = null;
+  for (let i = turnStepOrder.length - 1; i >= 0; i -= 1) {
+    const ended = steps.get(turnStepOrder[i])?.endAt;
+    if (ended !== null && ended !== undefined) { stepEndedAt = ended; break; }
+  }
+  let progress: { total: number; cache: number; processed: number; timeMs: number; observedAt: number } | null = null;
+  for (const track of activeSession.prefills.values()) {
+    if (!progress || track.at > progress.observedAt) {
+      progress = { total: track.total, cache: track.cache, processed: track.processed, timeMs: track.timeMs, observedAt: track.at };
+    }
+  }
+  return readingWindow({
+    now,
+    busy,
+    toolActive: toolActive(),
+    waiting: waitingKind() !== null,
+    step: newest ?? null,
+    lastCharAt: turnLastCharAt,
+    stepEndedAt,
+    turnExecAt,
+    turnStartedAt,
+    progress,
+  });
+};
+
 /** One session's reading, as `/rate` answers it and a push carries it. */
 const rateBody = (requested: string | null, now: number): Record<string, unknown> => {
   if (requested !== null) enterSession(requested);
@@ -3444,7 +3492,7 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
       // a ComfyUI render. Each is null when there is nothing to show. The
       // chat's own model rides with them: it is the model in play, which is
       // not the model the local engine holds.
-      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading() },
+      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading(), reading: currentReading(now) },
     };
   } finally {
     leaveSession();
@@ -3507,6 +3555,7 @@ const meterState = async (session: string, url: URL) => {
       gauge: {
         ...gaugeWire(members, now),
         chatModel: chatModelReading(),
+        reading: currentReading(now),
         lastTurn,
         engineTps,
         bands,
