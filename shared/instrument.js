@@ -129,7 +129,8 @@ export function mountDial(canvas, root) {
       if (tint) s = rgba(tint, .35);
       else if (mode === 'chase') {
         const d = (head - i + N) % N;
-        if (d < 6) s = rgba(colour, 1 - d / 6);
+        // Reduce Motion (§3): the six ticks are static, solid, not a fading tail.
+        if (d < 6) s = rgba(colour, reducedMotion.matches ? 1 : 1 - d / 6);
       } else if (lit > 0 && f <= lit + .001) s = rgba(colour, .5 + .5 * (f / Math.max(lit, .01)) ** 2);
       else if (f <= ghost) s = rgba(palette.write, .22);
       if (fl > 0 && f <= Math.max(lit, ghost) + .02) s = rgba(palette.land, .35 + .65 * fl);
