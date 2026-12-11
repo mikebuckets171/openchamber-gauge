@@ -1,4 +1,4 @@
-// Mount the two built guests in the same srcdoc bridge the phone uses. Only
+// Mount the built guests in the same srcdoc bridge the phone uses. Only
 // the host and the readings are fixtures; the graph, controls, and transitions
 // are the extension. Nothing connects to the installed service.
 import { createServer } from 'node:http';
@@ -20,6 +20,13 @@ const theme = { mode: 'dark', tokens: {
   successText: '#99bf97', warningText: '#e9bd7a', errorText: '#e79794', infoText: '#92b8f6',
   font: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif', mono: 'ui-monospace, monospace', radius: '8px',
 } };
+const lightTheme = { mode: 'light', tokens: { ...theme.tokens,
+  background: '#fff', elevated: '#f6f7f8', foreground: '#1c2126', muted: '#565f68', subtle: '#ebedf0',
+  border: '#ccd2d8', hover: '#eceff2', active: '#e5e9ec', selection: '#dee8f6', selectionForeground: '#1c2126',
+  primary: '#2468b3', primaryForeground: '#fff', primaryText: '#235c98', focus: '#2468b3',
+  success: '#238051', warning: '#936100', error: '#bd3c39', info: '#6145b8',
+  successText: '#1d693e', warningText: '#805200', errorText: '#a93131', infoText: '#6145b8',
+} };
 
 // Price and count these example steps with the same collector as /state.
 function finishedStep(member, model, at, n) {
@@ -36,12 +43,14 @@ function finishedStep(member, model, at, n) {
   if (model !== cloud) noteEngineFigure(member, data.assistantMessageID, 40 + (n % 5) * 1.5);
 }
 
-export function example(phase, now = Date.now(), phaseAt = now) {
+export function example(phase, now = Date.now(), phaseAt = now, openedAt = phaseAt) {
   const ended = phase === 'replay' ? phaseAt - 900_000 : phaseAt;
   const root = createCollector(session);
   const sub = createCollector(child);
   sub.title = 'Check the totals';
-  for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, ended - (14 - i) * 4500, i);
+  const historyEnd = phase === 'replay' ? ended : openedAt;
+  for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, historyEnd - (14 - i) * 4500, i);
+  if (phase === 'done') finishedStep(root, local, ended, 14);
   root.turnStartedAt = ended - 65_000;
   root.turnActive = ['prompt', 'write', 'tool'].includes(phase);
   root.status = phase === 'tool' ? 'tool' : root.turnActive ? 'streaming' : 'idle';
@@ -93,34 +102,40 @@ const guest = surface => {
     .replace('<script src="main.js"></script>', () => `<script>${readFileSync(new URL('main.js', dir), 'utf8').replace(/<\/script/gi, '<\\/script')}</script>`);
 };
 const scriptLiteral = value => JSON.stringify(value).replaceAll('<', '\\u003c');
-function page() {
+function page(full, light) {
+  const colors = light ? lightTheme : theme;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Gauge · branch preview</title><style>
-  :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#101113;color:#eeeef0;font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+  <title>Gauge · branch preview</title><link rel="icon" href="data:,"><style>
+  :root{color-scheme:${colors.mode}}*{box-sizing:border-box}body{margin:0;background:${colors.tokens.elevated};color:${colors.tokens.foreground};font:14px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
   main{max-width:910px;margin:auto;padding:18px 14px}header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
-  h1{font-size:18px;margin:0}small,dt,footer{color:#a3a4a8}nav{display:flex;gap:4px;flex-wrap:wrap;margin:14px 0 20px}
-  button{appearance:none;background:#1d1f22;color:#d1d2d4;border:1px solid transparent;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
-  button[aria-pressed=true]{background:#30363e;border-color:#637286;color:white}button:focus-visible{outline:2px solid #83adf4}
+  h1{font-size:18px;margin:0}small,dt,footer{color:${colors.tokens.muted}}nav{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:14px 0 20px}
+  button{appearance:none;background:${colors.tokens.elevated};color:inherit;border:1px solid transparent;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+  button[aria-pressed=true]{background:${colors.tokens.selection};border-color:${colors.tokens.border}}button:focus-visible{outline:2px solid ${colors.tokens.focus}}
+  nav a{margin-inline-start:8px;color:${colors.tokens.primaryText}}
   #play{min-width:6rem}
   .panes{display:grid;grid-template-columns:minmax(0,355px) minmax(0,420px);gap:18px;align-items:start;justify-content:center}
-  section{min-width:0;background:#151618;border:1px solid #323438;border-radius:9px;overflow:hidden}
-  h2{font-size:14px;margin:0;padding:12px 15px;background:#191a1d;border-bottom:1px solid #323438}
-  article{padding:11px 14px;border-bottom:1px solid #303135}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
+  section{min-width:0;background:${colors.tokens.background};border:1px solid ${colors.tokens.border};border-radius:9px;overflow:hidden}
+  h2{font-size:14px;margin:0;padding:12px 15px;background:${colors.tokens.elevated};border-bottom:1px solid ${colors.tokens.border}}
+  article{padding:11px 14px;border-bottom:1px solid ${colors.tokens.border}}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
   dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:0}dd{text-align:right;margin:0}
   .bar{display:inline-block;vertical-align:middle;width:36%;height:4px;margin-right:8px;background:linear-gradient(to right,#8cae8a 39%,#313439 39%);border-radius:2px}
    iframe{display:block;background:transparent;width:100%;border:0}#status{height:148px}#panel{height:680px}
+   main.full{max-width:1160px}.full #panel{height:max(640px, calc(100dvh - 155px))}
   footer{margin-top:15px;font-size:12px} @media(max-width:690px){.panes{grid-template-columns:minmax(0,420px)}main{padding:12px 8px}}
-  </style></head><body><main><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
-  <nav aria-label="Sample reply state"><button type="button" id="play">Play reply</button>${Object.entries(phases).map(([k,v]) => `<button type="button" data-phase="${k}" aria-pressed="${k === 'prompt'}">${v}</button>`).join('')}</nav>
-  <div class="panes"><section><h2>Work Status</h2><article><h3>Session</h3><dl><dt>Project</dt><dd>Gauge</dd><dt>Model</dt><dd>Qwen3.8 Flash Next</dd></dl></article>
+   </style></head><body><main class="${full ? 'full' : ''}"><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
+   <nav aria-label="Sample reply state"><button type="button" id="play">Play reply</button>${Object.entries(phases).map(([k,v]) => `<button type="button" data-phase="${k}" aria-pressed="${k === 'prompt'}">${v}</button>`).join('')}
+   <a href="${full ? '/' : '/full'}${light ? '?theme=light' : ''}">${full ? 'Rail preview' : 'Full-screen preview'}</a>
+   <a href="${full ? '/full' : '/'}${light ? '' : '?theme=light'}">${light ? 'Dark preview' : 'Light preview'}</a></nav>
+   ${full ? '<section><h2>Gauge · full-screen page</h2><iframe id="panel" title="Gauge full-screen page"></iframe></section>' : `<div class="panes"><section><h2>Work Status</h2><article><h3>Session</h3><dl><dt>Project</dt><dd>Gauge</dd><dt>Model</dt><dd>Qwen3.8 Flash Next</dd></dl></article>
   <article><h3>Usage</h3><dl><dt>Context</dt><dd><span class="bar"></span>39%</dd></dl></article>
   <article><h3>Gauge</h3><iframe id="status" title="Gauge Work Status strip"></iframe></article>
   <article><h3>Resources</h3><dl><dt>Memory</dt><dd>39.6 / 48 GiB</dd></dl></article></section>
-  <section><h2>Gauge · rail panel</h2><iframe id="panel" title="Gauge rail panel"></iframe></section></div>
-    <footer>Tap the speed for Took, Model and Memory. Tap the thin clock to change its window, or scroll over the rail’s output graph to zoom.</footer></main>
+   <section><h2>Gauge · rail panel</h2><iframe id="panel" title="Gauge rail panel"></iframe></section></div>`}
+     <footer>Tap the dial for Took, Model and Memory. Use each chart’s range control, or scroll over it to zoom.</footer></main>
   <script>
   const frames = [...document.querySelectorAll('iframe')], buttons = [...document.querySelectorAll('[data-phase]')];
-  let phase = 'prompt', phaseAt = Date.now(), playback = [];
+   const openedAt = Date.now();
+   let phase = 'prompt', phaseAt = openedAt, playback = [];
   const play = document.querySelector('#play');
   function selectPhase(key) {
     phase = key;
@@ -144,7 +159,12 @@ function page() {
   for (const button of buttons) button.addEventListener('click', () => {
     stopPlayback(); selectPhase(button.dataset.phase);
   });
-  const theme = ${scriptLiteral(theme)};
+   const theme = ${scriptLiteral(colors)};
+   const device = {
+     formFactor: innerWidth < 560 ? 'phone' : 'desktop',
+     pointer: matchMedia('(pointer: coarse)').matches ? 'coarse' : 'fine',
+     insets: { top: 0, right: 0, bottom: 0, left: 0 },
+   };
   const session = {id:'${session}',model:'splash/${local}',title:'Sample reply'};
   const store = new Map();
   window.addEventListener('message', async event => {
@@ -152,12 +172,13 @@ function page() {
     if (!frame || message?.channel !== 'openchamber.sdk') return;
     const send = payload => frame.contentWindow.postMessage({channel:'openchamber.sdk',v:1,...payload}, '*');
     if (message.type === 'hello') {
-      send({type:'ready',payload:{session,surface:frame.id,connection:{connected:true,account:null},settings:{},locale:'en',theme}}); return;
+       const surface = frame.id === 'panel' && ${full} ? 'page' : frame.id;
+       send({type:'ready',payload:{session,surface,device,connection:{connected:true,account:null},settings:{},locale:'en',theme}}); return;
     }
     if (message.type === 'resize' && frame.id === 'status') frame.style.height = message.payload.height + 'px';
     let payload;
     if (message.type === 'service-request') {
-      const response = await fetch('/sample?phase=' + phase + '&since=' + phaseAt);
+       const response = await fetch('/sample?phase=' + phase + '&since=' + phaseAt + '&opened=' + openedAt);
       const state = await response.json();
       if (message.payload.query?.surface === 'status' || String(state.stepsSeq) === message.payload.query?.steps) delete state.steps;
       payload = {status:200,body:JSON.stringify(state)};
@@ -184,10 +205,12 @@ export async function startPreview(port = 0) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       const now = Date.now();
       const since = Number(url.searchParams.get('since'));
-      res.end(JSON.stringify(example(url.searchParams.get('phase'), now, since > 0 && since <= now ? since : now)));
-    } else if (url.pathname === '/') {
+      const phaseAt = since > 0 && since <= now ? since : now;
+      const opened = Number(url.searchParams.get('opened'));
+      res.end(JSON.stringify(example(url.searchParams.get('phase'), now, phaseAt, opened > 0 && opened <= phaseAt ? opened : phaseAt)));
+    } else if (url.pathname === '/' || url.pathname === '/full') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(page());
+      res.end(page(url.pathname === '/full', url.searchParams.get('theme') === 'light'));
     } else { res.writeHead(404).end(); }
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(port, '127.0.0.1', resolve));

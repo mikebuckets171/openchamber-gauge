@@ -1,12 +1,13 @@
 import { HostRequestError, connectHost } from '@openchamber/sdk';
 import { applyHostReady, mountBanner, mountButton, mountEmpty, mountTextField } from '@openchamber/sdk/ui';
 import { compact, duration, moneyValue, percent, seconds } from '../../shared/summary.js';
-import { createCurveMotion, drawDue, rateCeiling, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
+import { createCurveMotion, rateCeiling, rateTickLabel, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
 import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
 import { mountFace } from '../../shared/face.js';
 import { streamNotice } from '../../shared/face-copy.js';
-import { drawPromptBands, reducedMotion, replayEnd } from '../../shared/readings.js';
+import { drawPromptBands, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
+import instrument from '../../shared/instrument.css' with { type: 'text' };
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -38,15 +39,7 @@ const ZOOM_MAX_MS = 3_600_000;
 // instead of three jumps.
 const ZOOM_STEP = 1.18;
 const ZOOM_EASE_MS = 170;
-// An idle chart only slides sideways: one pixel per step at the default zoom.
-// Redrawing it at the display rate rebuilt the same path 60 times a second and
-// cost ~25% of a core (issue #1). A poll answer still draws on arrival.
-const IDLE_DRAW_MS = 200;
-// The curve slides at most this far between rebuilds; the held tail reaches as
-// far past the edge, so a slide at the clamp cannot open a gap. Set per draw
-// from the chart width, since a wider chart slides further in 200 ms.
-let liveScrollMax = 2;
-let lastSlideShift = 0;
+const CHART_LEFT = 30;
 // Long enough to read the wider view, short enough that it is a passing look.
 // Hovering the chart holds it; leaving starts the clock again.
 // One minute in use. A page test sets window.__zoomResetMs to watch the reset
@@ -94,15 +87,10 @@ let drawnSlot = 0;
 // and move the highlight column instead of rebuilding a thousand rects.
 let drawnBars = [];
 let drawnHoverCol = null;
-// The last idle flat-zero drawing, so the live loop can skip a picture that
-// cannot change (see drawLive).
-let lastIdleKey = null;
-let lastIdleDrawAt = -Infinity;
-// The idle slide: the curve is rebuilt on the idle clock and moved with a
-// transform in between, so history scrolls at the display rate without
-// rebuilding the path on every frame.
-let liveDrawnAt = 0;
-let liveDrawnWidth = 0;
+let stableReadings = null;
+let landingMotion = [];
+let plotFrame = null;
+let lastPlotFrame = 0;
 const animateCurve = createCurveMotion();
 
 /** The host's clock at the last answer, advanced by the time since it arrived. */
@@ -126,18 +114,42 @@ function build() {
 
   const app = el('div', 'meter');
   app.innerHTML = `
-    <div class="current-model"></div>
-    <div class="gauge-face"></div>
+    <div class="meter-layout">
+    <header class="instrument-face">
+      <div class="current-model"></div>
+      <div class="gauge-face"></div>
+    </header>
+    <div class="chart-stack">
     <details class="rail-section live" data-default-open>
       <summary>Output history<span class="block-meta status-label"></span></summary>
       <div class="block">
-        <span class="tps-sub"></span>
-        <span class="speed-last last-line"><span class="last-rate"></span><span class="last-rest"></span></span>
-        <div class="chart-wrap"><svg class="chart" data-chart="live" aria-hidden="true"></svg></div>
+        <div class="plot-head">
+          <div class="plot-notes"><span class="tps-sub"></span><span class="speed-last last-line"><span class="last-rate"></span><span class="last-rest"></span></span></div>
+          <button type="button" class="chip live-range" title="Change the output history window">1 min</button>
+        </div>
+        <div class="chart-wrap"><svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg></div>
         <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
+        <div class="live-refs" role="group" aria-label="Output reference rates" hidden>
+          <span class="ref peak" data-ref="peak" hidden></span>
+          <span class="ref average" data-ref="avg" hidden></span>
+          <span class="ref peak main-ref" data-ref="main-peak" hidden></span>
+          <span class="ref average main-ref" data-ref="main-avg" hidden></span>
+        </div>
       </div>
     </details>
 
+    <details class="rail-section steps" data-default-open>
+      <summary>Step history<span class="block-meta steps-count"></span></summary>
+      <div class="block">
+        <div class="plot-head"><span class="step-refs"><span class="steps-avg"></span><span class="steps-peak"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
+        <div class="chart-wrap"><svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg></div>
+        <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
+        <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
+      </div>
+    </details>
+    </div>
+
+    <div class="ledger-stack">
     <details class="rail-section session-details" data-default-open>
       <summary>Session details<span class="block-meta session-count"></span></summary>
       <div class="block">
@@ -152,16 +164,6 @@ function build() {
         <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
         <div class="subs-detail-list"></div>
       </section>
-    </details>
-
-    <details class="rail-section steps" data-default-open>
-      <summary>Step history<span class="block-meta steps-count"></span></summary>
-      <div class="block">
-        <div class="block-head"><span class="block-meta">Per step · linear/log</span><span class="block-meta"><span class="steps-avg"></span> <span class="steps-peak"></span></span></div>
-        <div class="chart-wrap"><svg class="chart" data-chart="steps" aria-hidden="true"></svg></div>
-        <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
-        <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
-      </div>
     </details>
 
     <details class="rail-section cost">
@@ -186,6 +188,7 @@ function build() {
       <summary>Models<span class="block-meta models-meta"></span></summary>
       <div class="block models-list"></div>
     </details>
+    </div>
 
     <div class="foot">
       <span class="foot-text">reading OpenCode usage</span>
@@ -194,6 +197,7 @@ function build() {
         <button type="button" class="chip foot-ceiling" title="the chart's ceiling: the whole tree, or this turn">tree peak</button>
       </span>
       <span class="foot-clock"></span>
+    </div>
     </div>
   `;
   root.append(app);
@@ -210,6 +214,9 @@ function build() {
     lastRate: app.querySelector('.last-rate'),
     lastRest: app.querySelector('.last-rest'),
     live: app.querySelector('[data-chart="live"]'),
+    liveRange: app.querySelector('.live-range'),
+    liveRefs: app.querySelector('.live-refs'),
+    refLabels: Object.fromEntries([...app.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node])),
     peak: app.querySelector('.axis-peak'),
     axisFrom: app.querySelector('.axis-from'),
     axisTo: app.querySelector('.axis-to'),
@@ -238,6 +245,7 @@ function build() {
     subsDetailList: app.querySelector('.subs-detail-list'),
     legend: app.querySelector('.legend'),
     stepsChart: app.querySelector('[data-chart="steps"]'),
+    stepRange: app.querySelector('.step-range'),
     stepsCount: app.querySelector('.steps-count'),
     stepsAvg: app.querySelector('.steps-avg'),
     stepsPeak: app.querySelector('.steps-peak'),
@@ -766,38 +774,29 @@ function ensureLive(svg, width, height, pad) {
   if (liveSkeletonKey === key && liveSkeleton) return liveSkeleton;
   liveSkeletonKey = key;
   const timeLines = [0.25, 0.5, 0.75]
-    .map(
-      (part) =>
-        `<line data-n="time-${part}" x1="${(width * part).toFixed(1)}" y1="${pad}" x2="${(width * part).toFixed(1)}" y2="${(height - pad).toFixed(1)}" stroke="var(--oc-border)" stroke-width="1" opacity="0.5" data-role="time-grid" />`,
-    )
+    .map((part) => {
+      const x = (CHART_LEFT + (width - CHART_LEFT) * part).toFixed(1);
+      return `<line x1="${x}" y1="${pad}" x2="${x}" y2="${height - pad}" stroke="var(--g-tick)" data-role="time-grid" />`;
+    })
     .join('');
   svg.innerHTML =
     `<defs><linearGradient id="tm-live-fill" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="var(--oc-primary)" stop-opacity="0.38" />` +
-    `<stop offset="55%" stop-color="var(--oc-primary)" stop-opacity="0.12" />` +
-    `<stop offset="100%" stop-color="var(--oc-primary)" stop-opacity="0" />` +
+    `<stop offset="0%" stop-color="var(--g-write)" stop-opacity="0.30" />` +
+    `<stop offset="100%" stop-color="var(--g-write)" stop-opacity="0" />` +
     `</linearGradient>` +
-    `<clipPath id="tm-live-clip"><rect x="0" y="0" width="${width}" height="${height}" /></clipPath>` +
     `</defs>` +
     `<g data-n="scale"></g>` +
-    `<path data-n="prefill" fill="none" stroke="var(--oc-muted)" stroke-width="3" opacity="0.55"><title>Reading prompt</title></path>` +
     timeLines +
-    `<line data-n="baseline" x1="0" x2="${width}" stroke="var(--oc-primary)" stroke-width="1.6" opacity="0.45" />` +
-    `<g data-n="scroll" clip-path="url(#tm-live-clip)">` +
+    `<line data-n="baseline" x1="${CHART_LEFT}" x2="${width}" y1="${height - pad}" y2="${height - pad}" stroke="var(--g-write)" stroke-width="1.6" opacity="0.45" />` +
     `<path data-n="fill" fill="url(#tm-live-fill)" data-role="live-fill" />` +
-    `<path data-n="line" fill="none" stroke="var(--oc-primary)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" data-role="live-line" />` +
-    `</g>` +
-    `<circle data-n="dot" r="2.6" fill="var(--oc-primary)" />` +
-    // The main session's own pair sits under the tree's pair: same colours,
-    // a finer dash and a lighter weight, so a tree line stays the primary one.
-    `<line data-n="main-avg" x1="0" x2="${width}" stroke="var(--oc-success)" stroke-width="1" stroke-dasharray="1 4" opacity="0.5" data-role="live-main-avg" />` +
-    `<text data-n="main-avg-label" x="${width - 2}" text-anchor="end" fill="var(--oc-success)" font-size="9.5" opacity="0.8"></text>` +
-    `<line data-n="main-peak" x1="0" x2="${width}" stroke="var(--oc-error)" stroke-width="1" stroke-dasharray="1 4" opacity="0.45" data-role="live-main-peak" />` +
-    `<text data-n="main-peak-label" x="${width - 2}" text-anchor="end" fill="var(--oc-error)" font-size="9.5" opacity="0.8"></text>` +
-    `<line data-n="avg" x1="0" x2="${width}" stroke="var(--oc-success)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7" data-role="live-avg" />` +
-    `<text data-n="avg-label" x="${width - 2}" text-anchor="end" fill="var(--oc-success)" font-size="9.5" opacity="0.85"></text>` +
-    `<line data-n="peak" x1="0" x2="${width}" stroke="var(--oc-error)" stroke-width="1" stroke-dasharray="2 3" opacity="0.65" data-role="live-peak" />` +
-    `<text data-n="peak-label" x="${width - 2}" text-anchor="end" fill="var(--oc-error)" font-size="9.5" opacity="0.95"></text>` +
+    `<path data-n="line" fill="none" stroke="var(--g-write)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" data-role="live-line" />` +
+    `<path data-n="prefill" fill="none" stroke="var(--g-read)" stroke-width="2" stroke-linecap="round" opacity="0.7"><title>Reading prompt</title></path>` +
+    `<circle data-n="dot" r="2.6" fill="var(--g-write)" />` +
+    // Main-session references use a dotted line, separate from the tree pair.
+    ['main-avg', 'main-peak', 'avg', 'peak'].map((id) => {
+      const solo = id.startsWith('main'), peak = id.endsWith('peak');
+      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref-${peak ? 'peak' : 'avg'})" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.65 : 0.85}" data-role="live-${id}" />`;
+    }).join('') +
     `<line data-n="cross" stroke="var(--oc-fg)" opacity="0.35" stroke-width="1" data-role="live-cross" />` +
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
   const nodes = {};
@@ -807,67 +806,50 @@ function ensureLive(svg, width, height, pad) {
 }
 
 /** A node that is not drawn this frame is hidden, never removed. */
-const showPart = (node, on) => node.setAttribute('visibility', on ? 'visible' : 'hidden');
+const showPart = (node, on) => {
+  const value = on ? 'visible' : 'hidden';
+  if (node.getAttribute('visibility') !== value) node.setAttribute('visibility', value);
+};
 /** A hidden path also loses its `d`: an empty box is a truth a test or a hit test can read. */
 const hidePath = (node) => {
   node.setAttribute('visibility', 'hidden');
   node.removeAttribute('d');
 };
-const placeY = (node, y, width) => {
-  node.setAttribute('y1', y.toFixed(1));
-  node.setAttribute('y2', y.toFixed(1));
-  node.setAttribute('x2', width);
+const placeY = (node, y) => {
+  const value = y.toFixed(1);
+  if (node.getAttribute('y1') !== value) {
+    node.setAttribute('y1', value);
+    node.setAttribute('y2', value);
+  }
 };
 
 /**
- * Draw the reference lines and their labels. A label sits above its line, or
- * below it at the very top; when two references are close, the one lower down
- * slides further down so no two labels touch. `y: null` hides a line and its
- * label. The four labels fit the live chart's height without moving the curve.
+ * Keep the exact line heights, but put the labels in a key under the plot.
+ * A cluster of similar rates can't crowd the trace or hide another label.
  */
-function placeRefs(items, width, height, pad) {
-  const shown = [];
+function placeRefs(items) {
+  let any = false;
   for (const item of items) {
-    if (item.y === null) {
-      showPart(item.line, false);
-      showPart(item.label, false);
-      // A hidden label keeps no text: an empty box is a truth a test or an
-      // accessibility reader can see.
-      if (item.label.textContent !== '') item.label.textContent = '';
-      continue;
-    }
-    placeY(item.line, item.y, width);
-    // Only write when the string changed: a streaming frame redraws at display
-    // rate, and replacing the same text node 60 times a second re-shapes it.
-    if (item.label.textContent !== item.text) item.label.textContent = item.text;
-    shown.push(item);
+    const visible = item.y !== null;
+    showPart(item.line, visible);
+    if (visible) placeY(item.line, item.y);
+    if (item.label.hidden === visible) item.label.hidden = !visible;
+    if (visible && item.label.textContent !== item.text) item.label.textContent = item.text;
+    any ||= visible;
   }
-  shown.sort((a, b) => a.y - b.y);
-  let previous = -Infinity;
-  for (const item of shown) {
-    let y = item.y < pad + 10 ? item.y + 11 : item.y - 4;
-    if (y < previous + 11) y = previous + 11;
-    item.labelY = y;
-    previous = y;
-  }
-  // A crowded set can push its lowest label under the baseline: lift the whole
-  // group, keeping the gaps it just earned.
-  const overflow = previous - (height - 2);
-  if (overflow > 0) for (const item of shown) item.labelY -= overflow;
-  for (const item of shown) {
-    item.label.setAttribute('y', item.labelY.toFixed(1));
-    showPart(item.label, true);
-    showPart(item.line, true);
-  }
+  if (ui.liveRefs.hidden === any) ui.liveRefs.hidden = !any;
 }
 
-/** Shared axis geometry for both panel charts. Labels sit inside the existing
- * plot, with no new gutter or change to pointer coordinates. */
+/** Paint the scale in its own gutter. References still sit at measured values. */
 function scaleGrid(maximum, width, height, pad) {
-  return rateTicks(maximum, height - 2 * pad).map((tick) => {
+  const ticks = maximum > 100 ? rateTicks(maximum, height - 2 * pad)
+    : [0, .25, .5, .75, 1].map(share => ({
+      share, label: rateTickLabel(Number((maximum * share).toPrecision(2))),
+    }));
+  return ticks.map((tick) => {
     const y = height - pad - tick.share * (height - 2 * pad);
-    return `<line x1="0" x2="${width}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--oc-border)" stroke-dasharray="2 4" opacity="0.6" />` +
-      `<text x="2" y="${(y < pad + 10 ? y + 10 : y - 3).toFixed(1)}" fill="var(--oc-muted)" font-size="8.5" data-role="grid-label">${tick.label}</text>`;
+    return `<line x1="${CHART_LEFT}" x2="${width}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--g-tick)" stroke-dasharray="2 4" />` +
+      `<text x="${CHART_LEFT - 7}" y="${y.toFixed(1)}" dominant-baseline="central" text-anchor="end" fill="var(--oc-muted)" font-size="10" data-role="grid-label">${tick.label}</text>`;
   }).join('');
 }
 
@@ -934,9 +916,10 @@ function drawLive(data) {
   if (!ui.output.open) return;
   const svg = ui.live;
   const width = Math.max(140, svg.clientWidth || 300);
-  const height = Math.max(110, svg.clientHeight || 112);
+  const height = Math.max(110, svg.clientHeight || 110);
   const pad = 8;
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const viewBox = `0 0 ${width} ${height}`;
+  if (svg.getAttribute('viewBox') !== viewBox) svg.setAttribute('viewBox', viewBox);
   const nodes = ensureLive(svg, width, height, pad);
   // Three resolutions: the fine 250 ms series, the 1 s one for the minutes, and
   // the 10 s one for the hour. Each is drawn only over the span it covers.
@@ -949,55 +932,34 @@ function drawLive(data) {
   const now = projectedNow(data);
   const from = now - liveWindowMs;
   const windowSeconds = Math.round(liveWindowMs / 1_000);
+  const rangeLabel = windowSeconds >= 3_600 ? '1 h' : windowSeconds >= 60
+    ? `${Math.round(windowSeconds / 60)} min` : `${windowSeconds} s`;
+  putText(ui.liveRange, rangeLabel);
   // Seconds up close, minutes once the number would be noise.
-  ui.axisFrom.textContent =
+  putText(ui.axisFrom,
     windowSeconds >= 3_600
       ? '1 h ago'
       : windowSeconds >= 120
         ? `${Math.floor(windowSeconds / 60)} min ago`
-        : `${windowSeconds} s ago`;
+        : `${windowSeconds} s ago`);
   const ended = replayEnd(data.recording, data.generatedAt);
-  ui.axisTo.textContent = ended ? 'ended' : 'now';
-  ui.axisTo.title = ended ? clock(ended) : '';
-  drawPromptBands(nodes.prefill, data.gauge?.bands, from, now, width);
+  putText(ui.axisTo, ended ? 'ended' : 'now');
+  const endTitle = ended ? clock(ended) : '';
+  if (ui.axisTo.title !== endTitle) ui.axisTo.title = endTitle;
   const visible = series.filter((point) => point.t >= from && point.t <= now);
   const peakValue = visible.reduce((max, point) => Math.max(max, point.v), 0);
   // References drawn on the chart: the session's average and its best step,
   // worked out by the service over every step it knows.
   const rates = data.rates ?? {};
-  rates.avg = Number(rates.avg) || 0;
-  rates.peak = Number(rates.peak) || 0;
+  const totalAvg = Number(rates.avg) || 0;
   // The main session's own pair, when the service sends it: a subagent can
   // raise both of the tree's references, and the labels say which line is which.
   const main = data.rates?.main ?? null;
   const mainAvg = Number(main?.avg) || 0;
   const mainPeak = Number(main?.peak) || 0;
   const turnStep = ceilingMode === 'turn' ? turnPeakOf(data) : null;
-  const measuredPeak = turnStep?.tps ?? rates.peak;
+  const measuredPeak = turnStep?.tps ?? (Number(rates.peak) || 0);
   const measuredAt = turnStep?.at ?? rates.peakAt;
-
-  // A finished turn leaves a flat zero line. Redrawing it on every animation
-  // frame wrote the same path 61 times a second; one draw per second is enough
-  // for the peak's age label to keep ticking, and the pointer gets a draw of
-  // its own. Only a visible window with no rate at all takes this short path.
-  const flatZero = visible.length > 0 && visible.every((point) => point.v === 0);
-  if (flatZero && liveHoverX === null && liveHoverY === null) {
-    // The left edge of a flat line is not a picture: a first sample a pixel
-    // younger or older looks the same, so the whole-second clock is the only
-    // thing that changes the drawing. The session is in the key because the
-    // peak label is rebuilt from its own peak age on a switch.
-    const sessionKey = data.session ?? sessionId ?? '';
-    const idleKey = `${sessionKey}|${width}|${height}|${liveWindowMs}|${ceilingMode}|${Boolean(turnStep)}|${measuredPeak}|${measuredAt ?? ''}|${rates.avg}|${mainAvg}|${mainPeak}|${main?.peakAt ?? ''}|${Math.floor(now / 1_000)}`;
-    if (idleKey === lastIdleKey) return;
-    lastIdleKey = idleKey;
-  } else {
-    lastIdleKey = null;
-  }
-  // This draw defines the picture the slide moves. A skipped flat draw leaves
-  // the previous basis alone, so the slide never assumes a path not drawn.
-  liveDrawnAt = now;
-  liveDrawnWidth = width;
-  liveScrollMax = Math.max(1, Math.ceil((IDLE_DRAW_MS / liveWindowMs) * width));
 
   // Smooth in rate units, then map to the axis: geometry never feeds back into
   // a measured value, a reference line's rate or the hover readout.
@@ -1025,7 +987,7 @@ function drawLive(data) {
   const liveSetsPeak = liveTop > measuredPeak;
   const peakAt = liveSetsPeak ? liveTopAt : measuredAt;
   const peakLabel = liveSetsPeak ? 'live peak' : turnStep ? 'turn peak' : 'total peak';
-  const max = rateCeiling(Math.max(ceilingPeak, rates.avg, mainAvg));
+  const max = rateCeiling(Math.max(ceilingPeak, totalAvg, mainAvg));
   const share = (value) => symlogShare(value, max);
   const lineY = (value) => height - pad - share(value) * (height - pad * 2);
   // A changed ceiling remaps every point at once. Easing that remap made the
@@ -1036,56 +998,53 @@ function drawLive(data) {
   const plotted = animateCurve(
     visible.map((point, index) => ({ t: point.t, v: share(smooth[index]) })),
     performance.now(),
-    reducedMotion.matches || scaleJump,
+    reducedMotion.matches || Boolean(ended) || scaleJump,
   );
   const plottedY = (index) => height - pad - plotted[index].v * (height - pad * 2);
-  const xOf = (point) => ((point.t - from) / liveWindowMs) * width;
+  const xOf = (point) => CHART_LEFT + ((point.t - from) / liveWindowMs) * (width - CHART_LEFT);
   const baseline = height - pad;
+  drawPromptBands(nodes.prefill, data.gauge?.bands, from, now, CHART_LEFT, width, baseline);
 
   // Rebuild the small tick group only when its values or scale change, not on
   // every animation frame. Empty plots retain their quiet baseline.
-  const gridKey = liveTop > 0 ? `${max}|${width}|${height}` : '';
+  const gridKey = ceilingPeak > 0 ? `${max}|${width}|${height}` : '';
   if (nodes.scale.dataset.key !== gridKey) {
     nodes.scale.dataset.key = gridKey;
     nodes.scale.innerHTML = gridKey ? scaleGrid(max, width, height, pad) : '';
   }
 
-  // Every reference on the chart. The main pair is dimmer and finer; its
-  // labels name the main session, which is the pair a subagent's steps cannot
-  // move.
-  // Keep scope names on narrow rails; age is still available in the hover readout.
-  const showPeakAge = width >= 220;
+  // Scope stays explicit, even when a main rate and a tree rate coincide.
   const mainPeakY = mainPeak > 0 && mainPeak <= max ? lineY(mainPeak) : null;
   const peakLineY = ceilingPeak > 0 ? lineY(ceilingPeak) : null;
   const refs = [
     {
       line: nodes['main-avg'],
-      label: nodes['main-avg-label'],
+      label: ui.refLabels['main-avg'],
       y: mainAvg > 0 ? lineY(mainAvg) : null,
-      text: `main avg ${Math.round(mainAvg)} t/s`,
+      text: `Main avg ${Math.round(mainAvg)} t/s`,
     },
     {
       line: nodes['main-peak'],
-      label: nodes['main-peak-label'],
+      label: ui.refLabels['main-peak'],
       // A turn-scale chart can sit below the session's best main step; drawing
       // the line above the plot would put a number at a height it never reached.
       y: mainPeakY,
-      text: peakReadout('main peak', mainPeak, showPeakAge ? main?.peakAt : null, now),
+      text: `Main peak ${Math.round(mainPeak)} t/s`,
     },
     {
       line: nodes.avg,
-      label: nodes['avg-label'],
-      y: rates.avg > 0 && rates.avg <= max ? lineY(rates.avg) : null,
-      text: `total avg ${Math.round(rates.avg)} t/s`,
+      label: ui.refLabels.avg,
+      y: totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null,
+      text: `Total avg ${Math.round(totalAvg)} t/s`,
     },
     {
       line: nodes.peak,
-      label: nodes['peak-label'],
+      label: ui.refLabels.peak,
       y: peakLineY,
-      text: peakReadout(peakLabel, ceilingPeak, showPeakAge ? peakAt : null, now),
+      text: `${peakLabel[0].toUpperCase()}${peakLabel.slice(1)} ${Math.round(ceilingPeak)} t/s`,
     },
   ];
-  placeRefs(refs, width, height, pad);
+  placeRefs(refs);
 
   // The sample nearest the pointer. Geometry follows the smoothed curve, but
   // the readout keeps the sample's raw rate, never a logarithmic coordinate.
@@ -1120,17 +1079,11 @@ function drawLive(data) {
     const line = smoothPath(points);
     const first = points[0];
     const last = points[points.length - 1];
-    const endX = last.x < width ? width : last.x;
-    // The idle slide translates this drawing, so a held tail reaches past the
-    // edge by the maximum slide: after a sub-pixel shift it still covers it.
-    const tailX = Math.max(last.x, width + liveScrollMax);
-    const heldLine = tailX > last.x ? `${line} L ${tailX.toFixed(1)},${last.y.toFixed(1)}` : line;
-    nodes.line.setAttribute('d', heldLine);
-    nodes.fill.setAttribute(
-      'd',
-      `${heldLine} L ${tailX.toFixed(1)},${baseline.toFixed(1)} L ${first.x.toFixed(1)},${baseline.toFixed(1)} Z`,
-    );
-    nodes.dot.setAttribute('cx', endX.toFixed(1));
+    const heldLine = last.x < width ? `${line} L ${width},${last.y.toFixed(1)}` : line;
+    const area = `${heldLine} L ${width},${baseline.toFixed(1)} L ${first.x.toFixed(1)},${baseline.toFixed(1)} Z`;
+    if (nodes.line.getAttribute('d') !== heldLine) nodes.line.setAttribute('d', heldLine);
+    if (nodes.fill.getAttribute('d') !== area) nodes.fill.setAttribute('d', area);
+    nodes.dot.setAttribute('cx', String(width));
     nodes.dot.setAttribute('cy', last.y.toFixed(1));
     showPart(nodes.line, true);
     showPart(nodes.fill, true);
@@ -1161,20 +1114,17 @@ function drawLive(data) {
     const step = !isMain && liveSetsPeak ? null : !isMain && turnStep ? turnStep : (data.steps ?? []).find((item) =>
       !item.aborted && (!isMain || !item.sub) && Math.abs(item.tps - rate) < 0.05 && (at == null || item.at === at),
     );
-    ui.peak.textContent = peakReadout(isMain ? 'main peak' : peakLabel, rate, at, now, step);
+    putText(ui.peak, peakReadout(isMain ? 'main peak' : peakLabel, rate, at, now, step));
   } else {
-    ui.peak.textContent = hovered
+    putText(ui.peak, hovered
       ? `${Math.round(hovered.value)} t/s · ${Math.max(0, Math.round((now - hovered.at) / 1_000))} s ago`
       : peakValue > 0
         ? `live peak ${compact(peakValue)} t/s`
-        : '';
-  }
-  // This path is drawn for the current `from`: undo the idle slide.
-  if (nodes.scroll) {
-    nodes.scroll.setAttribute('transform', 'translate(0 0)');
-    lastSlideShift = 0;
+        : '');
   }
 }
+
+const putText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
 /**
  * The readout under the step chart: the bar's rate and size, plus the time it
@@ -1192,6 +1142,52 @@ function stepReadout(step) {
   return text;
 }
 
+function cancelLandingMotion() {
+  for (const animation of landingMotion) animation.cancel();
+  landingMotion = [];
+}
+
+function lightNewStep(step) {
+  if (!step) return;
+  const bar = drawnBars[drawnSteps.indexOf(step)];
+  if (!bar) return;
+  const segments = [...bar.querySelectorAll('[data-segment]')];
+  segments.forEach((segment, index) => {
+    const delay = 80 + index / Math.max(1, segments.length - 1) * 620;
+    landingMotion.push(segment.animate([{ opacity: 0 }, { opacity: 1 }], { delay, duration: 94, fill: 'backwards' }));
+  });
+  const thinBar = bar.querySelector('.thin-bar');
+  if (thinBar) {
+    landingMotion.push(thinBar.animate(
+      [{ transform: 'scaleY(0)' }, { transform: 'scaleY(1)' }],
+      { delay: 80, duration: 714, easing: 'ease-out', fill: 'backwards' },
+    ));
+  }
+}
+
+function stepMeter(step, x, width, baseline, height, barHeight) {
+  const fill = step.sub ? 'var(--oc-info)' : 'var(--g-write)';
+  const box = `x="${x.toFixed(2)}" width="${width.toFixed(2)}"`;
+  if (width < 3) {
+    return `<rect class="thin-bar" ${box} y="${(baseline - barHeight).toFixed(1)}" height="${barHeight.toFixed(1)}" fill="${fill}" />`;
+  }
+  const count = 12, gap = 2;
+  const block = (height - gap * (count - 1)) / count;
+  const blocks = [];
+  for (let i = 0; i < count; i += 1) {
+    const bottom = baseline - i * (block + gap);
+    const lit = Math.min(block, barHeight - (baseline - bottom));
+    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" />`);
+    if (lit > 0) {
+      const ink = i >= 9 ? 'var(--g-peak)' : fill;
+      blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.45 + .55 * i / count).toFixed(2)}" />`);
+    }
+  }
+  return blocks.join('');
+}
+
+const stepOpacity = (index, count, hover) => (index === hover ? 1 : .68 + .32 * index / Math.max(1, count - 1)).toFixed(2);
+
 function drawSteps(data) {
   const all = Array.isArray(data.steps) ? data.steps : [];
   const known = data.stepsKnown ?? all.length;
@@ -1199,12 +1195,13 @@ function drawSteps(data) {
   if (!ui.history.open) return;
   const svg = ui.stepsChart;
   const width = Math.max(140, svg.clientWidth || 300);
-  const height = Math.max(86, svg.clientHeight || 86);
+  const height = Math.max(84, svg.clientHeight || 84);
   const pad = 6;
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   const rated = all
     .filter((step) => step.tps && step.tps > 0 && !step.aborted)
     .filter((step) => !stepFilter || step.sub === stepFilter);
+  if (stepTarget >= rated.length) stepTarget = 0;
   // Zooming in here means drawing fewer bars, never fewer numbers in the header.
   // A step arriving grows the list; the eased count has to grow with it, or the
   // chart draws one bar fewer than it has for a beat and re-lays out twice.
@@ -1220,6 +1217,9 @@ function drawSteps(data) {
   const endIndex = rated.length - Math.round(stepPan);
   const startIndex = Math.max(0, endIndex - shownBars);
   const steps = rated.slice(startIndex, endIndex);
+  ui.stepRange.disabled = rated.length <= STEP_MIN_BARS;
+  ui.stepRange.hidden = ui.stepRange.disabled;
+  ui.stepRange.textContent = limit ? `${limit} shown` : 'All steps';
   // What the bars depend on besides the list itself: a filter or a pan picks a
   // different slice of the same list, and the cache below must see that.
   const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}`;
@@ -1272,8 +1272,9 @@ function drawSteps(data) {
   ui.stepsStart.title = 'the first step on the chart';
   const lastDrawnAt = steps.at(-1)?.at ?? null;
   const atRightEdge = stepPan === 0;
-  ui.stepsNow.textContent = atRightEdge ? `now ${dateClock(Date.now())}` : `last ${dateClock(lastDrawnAt)}`;
-  ui.stepsNow.title = atRightEdge ? 'the current time' : 'the newest step on the chart';
+  const ended = replayEnd(data.recording, data.generatedAt);
+  ui.stepsNow.textContent = atRightEdge && !ended ? `now ${dateClock(Date.now())}` : `last ${dateClock(lastDrawnAt)}`;
+  ui.stepsNow.title = atRightEdge && !ended ? 'the current time' : 'the newest step on the chart';
   // Tokens over stream time across the bars on screen: the green line and the
   // label describe the same steps the chart draws.
   const totalTokens = steps.reduce((sum, step) => sum + step.tokens, 0);
@@ -1281,12 +1282,13 @@ function drawSteps(data) {
   const average = totalMs > 0 ? (totalTokens / totalMs) * 1000 : 0;
   const peak = steps.reduce((best, step) => Math.max(best, step.tps), 0);
   const max = rateCeiling(peak);
-  const slot = width / steps.length;
-  // With every step on the chart a long session gets one-pixel bars; a gap
-  // under half a pixel would just erase them.
-  const barWidth = Math.max(1, Math.min(14, slot - 1));
-  ui.stepsAvg.textContent = average > 0 ? `steps avg ${Math.round(average)} t/s` : '';
-  ui.stepsPeak.textContent = peak > 0 ? `steps peak ${Math.round(peak)} t/s` : '';
+  const slot = (width - CHART_LEFT) / steps.length;
+  const gap = steps.length > 40 ? 1 : 4;
+  // Dense history still shows one positive-width mark per step. Zooming in
+  // restores its segments without changing the time or the rate of that step.
+  const barWidth = Math.min(24, Math.max(Math.min(1, slot), slot - gap));
+  ui.stepsAvg.textContent = average > 0 ? `Avg ${Math.round(average)} t/s` : '';
+  ui.stepsPeak.textContent = peak > 0 ? `Peak ${Math.round(peak)} t/s` : '';
   // The readout takes the axis row while a bar is under the pointer: the two
   // time labels have nothing to say about one step.
   if (hover === null) {
@@ -1318,11 +1320,10 @@ function drawSteps(data) {
   // and slide the highlight column. Rebuilding every rect for a pointer move
   // cost 6.6 ms with 1,000 bars.
   if (sameGeometry && drawnBars.length === steps.length) {
-    const opacityAt = (index) => (index === hover ? 1 : 0.4 + 0.6 * (index / Math.max(1, drawnBars.length - 1)));
     const paintBar = (index) => {
       const node = drawnBars[index];
       if (!node) return;
-      node.setAttribute('opacity', opacityAt(index).toFixed(2));
+      node.setAttribute('opacity', stepOpacity(index, drawnBars.length, hover));
       if (index === hover) node.setAttribute('data-role', 'step-hover');
       else node.removeAttribute('data-role');
     };
@@ -1341,7 +1342,7 @@ function drawSteps(data) {
         drawnHoverCol.setAttribute('data-role', 'step-hover-col');
         svg.insertBefore(drawnHoverCol, drawnBars[0] ?? null);
       }
-      drawnHoverCol.setAttribute('x', (hover * slot).toFixed(1));
+      drawnHoverCol.setAttribute('x', (CHART_LEFT + hover * slot).toFixed(1));
       drawnHoverCol.setAttribute('width', slot.toFixed(1));
     }
     lastDrawnHover = hover;
@@ -1356,18 +1357,16 @@ function drawSteps(data) {
   const pieces = [scaleGrid(max, width, height, pad)];
   if (hover !== null) {
     pieces.push(
-      `<rect x="${(hover * slot).toFixed(1)}" y="0" width="${slot.toFixed(1)}" height="${height}" fill="var(--oc-fg)" opacity="0.08" data-role="step-hover-col" />`,
+      `<rect x="${(CHART_LEFT + hover * slot).toFixed(1)}" y="0" width="${slot.toFixed(1)}" height="${height}" fill="var(--oc-fg)" opacity="0.08" data-role="step-hover-col" />`,
     );
   }
   steps.forEach((step, index) => {
-    const h = Math.max(1.5, symlogShare(step.tps, max) * (height - pad * 2));
-    const x = index * slot + (slot - barWidth) / 2;
-    const y = height - pad - h;
-    const fill = step.sub ? 'var(--oc-info)' : 'var(--oc-primary)';
-    const opacity = index === hover ? 1 : 0.4 + 0.6 * (index / Math.max(1, steps.length - 1));
+    const plotHeight = height - 2 * pad;
+    const barHeight = Math.max(1.5, symlogShare(step.tps, max) * plotHeight);
+    const x = CHART_LEFT + index * slot + (slot - barWidth) / 2;
     const role = index === hover ? ' data-role="step-hover"' : '';
     pieces.push(
-      `<rect data-bar="step" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="${fill}" opacity="${opacity.toFixed(2)}"${role} />`,
+      `<g data-bar="step" opacity="${stepOpacity(index, steps.length, hover)}"${role}>${stepMeter(step, x, barWidth, height - pad, plotHeight, barHeight)}</g>`,
     );
   });
   // The session's own average and best step, over the bars drawn: the same
@@ -1375,17 +1374,17 @@ function drawSteps(data) {
   if (average > 0) {
     const avgY = height - pad - symlogShare(average, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-avg" x1="0" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--oc-success)" stroke-width="1" stroke-dasharray="3 3" opacity="0.75" />`,
+      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--g-ref-avg)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
     );
   }
   if (peak > 0) {
     const peakY = height - pad - symlogShare(peak, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-peak" x1="0" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--oc-error)" stroke-width="1" stroke-dasharray="2 3" opacity="0.7" />`,
+      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--g-ref-peak)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
     );
   }
   svg.innerHTML = pieces.join('');
-  drawnBars = [...svg.querySelectorAll('rect[data-bar="step"]')];
+  drawnBars = [...svg.querySelectorAll('[data-bar="step"]')];
   drawnHoverCol = svg.querySelector('rect[data-role="step-hover-col"]');
 }
 
@@ -1632,16 +1631,61 @@ function showNotice(kind, tone, title, body) {
   noticeView = kind === 'empty' ? mountEmpty(notice, { title, body }) : mountBanner(notice, { tone, title, body });
 }
 
+function refreshChartWindows(now) {
+  if (!liveHovering && now > zoomResetAt) liveTargetMs = ZOOM_MIN_MS;
+  if (!stepHovering && !stepDrag && now > stepResetAt) {
+    stepTarget = 0;
+    if (stepPan > 0) { stepPan = 0; lastDrawnSteps = null; }
+  }
+  if (subsDetailOpen && now > subsDetailUntil
+    && !ui.subsDetail.matches(':hover') && !ui.subsDetail.contains(document.activeElement)) {
+    subsDetailOpen = false;
+    subsDetailKey = '';
+    closeSubsDetail();
+  }
+}
+
+function schedulePlots() {
+  if (plotFrame !== null || !current || ui.app.hidden || document.hidden) return;
+  const liveMoving = ui.output.open && (liveWindowMs !== liveTargetMs || (streamingNow && !reducedMotion.matches));
+  const stepsMoving = ui.history.open && Math.abs(stepShown - (stepTarget || stepFull)) > .5;
+  if (!liveMoving && !stepsMoving) { lastPlotFrame = 0; return; }
+  plotFrame = requestAnimationFrame(paintPlots);
+}
+
+function paintPlots(stamp) {
+  plotFrame = null;
+  if (!current || ui.app.hidden || document.hidden) return;
+  const dt = lastPlotFrame ? Math.min(200, stamp - lastPlotFrame) : 16;
+  lastPlotFrame = stamp;
+  const ease = reducedMotion.matches ? 1 : 1 - Math.exp(-dt / ZOOM_EASE_MS);
+  if (ui.output.open && liveWindowMs !== liveTargetMs) {
+    liveWindowMs += (liveTargetMs - liveWindowMs) * ease;
+    if (Math.abs(liveTargetMs - liveWindowMs) < 40) liveWindowMs = liveTargetMs;
+    drawLive(current);
+  } else if (ui.output.open && streamingNow && !reducedMotion.matches) {
+    drawLive(current);
+  }
+  const stepGoal = stepTarget || stepFull;
+  if (ui.history.open && Math.abs(stepShown - stepGoal) > .5) {
+    stepShown += (stepGoal - stepShown) * ease;
+    if (Math.abs(stepShown - stepGoal) < .5) stepShown = stepGoal;
+    drawSteps(current);
+  }
+  schedulePlots();
+}
+
 function render(data) {
   if (!ui) return;
   if (data.ok === false) {
     ui.app.hidden = true;
+    cancelLandingMotion();
     showNotice('banner', 'warning', 'Gauge cannot read this session', data.error || 'OpenCode access is not available.');
     return;
   }
   clearNotice();
   ui.app.hidden = false;
-  ui.face.render(data);
+  const landed = ui.face.render(data);
 
   // A subagent's chat can reach the host without a model in its context; the
   // recovered rates still know it, so name it instead of leaving a dash.
@@ -1685,14 +1729,16 @@ function render(data) {
             ? 'paused on a question'
             : data.loading
               ? 'reading this session’s history'
-              : 'no generation right now';
+               : '';
 
   const members = Array.isArray(subagents.members) ? subagents.members : [];
   // A filter on a member that has left the tree (an hour quiet) has no row
   // left to click it off with, and would hold the chart empty: let it go.
   if (stepFilter && !members.some((item) => item.id === stepFilter)) stepFilter = null;
+  refreshChartWindows(performance.now());
   drawLive(data);
   drawSteps(data);
+  schedulePlots();
   // The first measured frame has laid out the default sections. Animate only
   // subsequent disclosure changes, never the reset when switching chats.
   ui.app.removeAttribute('data-still');
@@ -1727,6 +1773,31 @@ function render(data) {
   }
 
   paintCells(rowNodes, data);
+  if (landed && stableReadings && !reducedMotion.matches && !document.hidden) {
+    cancelLandingMotion();
+    if (ui.history.open) {
+      const step = data.steps?.findLast(item => item.tps > 0 && !item.aborted
+        && item.at > stableReadings.stepAt && item.at >= (data.turn?.startedAt ?? 0)
+        && (!stepFilter || item.sub === stepFilter));
+      lightNewStep(step);
+    }
+    if (ui.grid.closest('details').open) {
+      let slot = 0;
+      for (const [key, cell] of rowNodes) {
+        if (cell.value.firstChild.textContent === stableReadings.values.get(key)) continue;
+        landingMotion.push(cell.value.animate(
+          [{ color: 'var(--g-land-ink)' }, { color: 'var(--oc-fg)' }],
+          { delay: 160 + slot++ * 40, duration: 900, easing: 'ease-out' },
+        ));
+      }
+    }
+  }
+  if (!turnInProgress(data) || !stableReadings) {
+    stableReadings = {
+      stepAt: data.steps?.at(-1)?.at ?? 0,
+      values: new Map([...rowNodes].map(([key, cell]) => [key, cell.value.firstChild.textContent])),
+    };
+  }
   if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading the prompt · no output streaming';
   else if (unavailable) ui.tpsSub.textContent = 'live rate unavailable';
   ui.sessionCount.textContent = `${compact(data.totals?.consumed)} tokens`;
@@ -1770,6 +1841,7 @@ function render(data) {
 
 function handleError(error) {
   ui.app.hidden = true;
+  cancelLandingMotion();
   const code = error instanceof HostRequestError ? error.code : '';
   const message = error instanceof Error ? error.message : String(error);
   if (code === 'NO_SERVICE' || code === 'NOT_GRANTED' || code === 'SERVICE_FAILED' || code === 'DISABLED') {
@@ -1803,7 +1875,7 @@ function startPolling() {
   // second chain: two chains meant two requests per tick.
   const generation = pollGeneration;
   const loop = async () => {
-    if (generation !== pollGeneration) return;
+    if (generation !== pollGeneration || document.hidden) return;
     await poll();
     if (generation !== pollGeneration || !sessionId) return;
     // A quarter second while a turn runs, a second when nothing does: the panel
@@ -1862,12 +1934,20 @@ async function poll() {
 host.onReady((ctx) => {
   applyHostReady(ctx, document.documentElement);
   document.documentElement.dataset.pointer = ctx.device?.pointer ?? '';
+  document.documentElement.dataset.device = ctx.device?.formFactor ?? '';
   if (!mounted) {
     mounted = true;
+    document.head.append(el('style', '', instrument));
     ui = build();
     rowNodes = mountCells(ui.grid);
-    ui.output.addEventListener('toggle', () => { if (current) drawLive(current); });
-    ui.history.addEventListener('toggle', () => { if (current) drawSteps(current); });
+    ui.output.addEventListener('toggle', () => {
+      if (current) drawLive(current);
+      schedulePlots();
+    });
+    ui.history.addEventListener('toggle', () => {
+      if (current) drawSteps(current);
+      schedulePlots();
+    });
     const observer = new ResizeObserver(() => {
       if (current) {
         drawLive(current);
@@ -1876,21 +1956,32 @@ host.onReady((ctx) => {
     });
     observer.observe(ui.live);
     observer.observe(ui.stepsChart);
-    // Hover is read from the pointer rather than a <title>: a native tooltip
-    // takes a second to open, cannot be styled and cannot hold the whole
-    // readout. Both handlers stay attached for the life of the frame.
-    ui.live.addEventListener('pointermove', (event) => {
+    // A finger can pin the same readout a mouse gets by hovering.
+    const inspectLive = (event) => {
       const matrix = ui.live.getScreenCTM();
       if (!matrix) return;
       const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
-      liveHoverX = point.x;
+      liveHoverX = point.x >= CHART_LEFT ? point.x : null;
       liveHoverY = point.y;
       if (current) drawLive(current);
+    };
+    ui.live.addEventListener('pointermove', (event) => {
+      if (event.pointerType !== 'touch') inspectLive(event);
     });
-    ui.live.addEventListener('pointerleave', () => {
-      liveHoverX = null;
-      liveHoverY = null;
-      if (current) drawLive(current);
+    ui.live.addEventListener('click', inspectLive);
+    ui.liveRange.addEventListener('click', () => {
+      liveTargetMs = liveTargetMs < 300_000 ? 300_000 : liveTargetMs < ZOOM_MAX_MS ? ZOOM_MAX_MS : ZOOM_MIN_MS;
+      zoomResetAt = Infinity;
+      liveHoverX = liveHoverY = null;
+      schedulePlots();
+    });
+    ui.stepRange.addEventListener('click', () => {
+      stepTarget = stepTarget ? 0 : Math.min(STEP_MIN_BARS, stepFull);
+      stepPan = 0;
+      stepHover = null;
+      stepResetAt = Infinity;
+      if (current) drawSteps(current);
+      schedulePlots();
     });
     // The wheel moves a target; the frame loop eases the drawn window towards
     // it, so both directions are one smooth movement with as many steps as the
@@ -1904,15 +1995,19 @@ host.onReady((ctx) => {
         const ratio = event.deltaY > 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
         liveTargetMs = Math.min(ZOOM_MAX_MS, Math.max(ZOOM_MIN_MS, liveTargetMs * ratio));
         zoomResetAt = performance.now() + zoomResetMs();
+        schedulePlots();
       },
       { passive: false },
     );
-    ui.live.addEventListener('pointerenter', () => {
-      liveHovering = true;
+    ui.live.addEventListener('pointerenter', (event) => {
+      if (event.pointerType !== 'touch') liveHovering = true;
     });
-    ui.live.addEventListener('pointerleave', () => {
+    ui.live.addEventListener('pointerleave', (event) => {
+      if (event.pointerType === 'touch') return;
       liveHovering = false;
-      zoomResetAt = performance.now() + zoomResetMs();
+      if (zoomResetAt !== Infinity) zoomResetAt = performance.now() + zoomResetMs();
+      liveHoverX = liveHoverY = null;
+      if (current) drawLive(current);
     });
     ui.stepsChart.addEventListener(
       'wheel',
@@ -1925,15 +2020,17 @@ host.onReady((ctx) => {
         const next = event.deltaY < 0 ? Math.max(floor, from * 0.8) : Math.min(stepFull || floor, from * 1.25);
         stepTarget = next >= (stepFull || floor) - 0.5 ? 0 : next;
         stepResetAt = performance.now() + zoomResetMs();
+        schedulePlots();
       },
       { passive: false },
     );
-    ui.stepsChart.addEventListener('pointerenter', () => {
-      stepHovering = true;
+    ui.stepsChart.addEventListener('pointerenter', (event) => {
+      if (event.pointerType !== 'touch') stepHovering = true;
     });
-    ui.stepsChart.addEventListener('pointerleave', () => {
+    ui.stepsChart.addEventListener('pointerleave', (event) => {
+      if (event.pointerType === 'touch') return;
       stepHovering = false;
-      stepResetAt = performance.now() + zoomResetMs();
+      if (stepResetAt !== Infinity) stepResetAt = performance.now() + zoomResetMs();
     });
     // A reader who tabs into the roster keeps it open; the timer restarts on
     // every focus move and only closes it after they leave.
@@ -1989,15 +2086,16 @@ host.onReady((ctx) => {
       ui.footCeiling.textContent = ceilingMode === 'turn' ? 'turn peak' : 'tree peak';
       if (current) drawLive(current);
     });
-    ui.stepsChart.addEventListener('pointermove', (event) => {
+    const inspectStep = (event) => {
       if (drawnSteps.length === 0 || !(drawnSlot > 0)) return;
       const x = event.clientX - ui.stepsChart.getBoundingClientRect().left;
-      const index = Math.min(drawnSteps.length - 1, Math.max(0, Math.floor(x / drawnSlot)));
+      const index = x < CHART_LEFT ? null : Math.min(drawnSteps.length - 1, Math.floor((x - CHART_LEFT) / drawnSlot));
       if (index === stepHover) return;
       stepHover = index;
       if (current) drawSteps(current);
-    });
-    ui.stepsChart.addEventListener('pointerleave', () => {
+    };
+    ui.stepsChart.addEventListener('pointerleave', (event) => {
+      if (event.pointerType === 'touch') return;
       if (stepHover === null) return;
       stepHover = null;
       if (current) drawSteps(current);
@@ -2007,12 +2105,16 @@ host.onReady((ctx) => {
     ui.stepsChart.addEventListener('pointerdown', (event) => {
       if (!current || drawnSteps.length === 0 || !(drawnSlot > 0)) return;
       stepDrag = { pan: stepPan, x: event.clientX, slot: drawnSlot };
+      inspectStep(event);
       ui.stepsChart.setPointerCapture?.(event.pointerId);
     });
     ui.stepsChart.addEventListener('pointermove', (event) => {
-      if (!stepDrag) return;
-      event.preventDefault();
-      const moved = (event.clientX - stepDrag.x) / stepDrag.slot;
+      const distance = stepDrag ? event.clientX - stepDrag.x : 0;
+      if (!stepDrag || stepShown >= stepFull || Math.abs(distance) < 5) {
+        if (event.pointerType !== 'touch') inspectStep(event);
+        return;
+      }
+      const moved = distance / stepDrag.slot;
       stepPan = Math.max(0, stepDrag.pan + moved);
       stepHover = null;
       drawSteps(current);
@@ -2020,86 +2122,10 @@ host.onReady((ctx) => {
     const endDrag = () => {
       if (!stepDrag) return;
       stepDrag = null;
-      stepResetAt = performance.now() + zoomResetMs();
+      if (stepResetAt !== Infinity) stepResetAt = performance.now() + zoomResetMs();
     };
     ui.stepsChart.addEventListener('pointerup', endDrag);
     ui.stepsChart.addEventListener('pointercancel', endDrag);
-    // History still moves left when a session becomes idle. Follow the display
-    // clock, not the poll or pointer clock; a fixed 16 ms gate also skips half
-    // the callbacks on a 120 Hz display. Hidden frames do no drawing.
-    let lastFrame = 0;
-    const paint = (stamp) => {
-      // The next frame is booked before any drawing: an exception below still
-      // reaches the console, but it can no longer stop the headline, the zoom
-      // and the reset clocks for the life of the frame.
-      requestAnimationFrame(paint);
-      const dt = lastFrame ? Math.min(200, stamp - lastFrame) : 16;
-      lastFrame = stamp;
-      // Electron can leave document.hidden false when the whole app is hidden.
-      // No occlusion signal crosses the SDK, so an idle frame in that state is
-      // bounded by the idle clock instead of stopped.
-      if (ui && !document.hidden) {
-        // Both charts ease towards their target every frame, so a gesture and
-        // its reset are the same movement in opposite directions.
-        const at = performance.now();
-        if (!liveHovering && liveTargetMs !== ZOOM_MIN_MS && at > zoomResetAt) liveTargetMs = ZOOM_MIN_MS;
-        const liveZoomChanged = liveWindowMs !== liveTargetMs;
-        if (liveZoomChanged) {
-          // A reader who asked for less motion gets the new window at once.
-          const k = reducedMotion.matches ? 1 : 1 - Math.exp(-dt / ZOOM_EASE_MS);
-          liveWindowMs += (liveTargetMs - liveWindowMs) * k;
-          if (Math.abs(liveTargetMs - liveWindowMs) < 40) liveWindowMs = liveTargetMs;
-        }
-        // Streaming, zoom and a hover readout follow the display clock; an idle
-        // graph only slides sideways, so it redraws on the idle clock instead
-        // of rebuilding the same path on every frame (issue #1). `dt` above is
-        // still the real elapsed time, so every ease keeps its time constant,
-        // and a poll answer draws on arrival through render().
-        const liveFullRate = streamingNow || liveZoomChanged || liveHoverX !== null;
-        if (
-          current && ui.output.open &&
-          (!reducedMotion.matches || liveZoomChanged) &&
-          drawDue(liveFullRate, lastIdleDrawAt, at, IDLE_DRAW_MS)
-        ) {
-          lastIdleDrawAt = at;
-          drawLive(current);
-        }
-        // Idle motion is a pure slide: the path is rebuilt on the idle clock,
-        // and between rebuilds the drawn curve moves by a transform, so history
-        // scrolls on every display frame without another path rebuild.
-        if (!reducedMotion.matches && current && ui.output.open && liveSkeleton?.scroll) {
-          const since = projectedNow(current) - liveDrawnAt;
-          const px = liveDrawnWidth > 0 ? (since / liveWindowMs) * liveDrawnWidth : 0;
-          const shift = Math.round(Math.max(0, Math.min(liveScrollMax, px)) * 100) / 100;
-          if (shift !== lastSlideShift) {
-            lastSlideShift = shift;
-            liveSkeleton.scroll.setAttribute('transform', `translate(${(-shift).toFixed(2)} 0)`);
-          }
-        }
-        if (
-          subsDetailOpen &&
-          !ui.subsDetail.matches(':hover') &&
-          !ui.subsDetail.contains(document.activeElement) &&
-          at > subsDetailUntil
-        ) {
-          subsDetailOpen = false;
-          subsDetailKey = '';
-          closeSubsDetail();
-        }
-        if (!stepHovering && (stepTarget !== 0 || stepPan > 0) && at > stepResetAt) {
-          stepTarget = 0;
-          stepPan = 0;
-        }
-        const wanted = stepTarget > 0 ? stepTarget : stepFull;
-        if (stepFull > 0 && Math.abs(stepShown - wanted) > 0.5) {
-          const k = reducedMotion.matches ? 1 : 1 - Math.exp(-dt / ZOOM_EASE_MS);
-          stepShown += (wanted - stepShown) * k;
-          if (Math.abs(stepShown - wanted) < 0.5) stepShown = wanted;
-          if (current) drawSteps(current);
-        }
-      }
-    };
-    requestAnimationFrame(paint);
     // The reader's own clock at the bottom: the rail doubles as a dashboard, and
     // a screenshot of it should say when it was taken.
     if (ui.footClock) {
@@ -2112,6 +2138,8 @@ host.onReady((ctx) => {
       setInterval(tickClock, 1_000);
     }
   }
+  ui.app.dataset.surface = ctx.surface;
+  cancelLandingMotion();
   ui.face.configure(ctx);
 });
 
@@ -2126,9 +2154,13 @@ host.onSession((session) => {
   // Bring back the meter on each new chat. Polls in the same chat leave the
   // reader's disclosures alone.
   ui.face.reset();
+  cancelLandingMotion();
+  stableReadings = null;
   ui.app.setAttribute('data-still', '');
   for (const section of ui.app.querySelectorAll('.rail-section')) {
-    section.open = Boolean(nextSession) && section.hasAttribute('data-default-open');
+    section.open = Boolean(nextSession) && (
+      section.hasAttribute('data-default-open') || (ui.app.dataset.surface === 'page' && section.matches('.cost'))
+    );
   }
   ui.model.textContent = modelLabel;
   ui.model.title = sessionTitle;
@@ -2156,8 +2188,9 @@ host.onSession((session) => {
   // The drawn chart belongs to the session that left: force the empty one, and
   // never let the idle skip compare against the previous session's drawing.
   lastDrawnSteps = null;
-  lastIdleKey = null;
   stepHover = null;
+  liveHovering = stepHovering = false;
+  zoomResetAt = stepResetAt = 0;
   liveHoverX = null;
   liveHoverY = null;
   sessionId = nextSession;
@@ -2177,7 +2210,7 @@ host.onSession((session) => {
   // dot and turn timer must not sit under the new session's name
   // for the first load (up to six seconds on a long history).
   ui.statusLabel.textContent = STATUS.idle;
-  ui.tpsSub.textContent = 'no generation right now';
+  ui.tpsSub.textContent = '';
   paintSubagents([], 0, 0);
   drawSteps({ steps: [], stepsKnown: 0 });
   drawLive({ points: [], rates: { avg: 0, peak: 0 } });
@@ -2196,5 +2229,15 @@ host.onSession((session) => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) void poll();
+  if (document.hidden) {
+    if (plotFrame !== null) cancelAnimationFrame(plotFrame);
+    plotFrame = null;
+    lastPlotFrame = 0;
+    cancelLandingMotion();
+  } else void poll();
+});
+
+reducedMotion.addEventListener('change', () => {
+  if (reducedMotion.matches) cancelLandingMotion();
+  if (current) render(current);
 });

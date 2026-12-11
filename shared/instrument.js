@@ -1,10 +1,8 @@
-// Gauge 3 "Instrument": the dial, drawn once here and shared by both surfaces
-// (the Work Status strip and the rail hero draw the same 92×54 face; the rail's
-// big dial arrives with M2). Ported from research/20261210-overhaul-mocks/
-// directions.html — arc() is the drawing code; the states are the build spec's
-// section 3. Nothing here animates layout, and nothing in the canvas uses
-// shadowBlur or filters.
+// Small and large versions of the same dial: only the geometry changes.
 import { reducedMotion } from './readings.js';
+
+const STRIP = { width: 92, height: 54, cx: 46, cy: 48, radius: 42, ticks: 25, stroke: 2 };
+const RAIL = { width: 270, height: 150, cx: 135, cy: 138, radius: 124, ticks: 41, stroke: 3 };
 
 /**
  * Resolve the theme's CSS tokens to rgb triples with one probe element, once
@@ -21,12 +19,14 @@ export function readPalette(root) {
   // Returns [r, g, b, a]. The alpha matters: --g-tick is a colour-mix with
   // transparent, and dropping it would paint unlit ticks opaque.
   const resolve = (token, fallback) => {
-    probe.style.color = '';
     probe.style.color = `var(${token}, ${fallback})`;
-    const nums = (getComputedStyle(probe).color.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length >= 4) return [nums[0], nums[1], nums[2], nums[3]];
-    if (nums.length === 3) return [nums[0], nums[1], nums[2], 1];
-    return [128, 128, 128, 1];
+    // An explicit interpolation space also handles host colours in OKLCH or P3.
+    probe.style.color = `color-mix(in srgb, var(${token}, ${fallback}), transparent 0%)`;
+    const computed = getComputedStyle(probe).color;
+    const numbers = (computed.match(/-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi) || []).map(Number);
+    if (numbers.length < 3) return [128, 128, 128, 1];
+    const scale = computed.startsWith('color(srgb ') ? 255 : 1;
+    return [numbers[0] * scale, numbers[1] * scale, numbers[2] * scale, numbers[3] ?? 1];
   };
   const palette = {
     write: resolve('--g-write', '#62d0ff'),
@@ -50,9 +50,6 @@ export const rgba = (colour, alpha) => `rgba(${colour[0]},${colour[1]},${colour[
 
 // Cubic out: the mock's ease(), which shapes the ignition envelope.
 const ease = x => 1 - (1 - x) ** 3;
-// The ceiling is always one of these tok/s steps.
-const CEILINGS = [50, 100, 150, 200];
-
 /**
  * The dial on one canvas. Phases: writing, reading (a prompt, or compaction
  * over one), chase-read (compaction with no prompt under way), tool, waiting,
@@ -60,12 +57,19 @@ const CEILINGS = [50, 100, 150, 200];
  * whole state per answer; `frame` advances the springs and returns whether
  * anything moved, so the host runs requestAnimationFrame only while it does.
  */
-export function mountDial(canvas, root) {
+export function mountDial(canvas, root, scaleLabel) {
   const ctx = canvas.getContext('2d');
   let palette = readPalette(root);
-  // Geometry, fixed by the spec: 92×54 CSS px, centre (46,48), R 42,
-  // 25 ticks over 180°, major every 5th, stroke 2px round caps.
-  const W = 92, H = 54, CX = 46, CY = 48, R = 42, N = 25, LW = 2;
+  const { width: W, height: H, cx: CX, cy: CY, radius: R, ticks: N, stroke: LW } = scaleLabel ? RAIL : STRIP;
+  // These coordinates never change. CSS fits the canvas uniformly in a narrow
+  // guest, so it doesn't need to allocate a new backing store on every resize.
+  const stops = Array.from({ length: N }, (_, i) => {
+    const f = i / (N - 1);
+    const angle = Math.PI + f * Math.PI;
+    const x = Math.cos(angle), y = Math.sin(angle);
+    const inner = R * (i % 5 === 0 || i === N - 1 ? .66 : .76);
+    return { f, x1: CX + x * inner, y1: CY + y * inner, x2: CX + x * R, y2: CY + y * R };
+  });
   let phase = 'idle';
   let share = 0;
   let speed = 0;
@@ -93,7 +97,6 @@ export function mountDial(canvas, root) {
     return ig < .32 ? ease(ig / .32) : ig < .95 ? 1 - ease((ig - .32) / .63) : 0;
   }
 
-  const ceilingFor = need => CEILINGS.find(step => step >= need) ?? 200;
   const targetPos = () => (phase === 'writing' ? speed / Math.max(1, ceiling) : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
 
@@ -115,6 +118,14 @@ export function mountDial(canvas, root) {
     else if (phase === 'failed') tint = palette.error;
     else if (phase === 'writing') lit = Math.max(pos, envelope());
     else if (phase === 'dropped') lit = 0;
+    if (scaleLabel) {
+      const label = phase === 'reading' || phase === 'render' ? '100%'
+        : phase === 'writing' || phase === 'idle' ? String(ceilingTarget) : '';
+      if (scaleLabel.textContent !== label) {
+        scaleLabel.textContent = label;
+        scaleLabel.parentElement.dataset.active = String(Boolean(label));
+      }
+    }
     const ghost = phase === 'idle' && lastSpeed > 0 ? Math.min(1, lastSpeed / Math.max(1, ceiling)) : 0;
     // The chase head runs 16 ticks/s with a 6-tick fading tail. Reduce Motion
     // freezes it at tick 5, so six static ticks stay lit instead.
@@ -122,9 +133,7 @@ export function mountDial(canvas, root) {
     ctx.lineWidth = LW;
     ctx.lineCap = 'round';
     for (let i = 0; i < N; i++) {
-      const f = i / (N - 1), a = Math.PI + f * Math.PI;
-      const major = i % 5 === 0;
-      const r1 = R * (major ? .66 : .76);
+      const { f, x1, y1, x2, y2 } = stops[i];
       let s = rgba(palette.tick, palette.tick[3]);
       if (tint) s = rgba(tint, .35);
       else if (mode === 'chase') {
@@ -136,8 +145,8 @@ export function mountDial(canvas, root) {
       if (fl > 0 && f <= Math.max(lit, ghost) + .02) s = rgba(palette.land, .35 + .65 * fl);
       ctx.strokeStyle = s;
       ctx.beginPath();
-      ctx.moveTo(CX + Math.cos(a) * r1, CY + Math.sin(a) * r1);
-      ctx.lineTo(CX + Math.cos(a) * R, CY + Math.sin(a) * R);
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
       ctx.stroke();
     }
     const na = Math.PI + Math.max(-.02, Math.min(1.03, pos)) * Math.PI;
@@ -159,10 +168,11 @@ export function mountDial(canvas, root) {
     phase = next.phase;
     share = Number.isFinite(next.share) ? Math.max(0, Math.min(1, next.share)) : 0;
     speed = Number.isFinite(next.speed) ? Math.max(0, next.speed) : 0;
-    if (Number.isFinite(next.lastSpeed)) lastSpeed = Math.max(0, next.lastSpeed);
-    ceilingTarget = ceilingFor(Math.max(next.peak || 0, phase === 'writing' ? speed : 0));
-    if (reducedMotion.matches) {
-      // The needle snaps; no ignition, no flash, no chase motion.
+    lastSpeed = Number.isFinite(next.lastSpeed) ? Math.max(0, next.lastSpeed) : 0;
+    const required = Math.max(50, next.peak || 0, lastSpeed, phase === 'writing' ? speed : 0);
+    ceilingTarget = Math.ceil(required / 50) * 50;
+    if (next.still || reducedMotion.matches) {
+      // Reopening a recording or first mounting the dial doesn't replay it.
       ceiling = ceilingTarget;
       pos = targetPos();
       vel = 0;

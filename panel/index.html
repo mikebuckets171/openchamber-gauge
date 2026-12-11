@@ -38,17 +38,43 @@
         --t: .2s;
         --e: cubic-bezier(.2,.7,.2,1);
         --counter-size: 1.1429rem;
+        --g-ref-avg: var(--oc-success-text, var(--oc-success));
+        --g-ref-peak: var(--oc-error-text, var(--oc-error));
         container-type: inline-size;
-        display: flex;
-        flex-direction: column;
-        padding: 8px 14px 14px;
+        padding: 10px 16px 16px;
         box-sizing: border-box;
         height: 100%;
         overflow-y: auto;
       }
-      .gauge-face, .rail-section { flex: none; }
+      .meter-layout, .chart-stack, .ledger-stack {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        align-items: start;
+        row-gap: 1.1429rem;
+      }
+      :is(.meter-layout, .chart-stack, .ledger-stack) > * { min-width: 0; }
+      .meter[data-surface="page"] {
+        padding-inline: max(16px, calc((100% - 1120px) / 2));
+      }
+      @container (min-width: 44rem) {
+        .meter[data-surface="page"] .meter-layout {
+          grid-template-columns: minmax(18rem, 1fr) minmax(0, 1.65fr);
+          grid-template-areas:
+            "face charts"
+            "ledger charts"
+            "foot foot";
+          grid-template-rows: min-content 1fr auto;
+          column-gap: 2rem;
+          row-gap: 1.5rem;
+        }
+        .meter[data-surface="page"] .instrument-face { grid-area: face; }
+        .meter[data-surface="page"] .chart-stack { grid-area: charts; }
+        .meter[data-surface="page"] .ledger-stack { grid-area: ledger; }
+        .meter[data-surface="page"] .foot { grid-area: foot; }
+        .meter[data-surface="page"] .live .chart-wrap { height: 164px; }
+        .meter[data-surface="page"] .steps .chart-wrap { height: 112px; }
+      }
       .current-model {
-        flex: none;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -57,8 +83,7 @@
       }
       .current-model:empty { display: none; }
       .gauge-face {
-        --speed-size: clamp(1.9rem, 6cqi, 2.5rem);
-        --speed-row: max(44px, 3rem);
+        --speed-size: 2.8571rem;
       }
       .rail-section > summary {
         display: flex;
@@ -67,7 +92,7 @@
         min-height: 2rem;
         list-style: none;
         font-size: .9286rem;
-        font-weight: 500;
+        font-weight: 600;
         color: var(--oc-muted);
         cursor: pointer;
         transition: color var(--t) ease, opacity var(--t) ease;
@@ -78,7 +103,7 @@
         flex: none;
         width: .375rem;
         height: .375rem;
-        margin-inline: 0 .25rem;
+        margin-inline: 0 .125rem;
         box-sizing: border-box;
         border: solid currentColor;
         border-width: 1.5px 1.5px 0 0;
@@ -101,37 +126,66 @@
         .rail-section[open]::details-content { height: auto; opacity: 1; }
         .meter[data-still] .rail-section::details-content { transition: none; }
       }
-      @media (pointer: coarse) {
-        .rail-section > summary, .chip, .sub-detail { min-height: 44px; }
+      @media (pointer: coarse), (any-pointer: coarse) {
+        .rail-section > summary, .chip, .sub-detail, .budget-form :is(button, input) { min-height: 44px; }
       }
-      [data-pointer="coarse"] :is(.rail-section > summary, .chip, .sub-detail) { min-height: 44px; }
+      :is([data-pointer="coarse"], [data-device="phone"]) :is(.rail-section > summary, .chip, .sub-detail, .budget-form button, .budget-form input) {
+        min-height: 44px;
+      }
       @media (prefers-reduced-motion: reduce) {
         *, *::before, *::after, .rail-section::details-content { transition: none !important; animation: none !important; }
       }
       .tps-sub, .last-line {
-        font-size: 11.5px;
+        font-size: .8214rem;
         color: var(--oc-muted);
         font-variant-numeric: tabular-nums;
         line-height: 1.45;
       }
-      .chart {
-        width: 100%;
-        height: auto;
-        display: block;
+      .plot-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .plot-notes { display: grid; gap: 3px; }
+      .tps-sub:empty { display: none; }
+      .plot-head .chip {
+        position: relative;
+        flex: none;
+        min-height: 26px;
+        padding-inline: .6rem;
+        border: 0;
+        font-size: .7857rem;
+      }
+      .plot-head .chip::before {
+        content: "";
+        position: absolute;
+        inset: 50% 0 auto;
+        height: 24px;
+        box-sizing: border-box;
+        border: 1px solid var(--oc-border);
+        border-radius: 6px;
+        transform: translateY(-50%);
+        pointer-events: none;
+      }
+      @media (any-pointer: coarse) {
+        .plot-head .chip { min-height: 44px; }
       }
       /* Both charts answer the pointer with a readout; the cursor says so. */
       [data-chart='live'],
       [data-chart='steps'] {
         cursor: crosshair;
+        touch-action: pan-y;
       }
       .chart-wrap {
         position: relative;
-        margin-top: 8px;
       }
       .live .chart-wrap {
-        height: clamp(112px, 32cqi, 184px);
+        height: 110px;
       }
       .chart-wrap .chart {
+        display: block;
         position: absolute;
         inset: 0;
         width: 100%;
@@ -142,25 +196,46 @@
       .chart[data-chart='live'] {
         overflow: visible;
       }
-      .chart text {
-        paint-order: stroke fill;
-        stroke: var(--oc-bg);
-        stroke-width: 2.5px;
-        stroke-linejoin: round;
-      }
       .axis {
-        display: flex;
-        justify-content: space-between;
-        font-size: 11px;
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        gap: 8px;
+        font-size: .7857rem;
         color: var(--oc-muted);
-        opacity: 0.85;
         font-variant-numeric: tabular-nums;
       }
+      .axis-peak { text-align: center; overflow-wrap: anywhere; }
+      .axis-from, .axis-to { white-space: nowrap; }
+      .live-refs, .step-refs {
+        display: flex;
+        flex-wrap: wrap;
+        column-gap: .8571rem;
+        row-gap: .2857rem;
+        font-size: .7857rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .live-refs {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        padding-top: .2857rem;
+      }
+      .ref { display: flex; align-items: center; gap: 5px; }
+      .ref::before {
+        content: "";
+        border-top: 1px dashed currentColor;
+        width: 12px;
+        flex: none;
+      }
+      .main-ref::before { border-top-style: dotted; }
+      .ref.average, .steps-avg { color: var(--g-ref-avg); }
+      .ref.peak, .steps-peak { color: var(--g-ref-peak); }
+      .step-refs span:empty { display: none; }
+      .thin-bar { transform-box: fill-box; transform-origin: center bottom; }
       .block {
         display: flex;
         flex-direction: column;
         gap: 8px;
-        padding: .375rem 0 .75rem;
+        padding: .5714rem 0 0;
         flex: none;
       }
       .block-head {
@@ -355,7 +430,7 @@
         border-radius: 2px;
       }
       .swatch.main {
-        background: var(--oc-primary);
+        background: var(--g-write);
       }
       .swatch.sub {
         background: var(--oc-info);
@@ -393,22 +468,12 @@
         color: var(--oc-muted);
         margin-left: 5px;
       }
-      .steps-avg {
-        color: var(--oc-success);
-      }
-      .steps-peak {
-        color: var(--oc-error);
-      }
-      .steps-avg:not(:empty)::before,
-      .steps-peak:not(:empty)::before {
-        content: "·";
-        margin: 0 6px;
-        color: var(--oc-muted);
-      }
       .steps-axis {
         display: flex;
+        flex-wrap: wrap;
+        gap: 4px 8px;
         justify-content: space-between;
-        font-size: 11px;
+        font-size: .7857rem;
         color: var(--oc-muted);
         font-variant-numeric: tabular-nums;
       }
@@ -520,18 +585,17 @@
         display: none;
       }
       .steps .chart-wrap {
-        height: clamp(98px, 24cqi, 140px);
-        margin-top: 0;
+        height: 84px;
       }
       .foot {
-        margin-top: .75rem;
+        border-top: 1px solid var(--g-tick);
+        padding-top: .625rem;
         display: flex;
         flex-wrap: wrap;
         justify-content: space-between;
         gap: 8px;
         font-size: 11.5px;
         color: var(--oc-muted);
-        opacity: 0.8;
       }
       .foot-text {
         flex: 1 1 auto;
@@ -552,7 +616,6 @@
         font: inherit;
         font-size: 10.5px;
         white-space: nowrap;
-        padding: 2px 8px;
         color: var(--oc-muted);
         background: none;
         border: 1px solid var(--oc-border);

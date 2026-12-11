@@ -4,20 +4,22 @@
    onto the shadow host so a :host selector can see it from in here. The canvas
    code reads the resolved values once per theme change, never per frame.
    Error and warning stay the host's --oc-error / --oc-warning. */
-:host {
+:root, :host {
   --g-write: #0a84c6;
   --g-read: #b86e00;
   --g-tool: #7a4fe0;
   --g-land: #1f9d5a;
+  --g-land-ink: #146942;
   --g-render: #c2397f;
   --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
   --g-peak: #1d1f22;
 }
-:host([data-oc-theme="dark"]) {
+:root[data-oc-theme="dark"], :host([data-oc-theme="dark"]) {
   --g-write: #62d0ff;
   --g-read: #ffb547;
   --g-tool: #b48cff;
   --g-land: #79e3a3;
+  --g-land-ink: var(--g-land);
   --g-render: #ff8fc7;
   --g-peak: #f2f2f3;
 }

@@ -12,7 +12,7 @@ import { easeToward } from './chart.js';
 import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
 import { sameModelId } from './models.ts';
-import { reducedMotion } from './readings.js';
+import { reducedMotion, replayEnd, turnInProgress } from './readings.js';
 import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
 import { compact, moneyValue, percent } from './summary.js';
 
@@ -32,12 +32,16 @@ const text = (node, value) => { if (node.textContent !== value) node.textContent
 // One frame per surface; the shadow keeps the rail's grid and chart rules out
 // of the original Work Status face. Host type, size and theme still inherit.
 export function mountFace(element, { onWindow, totals = false, expandedClock } = {}) {
+  if (expandedClock) element.dataset.dial = 'large';
   const shadow = element.attachShadow({ mode: 'open' });
   const root = el('div');
   root.id = 'root';
   root.innerHTML = `
     <button type="button" class="hero" aria-expanded="false" aria-controls="facts">
-      <canvas class="dial" aria-hidden="true"></canvas>
+      <span class="dial-face" aria-hidden="true">
+        <canvas class="dial"></canvas>
+        ${expandedClock ? '<span class="dial-scale"><span>0</span><span class="dial-limit"></span></span>' : ''}
+      </span>
       <span class="tx">
         <span class="nm"><span class="value">—</span><span class="unit" hidden></span></span>
         <span class="state"></span>
@@ -57,7 +61,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const hero = find('.hero'), digits = find('.value'), unit = find('.unit');
   const state = find('.state');
   const spark = find('.sparkrow'), receipt = find('.receipt'), foldBox = find('.fold');
-  const dial = mountDial(find('.dial'), root);
+  const dial = mountDial(find('.dial'), root, find('.dial-limit'));
   const clock = mountClock(spark, onWindow, root);
   const rows = find('.rows');
   const facts = new Map();
@@ -66,19 +70,19 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let current = null, message = '', activity = '', activityNode = null;
   let labelMotion = null, receiptMotion = null;
   let shown = null, target = null, stamp = 0, frame = null;
-  let priorBusy = false, priorEnd = null, frozenAvg = null;
+  let priorBusy = false, priorEnd = null;
   const canMove = () => !first && !document.hidden && !reducedMotion.matches;
 
   // The theme arrives on <html> as data-oc-theme; mirror it onto the host so
   // the shadow's :host selectors see it, and re-read the tokens when it flips.
-  function syncTheme() {
+  function syncTheme(force = false) {
     const mode = document.documentElement?.dataset?.ocTheme ?? '';
-    if ((element.dataset.ocTheme ?? '') === mode) return;
+    if (!force && (element.dataset.ocTheme ?? '') === mode) return;
     element.dataset.ocTheme = mode;
     dial.retheme();
     clock.retheme();
   }
-  new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['data-oc-theme'] });
+  new MutationObserver(() => syncTheme()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-oc-theme'] });
 
   function fold() {
     const mac = current?.gauge?.mac;
@@ -164,9 +168,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const totalMemory = item(memory.detail), swap = item(memory.detail), pressure = item(memory.detail);
   let treeKey = '';
 
-  function paintFacts(data) {
+  function paintFacts(data, replaying) {
     const gauge = data?.gauge, turn = gauge?.lastTurn, split = readSplit(turn?.split);
-    const busy = Boolean(data?.turn?.active || data?.status === 'streaming' || data?.status === 'tool');
+    const busy = turnInProgress(data);
     const ask = turn?.askMs >= 1000 ? turn.askMs : 0;
     const main = split ? biggestSlice(split) : null;
     const mostWasAsk = ask > 0 && (!main || ask > sliceMs(split, main));
@@ -178,7 +182,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     receiptBar.hidden = !split;
     segments.forEach((seg, i) => { seg.style.width = width(split ? sliceMs(split, SLICES[i]) / split.totalMs : 0); });
     // The turn landed: the arc flashes green and the receipt stamps itself in.
-    const landed = !busy && turn?.endedAt && turn.endedAt !== priorEnd && priorBusy;
+    const landed = !replaying && !busy && turn?.endedAt && turn.endedAt !== priorEnd && priorBusy;
     if (landed) dial.land();
     if (landed && canMove()) {
       receiptMotion?.cancel();
@@ -214,7 +218,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     average('speed', Number.isFinite(avg) ? `${rate(avg)} ${copy.unit} · ${turn.source === 'estimate' ? copy.estimated : copy.measured}` : dash);
     firstWord('firstWord', time(busy ? data.live?.ttftMs : turn?.ttftMs ?? data?.live?.ttftMs));
     const exact = gauge?.engineTps;
-    measured('engineSpeed', `${rate(exact)} ${copy.unit}`, !(exact > 0));
+    const stepRate = data?.live?.lastStep?.tps;
+    measured(exact > 0 ? 'engineSpeed' : 'lastStep', `${rate(exact > 0 ? exact : stepRate)} ${copy.unit}`, !(exact > 0 || stepRate > 0));
 
     const chat = gauge?.chatModel, loaded = gauge?.model, cost = data?.cost;
     text(model.label, copy.model);
@@ -261,6 +266,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const key = JSON.stringify(lines);
     if (key !== treeKey) { treeKey = key; tree.detail.replaceChildren(...lines.map(line => el('div', 'sub', line))); }
     fold();
+    return Boolean(landed);
   }
 
   function animateText(node, from, to) {
@@ -315,8 +321,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   function render(data, failure = '') {
     current = data;
     message = failure;
+    const replaying = Boolean(replayEnd(data?.recording, data?.generatedAt));
     const status = data?.status, local = data?.gauge, last = data?.live?.lastStep;
-    const writing = status === 'streaming', idle = status === 'idle';
+    const idle = status === 'idle';
     const waiting = status?.startsWith('waiting-');
     const prompt = !waiting && local?.prompt?.total > 0 ? local.prompt : null;
     const job = idle && !prompt ? local?.render : null;
@@ -326,30 +333,14 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const reading = prompt ? promptProgress(prompt) : null;
     const prior = local?.engineTps ?? last?.tps;
     const unavailable = streamNotice(data?.stream, copy);
-    // A landing freezes the digits: they switch at once to the landed turn's
-    // final average and stay muted there until the next turn starts, while only
-    // the needle and the ticks animate down (§3). Counting them down through
-    // the tail read as a slow reply. A dropped connection still wins: its dash
-    // replaces the frozen number.
-    const busy = Boolean(data?.turn?.active || status === 'streaming' || status === 'tool');
-    const landedTurn = data?.gauge?.lastTurn;
-    if (busy) frozenAvg = null;
-    else if (landedTurn?.endedAt && landedTurn.endedAt !== priorEnd && priorBusy
-      && Number.isFinite(landedTurn.tokensPerSecond)) frozenAvg = landedTurn.tokensPerSecond;
-    target = null;
-    if (!unavailable && Number.isFinite(data?.live?.tps)) target = writing ? Math.max(0, data.live.tps) : 0;
-    if (frozenAvg !== null && !unavailable) { target = shown = frozenAvg; }
-    if (!canMove() || shown === null || target === null || (prompt && target === 0)) shown = target;
-    text(digits, rate(shown));
-    text(unit, copy.unit);
-    unit.hidden = target === null;
-    digits.classList.toggle('stale', !writing || !(target > 0));
+    const averageRate = local?.lastTurn?.tokensPerSecond;
+    const showingAverage = !turnInProgress(data) && !prompt && !compacting && !unavailable && Number.isFinite(averageRate);
     let phase = status, words = '', share = null;
     if (!data) { phase = 'notice'; words = failure || copy.connecting; }
     else if (unavailable && !prompt && !job) { phase = 'connection'; words = unavailable; }
     else if (waiting) words = status === 'waiting-question' ? copy.waitingQuestion : copy.waitingPermission;
     else if (compacting) {
-      // "Compacting · 40s" from start to end. A prompt reading under way fills the bar.
+      // "Compacting · 40s" from start to end. A prompt reading under way fills the dial.
       phase = 'compaction';
       words = doingWords(doing, copy);
       share = reading ? reading.share : null;
@@ -370,6 +361,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       words = [step ? `${copy.render} ${step.value} / ${step.max}` : copy.render,
         job.state !== 'queued' && job.startedAt && time(data.generatedAt - job.startedAt),
         job.queued > 0 && `${job.queued} ${copy.queued}`].filter(Boolean).join(' · ');
+    } else if (idle && showingAverage) {
+      words = last && !Number.isFinite(prior) ? copy.tooShort : copy.lastReply;
+    } else if (status === 'streaming' && Number.isFinite(data?.live?.tps) && data.live.tps > 0) {
+      words = copy.write;
     } else if (Number.isFinite(prior)) {
       // The full rail graph already prints the measured step with its source.
       if (!expandedClock?.open) words = `${copy.lastStep} ${rate(prior)} ${copy.unit}`;
@@ -380,20 +375,30 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     present(phase, words);
     // The dial's state, from the same branch chain the words came from.
     const dialPhase = !data ? 'idle'
-      : phase === 'connection' ? 'dropped'
+      : unavailable ? 'dropped'
         : waiting ? 'waiting'
           : compacting ? (share !== null ? 'reading' : 'chase-read')
             : prompt ? 'reading'
               : phase === 'tool' ? 'tool'
                 : status === 'failed' ? 'failed'
                   : phase === 'render' ? 'render'
-                    : writing ? 'writing' : 'idle';
+                     : status === 'streaming' ? 'writing' : 'idle';
+    const writing = dialPhase === 'writing';
+    const liveRate = !unavailable && Number.isFinite(data?.live?.tps) ? Math.max(0, data.live.tps) : null;
+    target = showingAverage ? averageRate : writing || liveRate === null ? liveRate : 0;
+    // Live digits can ease; after a reply, show its settled average at once.
+    if (!writing || !canMove() || shown === null || target === null) shown = target;
+    text(digits, rate(shown));
+    text(unit, `${copy.unit}${showingAverage ? ` ${copy.avg}` : writing ? ` ${copy.now}` : ''}`);
+    unit.hidden = target === null;
+    digits.classList.toggle('stale', !writing || !(target > 0));
     dial.set({
       phase: dialPhase,
       share,
-      speed: writing && !unavailable && Number.isFinite(data?.live?.tps) ? Math.max(0, data.live.tps) : 0,
+      speed: writing ? liveRate : 0,
       peak: data?.rates?.peak,
-      lastSpeed: Number.isFinite(prior) ? prior : local?.lastTurn?.tokensPerSecond,
+      lastSpeed: showingAverage ? averageRate : prior,
+      still: first || replaying,
     });
     const history = data && (data.series?.v?.length || last || local?.lastTurn || writing);
     // Opening Output history in the rail enlarges the clock there; the strip
@@ -402,13 +407,14 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     spark.hidden = !showTrace;
     spark.disabled = !showTrace;
     clock.update(data, copy, dialPhase);
-    paintFacts(data);
+    const landed = paintFacts(data, replaying);
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
     // Keep the loop alive for the trace's own cadence only while it slides; a
     // frozen frame is drawn once by update() and needs no frames after it.
     scrollUntil = data?.series?.v?.length && clock.animating()
       ? performance.now() + 1500 : 0;
     kick();
+    return landed;
   }
   // The loop runs only while something moves: digits, the dial's springs, a
   // chase, a flash, the ceiling, or the streaming clock's cadence.
@@ -427,7 +433,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     root.setAttribute('data-still', '');
     for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
     labelMotion = receiptMotion = null;
-    openKey = activityNode = priorEnd = target = shown = frozenAvg = null;
+    openKey = activityNode = priorEnd = target = shown = null;
     activity = '';
     unfolded = priorBusy = false;
     receipt.hidden = true;
@@ -444,7 +450,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     hero.title = copy.facts;
     rows.setAttribute('aria-label', copy.facts);
     usage?.setAttribute('aria-label', copy.sessionTotals);
-    syncTheme();
+    syncTheme(true);
     render(current, message);
   }
   reducedMotion.addEventListener('change', () => {

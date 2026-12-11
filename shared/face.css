@@ -46,7 +46,8 @@
   outline-offset: -1px;
   border-radius: .25rem;
 }
-.hero .dial { display: block; width: 92px; height: 54px; flex: none; transition: opacity .2s ease; }
+.dial-face { display: block; flex: none; min-width: 0; }
+.hero .dial { display: block; width: 92px; height: 54px; transition: opacity .2s ease; }
 /* Connection dropped: the whole face steps back to 40%. */
 .hero .dial.dim { opacity: .4; }
 .tx { flex: 1; min-width: 0; }
@@ -80,6 +81,30 @@
   transition: transform .4s cubic-bezier(.2, .8, .2, 1), color var(--t) ease;
 }
 .hero[aria-expanded="true"] .chev { transform: rotate(90deg); }
+:host([data-dial="large"]) .hero {
+  flex-direction: column;
+  gap: 0;
+  padding: .25rem 1rem .625rem;
+  text-align: center;
+}
+:host([data-dial="large"]) .dial-face { width: min(100%, 270px); }
+:host([data-dial="large"]) .dial { width: 100%; height: auto; aspect-ratio: 270 / 150; }
+.dial-scale {
+  display: flex;
+  justify-content: space-between;
+  padding-inline: .625rem;
+  margin: -.18rem 0 .125rem;
+  color: var(--oc-muted);
+  font-size: .7143rem;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.dial-scale:not([data-active="true"]) { visibility: hidden; }
+:host([data-dial="large"]) .tx { width: 100%; }
+:host([data-dial="large"]) .nm { justify-content: center; }
+:host([data-dial="large"]) .state { min-height: 1lh; margin-top: .2857rem; }
+:host([data-dial="large"]) .chev { position: absolute; inset-inline-end: 0; bottom: .9rem; }
+:host([data-dial="large"]) .receipt { text-align: center; }
 @media (hover: hover) {
   .hero:hover .chev, .line:hover .k, .sparkrow:hover .win { color: var(--oc-fg, inherit); }
 }
