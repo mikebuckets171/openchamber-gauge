@@ -23,11 +23,13 @@ Checks before release: type-check, `bun test service` (88 tests), `npm test`
 
 ## Next
 
-Setup 2026-12-08: `AGENTS.md` added. `.openchamber/project.json` adds actions **Build**, **Type-check** and **Tests** and a `bun install` worktree setup. `bun run test` ends with 1 failure, in the live-line scenario `and a turn that may have ended unseen is not held open` — it was already failing before this setup pass and is untouched by it.
+The `design/instrument` branch has the new strip and rail, SDK 2.9.1, the
+phone rail opt-in and a full-screen page. Preview and proof use the bundled
+guest pages with sample readings. Build, type-check, package validation and the
+full test suite passed. Chromium and WebKit checked 320–1120 px viewports.
 
-- Check **Status → Gauge** on the physical iPhone during a tool run: the top
-  line should read `Running <tool> · <n>s` and count up each second. During a
-  compaction it should read `Compacting · <n>s` until the compaction ends.
-  Phone display is not checked on the device yet.
-- Check the same two lines on the Mac in OpenChamber 2.9.0 during a real reply.
+- Qualify the branch in OpenChamber. On the physical iPhone, check Status
+  during a tool run and a compaction, the Gauge tab in the workspace drawer,
+  and Gauge from the sessions list’s **More** menu. Browser checks do not
+  settle how the phone renders the extension.
 - The listing email remains on hold.

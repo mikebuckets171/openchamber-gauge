@@ -9,11 +9,11 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
 
 ## What it shows
 
-- **Work Status** shows the current output speed, the thin clock and eight
+- **Work Status** shows the dial, the thin clock and eight
   counters: fresh input, output, reasoning, total generated, cached input,
-  cache hit rate, time to first token and total consumed. The speed returns
-  to **0 tok/s** when output stops; **Last step** keeps the finished speed
-  separate. If the live connection drops, the speed becomes a dash.
+  cache hit rate, time to first token and total consumed. During writing the
+  dial reads **tok/s now**. When the reply finishes it shows the average and
+  stamps a receipt with time and tokens. A dropped connection shows a dash.
 - **Tap the speed** to unfold Gauge's **Took**, **Model** and **Memory** rows.
   Took has the reply's time breakdown and the matching step's engine speed.
   Model has billing and cache details. A Mac pressure warning can show its row
@@ -23,21 +23,23 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
   start of a compaction to its end. Nothing else is added to the line.
 - **The clock** cycles through **30s → 5m → 1h**. Writing uses Token Meter's
   live output samples, including subagents. While a prompt is being read,
-  the percentage and progress bar show what the engine is doing, counted over
-  the uncached part only: the bar starts at 0 and the time left is for that
-  work. On the
-  output curve, grey marks show *when* it happened; prompt tokens never
-  raise the curve. ComfyUI progress uses the same space when the chat is idle.
-- **The rail** opens with the full **Output history** graph, **Session details**
-  counters and **Step history** bars. Scroll over a chart to zoom, or select
-  a subagent to filter its steps. Collapse any section you don't need; folding
-  Output history brings back the thin clock. Open **Cost** for the separate
-  billed and list-price amounts. An older recording reopens on its own
-  **ended** axis.
+  the amber dial arc and percentage count only uncached work. Amber marks
+  under the trace show when it happened; prompt tokens never raise the
+  curve. The violet chase shows a running tool, and the pink arc shows
+  ComfyUI progress when the chat is idle.
+- **The rail** opens with the large dial, **Output history**, **Step history**
+  meters and **Session details**. Use the range buttons or scroll over a chart
+  to zoom. Tap a step for its reading, drag through zoomed history, or select
+  a subagent to filter its steps. Folding Output history brings back the thin
+  clock. **Cost** separates billed and list prices. An older recording opens
+  on its own **ended** axis.
+- **On the phone**, Gauge is also a tab in the workspace drawer. Open the
+  full-screen **Gauge** page from **Extension pages** on desktop or the
+  sessions list’s **More** menu on the phone. It shows the same readings and
+  opens Cost by default.
 
-The Work Status strip uses the host's type, surface and colours. The speed
-and graph stay in place as the caption changes; the dot stays steady. A change
-of activity eases once. Reduce Motion shows measured snapshots directly.
+Reduce Motion shows the same readings without the needle spring, the chase,
+the landing sweep or the step and counter animations.
 
 ## What it needs
 
@@ -183,9 +185,8 @@ an earlier Gauge again keeps its numbers — 1.0 reads the file the earlier one
 wrote and moves them where 1.0 keeps them. The built JavaScript files are in the
 repository, so a Git install needs no dependency install and no build.
 
-Then turn **Gauge** on under **Work Status → Choose sections**. Select
-**Gauge** in the rail to open the full meter. Existing installs receive 2.0
-through the same repository.
+Then turn **Gauge** on under **Work Status → Choose sections**, or select
+**Gauge** in the rail to open the full meter.
 
 ## Verify
 
@@ -193,19 +194,20 @@ Build first with `bun run build`, then run the tests. Rebuilding while the
 smoke suite is running makes its service exit through the normal update watcher.
 
 ```
-npm test          # built service, both pages (headless Chrome), pricing, recordings and plugin
+bun run test      # built service, pages (headless Chrome), pricing, recordings and plugin
 bun test service  # the parsers behind the readings, and the receipt's arithmetic
 ```
 
-`npm run sync-prices` renews the list prices from models.dev before a release (MIT
+`bun run sync-prices` renews the list prices from models.dev before a release (MIT
 License; the snapshot ships in `shared/meter-book.js`, and nothing is fetched at
 runtime).
 
-`npm run preview` serves both built pages at `http://127.0.0.1:4176` with a
+`bun run preview` serves the built pages at `http://127.0.0.1:4176` with a
 sample session. Choose **Play reply** to go from prompt reading through writing
 and a tool pause to completion, or pick a single state. The pages stay mounted
-and use the phone's `srcdoc` bridge. The preview does not install Gauge or
-connect to your chats.
+and use the phone's `srcdoc` bridge. Use **Full-screen preview** and **Light
+preview** for the other layouts. The preview does not install Gauge or connect
+to your chats.
 
 `node scripts/against-engine-log.mjs` checks the numbers against the engine
 itself: every reply Gauge closed on a local engine's own figure is looked up in

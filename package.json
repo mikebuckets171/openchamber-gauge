@@ -34,8 +34,10 @@
         "id": "gauge",
         "name": "Gauge",
         "icon": "icon.svg",
-        "entry": "panel/index.html"
+        "entry": "panel/index.html",
+        "mobile": true
       },
+      "page": true,
       "statusSection": {
         "entry": "status/index.html",
         "title": "Gauge",
