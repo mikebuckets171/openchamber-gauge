@@ -97,6 +97,10 @@ export function mountClock(button, onWindow, root) {
       x: (point.t - from) * width / span,
       y: HEIGHT - BOTTOM - Math.min(1, Math.max(0, point.v)) * (HEIGHT - TOP - BOTTOM),
     }));
+    // A recording that began after the window did rests on the floor until its
+    // first sample: carry that measured zero back to the left edge, so a short
+    // reply doesn't leave half the strip blank.
+    if (visible[0].v === 0 && xy[0].x > .5) xy.unshift({ x: 0, y: HEIGHT - BOTTOM });
     // A stopped recording ends on the floor even while its earlier points ease.
     if (visible.at(-1).v === 0) xy.at(-1).y = HEIGHT - BOTTOM;
     const colour = shade();

@@ -6,3 +6,6 @@ node_modules/
 # OpenChamber's own working files (screenshots from its browser panel).
 .openchamber/*
 !.openchamber/project.json
+
+# Proof artifacts: screenshots, frame logs and screencast clips.
+work/

@@ -1,12 +1,17 @@
 # Gauge
 
-Release: **3.1.0 — Instrument**, built on Token Meter v2.1.1, with
+Release: **3.1.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
 and time marks; the output graph, replay and step history remain Token Meter's.
 Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
 Billed and list prices are separate; the offline book covers 967 models.
+
+The dial rests with its needle at zero and the arc dark; the last reply's speed
+stays as a marker tick on the rim. The needle is a real spring (about 13%
+overshoot, settled in about half a second, fixed 1/240 s substeps), so a landing
+dips past zero and the power-on sweep overshoots the top before it settles.
 
 The live speed is the engine's own counter while a local reply streams
 (Splash `/metrics` decode batches, llama.cpp `/slots` `n_decoded`), read only
