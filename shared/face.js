@@ -384,8 +384,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     else if (compacting) {
       // "Compacting · 40s" from start to end. A prompt reading under way fills the dial.
       phase = 'compaction';
-      words = doingWords(doing, copy);
       share = reading ? reading.share : null;
+      // With no share the big number counts the seconds, so the words don't.
+      words = doingWords(share === null ? { ...doing, ms: null } : doing, copy);
     } else if (prompt) {
       phase = prompt.kind;
       share = reading.share;
@@ -400,7 +401,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       if (readingNow.newTokens > 0) words += ` · ${compact(readingNow.newTokens)} ${copy.newTokens}`;
     } else if (doing?.kind === 'tool') {
       phase = 'tool';
-      words = doingWords(doing, copy);
+      // The big number is the tool's running time; the words name the tool.
+      words = doingWords({ ...doing, ms: null }, copy);
     } else if (status === 'tool') words = copy.toolRunning;
     else if (status === 'failed') words = copy.failed;
     else if (job) {
@@ -455,7 +457,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
     // A phase with no rate of its own counts its own seconds: a tool running, a
     // compaction, or a prompt read by an engine that reports no progress.
-    const elapsed = phase === 'compaction' || dialPhase === 'tool' ? doing?.ms
+    const elapsed = (phase === 'compaction' && share === null) || dialPhase === 'tool' ? doing?.ms
       : dialPhase === 'reading' && share === null && readingNow ? now - readingNow.since : null;
     if (Number.isFinite(elapsed)) {
       figure = String(Math.max(0, Math.floor(elapsed / 1000)));

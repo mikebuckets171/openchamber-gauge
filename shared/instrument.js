@@ -4,7 +4,9 @@ import { createSpring, springSettled, springSnap, springStep } from './spring.js
 
 // Lengths marked × are fractions of the radius. `quarters` get the longer tick.
 const STRIP = {
-  width: 92, height: 54, cx: 46, cy: 48, radius: 40.5, ticks: 25, stroke: 2,
+  // The arc's leftmost ink sits at x=0, on the counters' own left edge; the
+  // canvas keeps its width, so the dial reads as part of the text column.
+  width: 92, height: 54, cx: 41.5, cy: 48, radius: 40.5, ticks: 25, stroke: 2,
   inner: .77, quarter: .68, needle: .71, tail: .15, base: 4, hub: 4.8, orbit: 0,
 };
 const RAIL = {
@@ -254,8 +256,11 @@ export function mountDial(canvas, root, scaleLabel) {
   function bloom(from, to, colour, strength) {
     const band = R * (1 - G.inner);
     // Square ends: round ones leave a bright blob at each end of a wide arc.
+    // The strip has no room for the rail's wide glow: its arc ends on the
+    // canvas edge, so the glow stops there too instead of being cut off.
+    const wide = G.orbit ? 10 : 2;
     ctx.lineCap = 'butt';
-    arc(R - band / 2, from, to, colour, .07 * strength, band + 10);
+    arc(R - band / 2, from, to, colour, .07 * strength, band + wide);
     arc(R - band / 2, from, to, colour, .11 * strength, band + 2);
     ctx.lineCap = 'round';
   }

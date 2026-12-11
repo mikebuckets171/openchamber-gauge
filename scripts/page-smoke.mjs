@@ -241,7 +241,9 @@ try {
       assert.ok(Math.abs(d.lit - d.pos) < 1 / 24, `lit ${d.lit} vs needle ${d.pos}`);
     }
     await pick('Run tool');
-    await status.getByText('Running shell · 12s', { exact: true }).waitFor();
+    // The big number counts the tool's seconds, so the words only name it.
+    await status.getByText('Running shell', { exact: true }).waitFor();
+    await status.locator('.value').filter({ hasText: /^12$/ }).waitFor();
     await rail.locator('.status-label').filter({ hasText: 'Running shell' }).waitFor();
     // D6: a tool recolours only its own stretch; the writing before it stays blue.
     const segStops = await railFrame.evaluate(() =>
@@ -293,7 +295,7 @@ try {
         const d = dial.__gaugeDial();
         const rail = dial.width > 200;
         const dpr = dial.width / (rail ? 270 : 92);
-        const R = rail ? 117 : 42, CX = rail ? 135 : 46, CY = rail ? 138 : 48;
+        const R = rail ? 117 : 40.5, CX = rail ? 135 : 41.5, CY = rail ? 138 : 48;
         const r = rail ? R + 9 : (R * .77 + R) / 2;
         const angle = Math.PI * (1 + d.markAt);
         const x = Math.round((CX + Math.cos(angle) * r) * dpr);
@@ -319,9 +321,12 @@ try {
     // first sample: the line still reaches the left edge.
     await page.route('**/sample?**', async route => {
       const reply = await route.fetch(), state = await reply.json();
-      const tail = state.series.slice(-60);
-      for (const point of tail.slice(0, 8)) point.v = 0;
-      state.series = tail;
+      // The feed's series is columnar: offsets `d` from `t0`, values `v`.
+      const series = state.series, keep = 60;
+      if (series.d) series.d = series.d.slice(-keep);
+      else series.t0 += (series.v.length - keep) * series.step;
+      series.v = series.v.slice(-keep);
+      for (let i = 0; i < 8; i++) series.v[i] = 0;
       await route.fulfill({ json: state });
     });
     await statusFrame.waitForFunction(() => {

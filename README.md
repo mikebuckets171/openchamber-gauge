@@ -1,68 +1,103 @@
-# Gauge
+<p align="center">
+  <img src="docs/gauge-hero.webp" width="720" alt="Gauge in OpenChamber: the dial reads a prompt in amber, then writes at 48 tok/s in blue, runs a tool in violet, and lands with a receipt">
+</p>
 
-Gauge shows how fast an OpenChamber chat is writing, where the reply spent its
-time, and what the tokens cost. It uses the output meter and step history from
-[Token Meter](https://github.com/omkardamame/openchamber-token-meter).
+<h1 align="center">Gauge</h1>
 
-Gauge reads; it never sends inference, starts a render or changes a setting.
+<p align="center"><b>A precision instrument for watching a chat think.</b><br>
+How fast the model is writing, where the reply spent its time, and what it cost —<br>
+read from the engine itself, never guessed.</p>
 
-## What it shows
+<p align="center">
+  <a href="#install">Install</a> · <a href="#what-you-see">What you see</a> · <a href="#how-it-measures">How it measures</a> · <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-- **Work Status** shows the dial, the thin clock and eight
-  counters: fresh input, output, reasoning, total generated, cached input,
-  cache hit rate, time to first token and total consumed. During writing the
-  dial reads **tok/s now**. When the reply finishes it shows the average and
-  stamps a receipt with time and tokens. A dropped connection shows a dash.
-- **Tap the speed** to unfold Gauge's **Took**, **Model** and **Memory** rows.
-  Took has the reply's time breakdown and the matching step's engine speed.
-  Model has billing and cache details. A Mac pressure warning can show its row
-  while the other facts stay folded.
-- **The top line** names what the chat is doing now with its elapsed time:
-  **Running shell · 12s** while a tool runs, **Compacting · 40s** from the
-  start of a compaction to its end. Nothing else is added to the line.
-- **The clock** cycles through **30s → 5m → 1h**. Writing uses Token Meter's
-  live output samples, including subagents. While a prompt is being read,
-  the amber dial arc and percentage count only uncached work. Amber marks
-  under the trace show when it happened; prompt tokens never raise the
-  curve. The violet chase shows a running tool, and the pink arc shows
-  ComfyUI progress when the chat is idle.
-- **The rail** opens with the large dial, **Output history**, **Step history**
-  meters and **Session details**. Use the range buttons or scroll over a chart
-  to zoom. Tap a step for its reading, drag through zoomed history, or select
-  a subagent to filter its steps. Folding Output history brings back the thin
-  clock. **Cost** separates billed and list prices. An older recording opens
-  on its own **ended** axis.
-- **On the phone**, Gauge is also a tab in the workspace drawer. Open the
-  full-screen **Gauge** page from **Extension pages** on desktop or the
-  sessions list’s **More** menu on the phone. It shows the same readings and
-  opens Cost by default.
+---
 
-Reduce Motion shows the same readings without the power-on sweep, the needle
-spring, the chase, the landing crest or the step and counter animations.
+Gauge is an OpenChamber extension: a dial in
+**Work Status**, a full meter in the rail, and a small local service that reads
+your local engine (oMLX, Splash, llama.cpp, llama-swap) and OpenCode's own step
+events. It only reads. It never sends inference, starts a render or changes a
+setting.
 
-## What it needs
+## What you see
 
-- OpenChamber 2.7.0 or newer, with Gauge approved in **Settings → Extensions**:
-  the approval is what lets Gauge's service read this app's sessions, and it is
-  what hands the service the address to read them from
-- OpenCode 2.0.25 or newer for the prompt reading; other versions keep the rest
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/state-reading.png" alt="Reading the prompt"><br>
+<b>Reading.</b> From the moment you send until the first word. An amber light
+sweeps the arc while the clock counts; when the engine reports progress, the arc
+fills to a real percentage. Gauge never invents one.</td>
+<td width="50%" valign="top"><img src="docs/state-writing.png" alt="Writing"><br>
+<b>Writing.</b> The needle is the engine's own tokens per second, live. Digits
+roll like an odometer, and the trace underneath keeps an hour of history.</td>
+</tr>
+<tr>
+<td valign="top"><img src="docs/state-tool.png" alt="Running a tool"><br>
+<b>Running a tool.</b> A violet comet circles the arc and the number becomes the
+tool's running time. The trace keeps the colour of what really happened at each
+moment.</td>
+<td valign="top"><img src="docs/state-landed.png" alt="Reply landed"><br>
+<b>Landed.</b> A green crest, then the needle parks at zero. A tick on the rim
+keeps the last reply's speed, and a receipt says how long it took and how many
+tokens it wrote.</td>
+</tr>
+</table>
+
+**Glance first, tap for the rest.** At rest Gauge is one line. Tap it to open
+**Took** (the reply's time cut into reading, waiting, writing and tools),
+**Model** (billing and cache) and **Memory** (Mac pressure, which shows its own
+row when it turns amber or red).
+
+**The rail** has the large dial, **Output history**, **Step history** and
+**Session details**. Zoom a chart with its range buttons or by scrolling, tap a
+step for its reading, and pick a subagent to filter its steps. **Cost** separates
+what you were billed from list price.
+
+**On the phone**, Gauge is a tab in the workspace drawer and a full-screen page
+under the sessions list's **More** menu.
+
+**Reduce Motion** keeps every reading as a finished still: no sweep, spring,
+comet or rolling digits.
+
+## Install
+
+Open **Settings → Extensions**, paste this repository's URL into **Folder, ZIP,
+or URL**, and choose **Add**:
+
+```
+https://github.com/mikebuckets171/openchamber-gauge
+```
+
+Approve Gauge when it asks: that approval is what lets the service read your
+sessions, and what makes OpenChamber hand it the address to read them from. The
+extension also asks once to add its plugin to OpenChamber's OpenCode, which is
+how the prompt reading works; without it, everything else still shows. Approving
+an earlier Gauge again keeps its numbers — 1.0 reads the file the earlier one
+wrote and moves them where 1.0 keeps them. The built JavaScript files are in the
+repository, so a Git install needs no dependency install and no build.
+
+Then turn **Gauge** on under **Work Status → Choose sections**, or select
+**Gauge** in the rail to open the full meter.
+
+### What it needs
+
+- OpenChamber 2.7.0 or newer, with Gauge approved in **Settings → Extensions**
 - Node.js 22 or newer
-- a local llama.cpp engine for the prompt reading: llama.cpp's own server,
-  llama-swap in front of one, Splash in front of either, or oMLX in front of
-  Splash
-- macOS for the memory row; ComfyUI (any of 127.0.0.1:18188, :8188 or :8000) for
-  the render row
+- OpenCode 2.0.25 or newer and a local engine (oMLX, Splash, llama.cpp's server
+  or llama-swap) for prompt progress and engine speed; cloud models get
+  everything else
+- macOS for the memory row; ComfyUI on 127.0.0.1 (:18188, :8188 or :8000) for the
+  render row
 
 ## How it measures
 
-**Live speed** is the local engine's own counter while a reply streams: Splash's
-decode batches in `/metrics`, llama.cpp's `n_decoded` per slot in `/slots`, or
-oMLX's pool totals in `/api/status`.
-The helper reads it only while exactly one request is decoding, so the number
-belongs to this reply; when the engine cannot be read, or another request shares
-it, Gauge falls back to Token Meter's estimate from streamed output over the
-last three seconds, calibrated against completed steps. It includes generating
-subagents. Each finished step has its reported token count.
+**Live speed** is the local engine's own counter while a reply streams: oMLX's
+per-request rows (matched to this reply by its `X-oMLX-Request-ID`, so a second
+chat on the same engine never mixes in), Splash's decode batches in `/metrics`,
+or llama.cpp's `n_decoded` per slot in `/slots`. When the engine cannot be read,
+Gauge falls back to Token Meter's estimate from streamed output over the last
+three seconds, calibrated against completed steps, and marks it as estimated.
 
 **A step's speed** (the last step, and the rail's step bars) has one rule
 (`service/src/speed.js`). A local engine (Splash, llama-swap, llama-server or
@@ -138,7 +173,8 @@ installed memory less the free, speculative and file-backed pages
 compressed figures are shown beside it in its footer; their sum is about 1.4 GiB
 under its Memory Used on this Mac, so it is not the figure.
 
-## Connection and local data
+<details>
+<summary><b>Connection and local data</b></summary>
 
 OpenChamber hands the service what it needs to read: the address of its own
 OpenCode, and a token that names this extension. One authenticated event stream
@@ -169,25 +205,7 @@ The memory reading is two system commands the manifest names up front
 (`/usr/bin/vm_stat` and `/usr/sbin/sysctl`), on macOS only. The service runs with
 your user account's access; it is not sandboxed.
 
-## Install
-
-Open **Settings → Extensions**, paste this repository's URL into **Folder, ZIP,
-or URL**, and choose **Add**:
-
-```
-https://github.com/mikebuckets171/openchamber-gauge
-```
-
-Approve Gauge when it asks: that approval is what lets the service read your
-sessions, and what makes OpenChamber hand it the address to read them from. The
-extension also asks once to add its plugin to OpenChamber's OpenCode, which is
-how the prompt reading works; without it, everything else still shows. Approving
-an earlier Gauge again keeps its numbers — 1.0 reads the file the earlier one
-wrote and moves them where 1.0 keeps them. The built JavaScript files are in the
-repository, so a Git install needs no dependency install and no build.
-
-Then turn **Gauge** on under **Work Status → Choose sections**, or select
-**Gauge** in the rail to open the full meter.
+</details>
 
 ## Verify
 
