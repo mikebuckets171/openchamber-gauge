@@ -1,12 +1,13 @@
 import { HostRequestError, connectHost } from '@openchamber/sdk';
 import { applyHostReady, mountBanner, mountButton, mountEmpty, mountTextField } from '@openchamber/sdk/ui';
 import { compact, duration, moneyValue, percent, seconds } from '../../shared/summary.js';
-import { createCurveMotion, rateCeiling, rateTickLabel, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
+import { createCurveMotion, linearTicks, rateCeiling, rateTickLabel, rateTicks, seriesPoints, smoothPath, symlogShare } from '../../shared/chart.js';
 import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
 import { EASE_OUT, rise } from '../../shared/motion.js';
 import { mountFace } from '../../shared/face.js';
-import { streamNotice } from '../../shared/face-copy.js';
+import { streamNotice, FACE_COPY } from '../../shared/face-copy.js';
+import { doingWords } from '../../shared/live-line.js';
 import { drawPromptBands, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
 import instrument from '../../shared/instrument.css' with { type: 'text' };
 
@@ -103,13 +104,16 @@ function projectedNow(data) {
 }
 
 const STATUS = {
-  streaming: 'generating',
+  streaming: 'writing',
   idle: 'idle',
   tool: 'running a tool',
   'waiting-permission': 'waiting for permission',
   'waiting-question': 'waiting for answer',
   failed: 'last turn failed',
 };
+
+/** Characters are not tokens: the subline says the same unit as the headline. */
+const tokensOf = chars => Math.round((Number(chars) || 0) / 4);
 
 function build() {
   notice = el('div', 'notice');
@@ -787,12 +791,15 @@ function ensureLive(svg, width, height, pad) {
     `<stop offset="0%" stop-color="var(--g-write)" stop-opacity="0.30" />` +
     `<stop offset="100%" stop-color="var(--g-write)" stop-opacity="0" />` +
     `</linearGradient>` +
+    // The line keeps the colour of what happened then: writing blue, a prompt
+    // read amber, a tool violet. Hard stops, so no stretch blends into another.
+    `<linearGradient id="tm-live-seg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${width}" y2="0"></linearGradient>` +
     `</defs>` +
     `<g data-n="scale"></g>` +
     timeLines +
     `<line data-n="baseline" x1="${CHART_LEFT}" x2="${width}" y1="${height - pad}" y2="${height - pad}" stroke="var(--g-write)" stroke-width="1.6" opacity="0.45" />` +
     `<path data-n="fill" fill="url(#tm-live-fill)" data-role="live-fill" />` +
-    `<path data-n="line" fill="none" stroke="var(--g-write)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" data-role="live-line" />` +
+    `<path data-n="line" fill="none" stroke="url(#tm-live-seg)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" data-role="live-line" />` +
     `<path data-n="prefill" fill="none" stroke="var(--g-read)" stroke-width="2" stroke-linecap="round" opacity="0.7"><title>Reading prompt</title></path>` +
     // A glow under the head while a reply is being written.
     `<circle data-n="halo" r="7" fill="var(--g-write)" opacity="0.22" />` +
@@ -806,6 +813,7 @@ function ensureLive(svg, width, height, pad) {
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
   const nodes = {};
   for (const node of svg.querySelectorAll('[data-n]')) nodes[node.getAttribute('data-n')] = node;
+  nodes.seg = svg.querySelector('#tm-live-seg');
   liveSkeleton = nodes;
   return nodes;
 }
@@ -847,10 +855,7 @@ function placeRefs(items) {
 
 /** Paint the scale in its own gutter. References still sit at measured values. */
 function scaleGrid(maximum, width, height, pad) {
-  const ticks = maximum > 100 ? rateTicks(maximum, height - 2 * pad)
-    : [0, .25, .5, .75, 1].map(share => ({
-      share, label: rateTickLabel(Number((maximum * share).toPrecision(2))),
-    }));
+  const ticks = maximum > 100 ? rateTicks(maximum, height - 2 * pad) : linearTicks(maximum);
   return ticks.map((tick) => {
     const y = height - pad - tick.share * (height - 2 * pad);
     return `<line x1="${CHART_LEFT}" x2="${width}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--g-tick)" stroke-dasharray="2 4" />` +
@@ -874,7 +879,7 @@ function turnPeakOf(data) {
 function peakReadout(label, rate, at, now, step) {
   const age = Number.isFinite(at) ? duration(now - at) : '';
   const detail = step ? ` · ${compact(step.tokens)} tok in ${seconds(step.ms)}${step.sub ? ' · subagent' : ''}` : '';
-  return `${label} ${Math.round(rate)} t/s${detail}${age ? ` · ${age} ago` : ''}`;
+  return `${label} ${Math.round(rate)} tok/s${detail}${age ? ` · ${age} ago` : ''}`;
 }
 
 /** A button that says what it did for a moment, then goes back to its name. */
@@ -902,7 +907,7 @@ function statsMarkdown(data) {
     `| Think | ${compact(t.reasoning)} |`,
     `| Total out | ${compact((t.output ?? 0) + (t.reasoning ?? 0))} |`,
     `| Cache | ${compact(t.cacheRead)} |`,
-    `| Cache hit | ${percent(t.cacheHitRate ?? 0, 2)} |`,
+    `| Cache hit | ${percent(t.cacheHitRate ?? 0, 0)} |`,
     `| TTFT | ${seconds(data.live?.ttftMs ?? 0) || '—'} |`,
     `| Consumed | ${compact(t.consumed ?? 0)} |`,
   ];
@@ -1010,6 +1015,36 @@ function drawLive(data) {
   const baseline = height - pad;
   drawPromptBands(nodes.prefill, data.gauge?.bands, from, now, CHART_LEFT, width, baseline);
 
+  // Each stretch keeps the colour of what happened then; only the head takes
+  // the colour of the phase running now.
+  const cuts = [];
+  for (const [start, stop] of data.gauge?.bands ?? []) {
+    const a = Math.max(from, start), b = Math.min(now, stop);
+    if (b > a) cuts.push([xOf({ t: a }), 'read'], [xOf({ t: b }), 'write']);
+  }
+  const doing = data.doing;
+  if (doing?.kind === 'tool' || doing?.kind === 'compaction') {
+    const a = Math.max(from, now - doing.ms);
+    if (now > a) cuts.push([xOf({ t: a }), doing.kind === 'tool' ? 'tool' : 'read'], [xOf({ t: now }), 'write']);
+  }
+  cuts.sort((p, q) => p[0] - q[0]);
+  let colour = 'write', stops = '<stop offset="0%" stop-color="var(--g-write)" />';
+  for (const [x, kind] of cuts) {
+    if (kind === colour) continue;
+    const pct = Math.max(0, Math.min(100, (x / width) * 100)).toFixed(2);
+    stops += `<stop offset="${pct}%" stop-color="var(--g-${colour})" /><stop offset="${pct}%" stop-color="var(--g-${kind})" />`;
+    colour = kind;
+  }
+  if (nodes.seg.dataset.stops !== stops) {
+    nodes.seg.dataset.stops = stops;
+    nodes.seg.innerHTML = stops;
+  }
+  const head = doing?.kind === 'tool' || data.status === 'tool' ? 'tool'
+    : data.gauge?.prompt || data.gauge?.reading ? 'read'
+      : data.gauge?.render && data.status === 'idle' ? 'render' : 'write';
+  nodes.dot.style.fill = `var(--g-${head})`;
+  nodes.halo.style.fill = `var(--g-${head})`;
+
   // Rebuild the small tick group only when its values or scale change, not on
   // every animation frame. Empty plots retain their quiet baseline.
   const gridKey = ceilingPeak > 0 ? `${max}|${width}|${height}` : '';
@@ -1026,7 +1061,7 @@ function drawLive(data) {
       line: nodes['main-avg'],
       label: ui.refLabels['main-avg'],
       y: mainAvg > 0 ? lineY(mainAvg) : null,
-      text: `Main avg ${Math.round(mainAvg)} t/s`,
+      text: `Main avg ${Math.round(mainAvg)} tok/s`,
     },
     {
       line: nodes['main-peak'],
@@ -1034,19 +1069,19 @@ function drawLive(data) {
       // A turn-scale chart can sit below the session's best main step; drawing
       // the line above the plot would put a number at a height it never reached.
       y: mainPeakY,
-      text: `Main peak ${Math.round(mainPeak)} t/s`,
+      text: `Main peak ${Math.round(mainPeak)} tok/s`,
     },
     {
       line: nodes.avg,
       label: ui.refLabels.avg,
       y: totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null,
-      text: `Total avg ${Math.round(totalAvg)} t/s`,
+      text: `Total avg ${Math.round(totalAvg)} tok/s`,
     },
     {
       line: nodes.peak,
       label: ui.refLabels.peak,
       y: peakLineY,
-      text: `${peakLabel[0].toUpperCase()}${peakLabel.slice(1)} ${Math.round(ceilingPeak)} t/s`,
+      text: `${peakLabel[0].toUpperCase()}${peakLabel.slice(1)} ${Math.round(ceilingPeak)} tok/s`,
     },
   ];
   placeRefs(refs);
@@ -1128,9 +1163,9 @@ function drawLive(data) {
     putText(ui.peak, peakReadout(isMain ? 'main peak' : peakLabel, rate, at, now, step));
   } else {
     putText(ui.peak, hovered
-      ? `${Math.round(hovered.value)} t/s · ${Math.max(0, Math.round((now - hovered.at) / 1_000))} s ago`
+      ? `${Math.round(hovered.value)} tok/s · ${Math.max(0, Math.round((now - hovered.at) / 1_000))} s ago`
       : peakValue > 0
-        ? `live peak ${compact(peakValue)} t/s`
+        ? `live peak ${compact(peakValue)} tok/s`
         : '');
   }
 }
@@ -1145,7 +1180,7 @@ const putText = (node, value) => { if (node.textContent !== value) node.textCont
 function stepReadout(step) {
   // In and out apart, in the order the step spent them: a step that read 90k
   // and wrote 2k is a different animal from one that read 2k and wrote 90k.
-  let text = `${Math.round(step.tps)} t/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
+  let text = `${Math.round(step.tps)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
   const at = dateClock(step.at);
   if (at) text += ` · ${at}`;
   if (step.cost > 0) text += ` · ${money4(step.cost)}`;
@@ -1298,8 +1333,8 @@ function drawSteps(data) {
   // Dense history still shows one positive-width mark per step. Zooming in
   // restores its segments without changing the time or the rate of that step.
   const barWidth = Math.min(24, Math.max(Math.min(1, slot), slot - gap));
-  ui.stepsAvg.textContent = average > 0 ? `Avg ${Math.round(average)} t/s` : '';
-  ui.stepsPeak.textContent = peak > 0 ? `Peak ${Math.round(peak)} t/s` : '';
+  ui.stepsAvg.textContent = average > 0 ? `Avg ${Math.round(average)} tok/s` : '';
+  ui.stepsPeak.textContent = peak > 0 ? `Peak ${Math.round(peak)} tok/s` : '';
   // The readout takes the axis row while a bar is under the pointer: the two
   // time labels have nothing to say about one step.
   if (hover === null) {
@@ -1402,7 +1437,7 @@ function drawSteps(data) {
 const SUB_STATUS_TEXT = { tool: 'tool', 'waiting-permission': 'permission', 'waiting-question': 'question' };
 
 function subRateText(item) {
-  if (item.status === 'streaming') return item.tps >= 1 ? `${Math.round(item.tps)} t/s` : 'thinking';
+  if (item.status === 'streaming') return item.tps >= 1 ? `${Math.round(item.tps)} tok/s` : 'thinking';
   return SUB_STATUS_TEXT[item.status] ?? '';
 }
 
@@ -1539,7 +1574,7 @@ function paintSubsDetail(members, total = 0) {
     // A record-seeded member has tokens but no step list yet; "0 steps" would
     // claim it did nothing.
     const stepsText = item.steps > 0 ? ` · ${item.steps} step${item.steps === 1 ? '' : 's'}` : '';
-    stats.textContent = `${compact(item.consumed ?? 0)} tokens · ${item.cost > 0 ? money4(item.cost) : '$0'} billed · avg ${Math.round(item.avgTps ?? 0)} t/s · peak ${Math.round(item.peakTps ?? 0)} t/s${stepsText}`;
+    stats.textContent = `${compact(item.consumed ?? 0)} tokens · ${item.cost > 0 ? money4(item.cost) : '$0'} billed · avg ${Math.round(item.avgTps ?? 0)} tok/s · peak ${Math.round(item.peakTps ?? 0)} tok/s${stepsText}`;
     row.append(head, stats);
     nodes.push(row);
   }
@@ -1730,10 +1765,15 @@ function render(data) {
   const loadingSubs = subagents.loading ?? 0;
   const partialSubs = subagents.partial ?? 0;
   const historyPartial = Boolean(data.historyPartial);
-  ui.statusLabel.textContent = unavailable || (data.gauge?.prompt && quiet ? 'working' : STATUS[data.status] ?? STATUS.idle);
+  const readingNow = data.gauge?.reading ?? null;
+  const doing = data.doing ?? null;
+  ui.statusLabel.textContent = unavailable
+    || (doing ? doingWords(doing, FACE_COPY.en) : null)
+    || (readingNow ? 'reading' : data.gauge?.prompt && quiet ? 'reading' : STATUS[data.status] ?? STATUS.idle);
   // How long the running turn has been going: the same clock the chart uses, so
-  // the label and the curve never disagree about "now".
-  if (!unavailable && data.turn?.active && data.turn.startedAt) {
+  // the label and the curve never disagree about "now". A tool or a compaction
+  // carries its own span in its words.
+  if (!unavailable && !doing && data.turn?.active && data.turn.startedAt) {
     const elapsed = duration(projectedNow(data) - data.turn.startedAt);
     if (elapsed) ui.statusLabel.textContent += ` · ${elapsed}`;
   }
@@ -1745,8 +1785,8 @@ function render(data) {
           ? 'a subagent is thinking · nothing streamed in the last 3 s'
           : 'thinking · nothing streamed in the last 3 s'
         : data.live?.subagent
-          ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} generating · ~${compact(data.live?.charsPerSecond ?? 0)} chars/s`
-          : `last 3 s · ~${compact(data.live?.charsPerSecond ?? 0)} chars/s`
+          ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
+          : `last 3 s · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
       : data.status === 'tool'
         ? data.live?.subagent
           ? 'a subagent is running a tool · the model is not streaming'
@@ -1791,7 +1831,7 @@ function render(data) {
   const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
   const engine = data.gauge?.engineTps;
   if (engine > 0 || Number.isFinite(lastStep?.tps)) {
-    ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} t/s` : `last ${Math.round(lastStep.tps)} t/s`;
+    ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} tok/s` : `last ${Math.round(lastStep.tps)} tok/s`;
     ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
   } else {
     ui.lastRate.textContent = '';
@@ -1827,7 +1867,8 @@ function render(data) {
       values: new Map([...rowNodes].map(([key, cell]) => [key, cell.value.firstChild.textContent])),
     };
   }
-  if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading the prompt · no output streaming';
+  if (readingNow) ui.tpsSub.textContent = 'reading · no output yet';
+  else if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading · no output yet';
   else if (unavailable) ui.tpsSub.textContent = 'live rate unavailable';
   ui.sessionCount.textContent = `${compact(data.totals?.consumed)} tokens`;
   ui.costSummary.textContent = Number.isFinite(data.cost?.billed?.total) ? `${moneyValue(data.cost.billed.total)} billed` : '';

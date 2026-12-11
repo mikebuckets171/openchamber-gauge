@@ -4,7 +4,7 @@ import { createSpring, springSettled, springSnap, springStep } from './spring.js
 
 // Lengths marked × are fractions of the radius. `quarters` get the longer tick.
 const STRIP = {
-  width: 92, height: 54, cx: 46, cy: 48, radius: 42, ticks: 25, stroke: 2,
+  width: 92, height: 54, cx: 46, cy: 48, radius: 40.5, ticks: 25, stroke: 2,
   inner: .77, quarter: .68, needle: .71, tail: .15, base: 4, hub: 4.8, orbit: 0,
 };
 const RAIL = {
@@ -86,6 +86,9 @@ export function mountDial(canvas, root, scaleLabel) {
   });
   let phase = 'idle';
   let share = 0, shown = 0;
+  // A reading whose engine reports no progress: the arc carries one travelling
+  // band instead of a percentage, so nothing is invented.
+  let indeterminate = false;
   let speed = 0, lastSpeed = 0, best = 0;
   let ceiling = 50, ceilingTarget = 50;
   const spring = createSpring();
@@ -125,16 +128,25 @@ export function mountDial(canvas, root, scaleLabel) {
   }
   const markWant = () => (phase === 'idle' && !booting() && lastSpeed > 0 ? 1 : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
+  // The reading band: one pass every 1.6 s, eased in and out, fading at both ends.
+  const BAND_MS = 1600, BAND_SIGMA = .05;
+  const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
+  const bandAt = ts => {
+    const pass = (ts / BAND_MS) % 1;
+    return pass < .5 ? 2 * pass * pass : 1 - (-2 * pass + 2) ** 2 / 2;
+  };
+  const bandFade = ts => Math.sin(Math.PI * ((ts / BAND_MS) % 1)) ** .6;
   const booting = () => Number.isFinite(boot);
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
     : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
       : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.write;
   const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
-  /** How far round the arc is lit right now. */
+  /** How far round the arc is lit right now. It ends at the needle: a lit arc
+   *  that ran past it read as a second, faster speed. */
   function litNow() {
     if (booting()) return clamp01(spring.pos);
     if (phase === 'reading' || phase === 'render') return shown;
-    return phase === 'writing' ? Math.max(spring.pos, envelope()) : 0;
+    return phase === 'writing' ? clamp01(spring.pos) : 0;
   }
 
   /** Work out what each tick should look like. */
@@ -144,6 +156,8 @@ export function mountDial(canvas, root, scaleLabel) {
     // The comet: one lap of the dial every 1.5s, its head fading in so ticks
     // never pop. Reduce Motion holds a solid block instead.
     const chase = phase === 'tool' || phase === 'chase-read';
+    const band = banding();
+    const at = band ? bandAt(ts) : 0, fade = band ? bandFade(ts) : 0;
     const tail = LAST / 4;
     const head = reducedMotion.matches ? tail : (ts / 1500 % 1) * N;
     for (let i = 0; i < N; i++) {
@@ -153,6 +167,10 @@ export function mountDial(canvas, root, scaleLabel) {
       else if (chase && !booting()) {
         const d = (head - i + N) % N;
         a = reducedMotion.matches ? (d <= tail ? 1 : 0) : d < tail ? (1 - d / tail) ** 1.3 : d > N - 1 ? d - (N - 1) : 0;
+      } else if (band) {
+        // A gaussian band, so the light has no hard edge to read as a value.
+        const d = (f - at) / BAND_SIGMA;
+        a = Math.exp(-d * d) * fade;
       } else if (lit > 0) {
         // The last tick fills in gradually, so the arc glides between ticks.
         a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
@@ -178,9 +196,12 @@ export function mountDial(canvas, root, scaleLabel) {
     mark += (markWant() - mark) * Math.min(1, dt * 9);
     const lit = litNow();
     sweep += (lit - sweep) * Math.min(1, dt * (lit < sweep ? 11 : 28));
+    // The band's trailing edge falls faster than a settled arc's, so a pass
+    // reads as one soft band rather than a smear.
+    const fall = banding() ? 8 : 2.8;
     for (let i = 0; i < N; i++) {
       glow[i] = want[i] >= glow[i] ? glow[i] + (want[i] - glow[i]) * Math.min(1, dt * 30)
-        : Math.max(want[i], glow[i] - dt * 2.8);
+        : Math.max(want[i], glow[i] - dt * fall);
     }
     if (!unsettled()) snap();
   }
@@ -199,7 +220,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function busy() {
     return Math.abs(spring.vel) > .001 || Math.abs(targetPos() - spring.pos) > .001 || Math.abs(share - shown) > .001
       || Number.isFinite(ig) || Number.isFinite(wave) || booting() || Number.isFinite(ping) || fl > 0
-      || ceiling !== ceilingTarget || chasing() || unsettled();
+      || ceiling !== ceilingTarget || chasing() || banding() || unsettled();
   }
 
   function arc(radius, from, to, colour, alpha, width) {
@@ -258,9 +279,9 @@ export function mountDial(canvas, root, scaleLabel) {
   function drawNeedle(colour, hubColour) {
     // The landing dip is drawn no further than a few degrees past zero.
     const at = Math.max(-.04, spring.pos);
-    // A fast needle leaves a short trail, so the eye can follow where it came from.
+    // A fast needle leaves one soft wedge behind it, never a stack of ghosts.
     if (!reducedMotion.matches && Math.abs(spring.vel) > .5) {
-      for (let k = 3; k > 0; k--) needle(Math.max(-.04, spring.pos - spring.vel * .016 * k), colour, .06 * (4 - k));
+      needle(Math.max(-.04, spring.pos - spring.vel * .016), colour, .16);
     }
     needle(at, colour, 1);
     ctx.fillStyle = rgba(palette.bg, 1);
@@ -278,7 +299,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   function label() {
     if (!scaleLabel) return;
-    const value = phase === 'reading' || phase === 'render' ? '100%'
+    const value = phase === 'reading' && !indeterminate || phase === 'render' ? '100%'
       : phase === 'writing' || phase === 'idle' ? String(ceilingTarget) : '';
     if (scaleLabel.textContent !== value) {
       scaleLabel.textContent = value;
@@ -296,6 +317,10 @@ export function mountDial(canvas, root, scaleLabel) {
     const track = R + G.orbit;
     if (G.orbit) arc(track, 0, 1, palette.tick, palette.tick[3], 2);
     if (sweep > .004) bloom(0, sweep, colour, 1);
+    if (banding()) {
+      const at = bandAt(ts);
+      bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, bandFade(ts));
+    }
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
       bloom(Math.max(0, front - .22), front, colour, 1);
@@ -384,6 +409,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function set(next) {
     const was = phase;
     phase = next.phase;
+    indeterminate = Boolean(next.indeterminate);
     share = Number.isFinite(next.share) ? clamp01(next.share) : 0;
     speed = Number.isFinite(next.speed) ? Math.max(0, next.speed) : 0;
     lastSpeed = Number.isFinite(next.lastSpeed) ? Math.max(0, next.lastSpeed) : 0;
@@ -401,7 +427,7 @@ export function mountDial(canvas, root, scaleLabel) {
       // The power-on sweep keeps the needle until it ends.
       if (!booting()) springSnap(spring, targetPos());
     } else {
-      if (phase === 'writing' && was !== 'writing') { ig = 0; wave = ping = Infinity; fl = 0; }
+      if (phase === 'writing' && was !== 'writing') { wave = ping = Infinity; fl = 0; }
       if (phase !== 'writing') ig = Infinity;
     }
     aim(lastTs);
@@ -489,6 +515,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   function reset() {
     phase = 'idle';
+    indeterminate = false;
     share = shown = speed = lastSpeed = best = 0;
     springSnap(spring, 0);
     ig = wave = boot = ping = Infinity;

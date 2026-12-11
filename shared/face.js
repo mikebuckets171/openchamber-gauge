@@ -52,7 +52,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       <canvas class="trace" aria-hidden="true"></canvas>
       <span class="win" aria-hidden="true"></span>
     </button>
-    <div class="receipt" hidden></div>
+    <div class="receipt" hidden><div class="receipt-in"></div></div>
     <div class="fold"><div class="fold-in"><div class="rows" id="facts" role="group"></div></div></div>`;
   // The tokens live in their own file; the text loader cannot resolve a CSS
   // @import, so face.js injects the two files as the one stylesheet.
@@ -71,6 +71,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let labelMotion = null, receiptMotion = null, receiptExit = null;
   let stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
+  // The service's clock at the last answer, advanced by the time since it came.
+  let receivedAt = 0;
   // The power-on sweep runs once per frame, not again on a chat switch.
   let ignited = false;
   const canMove = () => !first && !document.hidden && !reducedMotion.matches;
@@ -241,7 +243,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const prompt = last && (last.total - last.tokens + last.cacheRead + last.cacheWrite);
     const stepHit = prompt > 0 ? last.cacheRead / prompt : null;
     const allHit = data?.totals?.prompt > 0 ? data.totals.cacheHitRate : null;
-    hit('cacheHit', allHit === null ? dash : `${stepHit === null ? dash : percent(stepHit, 1)} ${copy.step} · ${percent(allHit, 1)} ${copy.total}`);
+    hit('cacheHit', allHit === null ? dash : `${stepHit === null ? dash : percent(stepHit, 0)} ${copy.step} · ${percent(allHit, 0)} ${copy.total}`);
     stepCache.style.width = width(stepHit);
     totalCache.style.width = width(allHit);
     if (usage) {
@@ -273,31 +275,40 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   }
 
   // The receipt opens its own space as it rises, and closes it as it leaves, so
-  // the counters below glide instead of jumping.
-  const OPEN = { height: '26px', opacity: 1, transform: 'none' };
-  const SHUT = { height: '0px', opacity: 0, transform: 'translateY(8px)' };
+  // the counters below glide instead of jumping: the row grows from 0fr to 1fr
+  // and the words fade in a beat later.
+  const receiptIn = receipt.querySelector('.receipt-in');
+  let receiptTimer = 0;
   function clearReceipt() {
-    receiptExit?.cancel();
+    clearTimeout(receiptTimer);
+    receiptTimer = 0;
     receiptExit = null;
     receipt.hidden = true;
+    receipt.removeAttribute('data-open');
     receipt.dataset.body = '';
   }
   function showReceipt(body, landed) {
     if (body) {
       if (receipt.dataset.body !== body) {
         receipt.dataset.body = body;
-        receipt.innerHTML = body;
+        receiptIn.innerHTML = body;
       }
       const returning = Boolean(receiptExit);
-      receiptExit?.cancel();
+      clearTimeout(receiptTimer);
+      receiptTimer = 0;
       receiptExit = null;
       if (!receipt.hidden && !returning) return;
       receipt.hidden = false;
-      if (canMove()) receipt.animate([SHUT, OPEN], { duration: 620, delay: landed ? 320 : 0, easing: EASE_OUT, fill: 'backwards' });
+      // The row has to be laid out shut before it can open.
+      receipt.removeAttribute('data-open');
+      receipt.getBoundingClientRect();
+      if (canMove() && landed) receiptTimer = setTimeout(() => receipt.setAttribute('data-open', ''), 320);
+      else receipt.setAttribute('data-open', '');
     } else if (!receipt.hidden && !receiptExit) {
       if (!canMove()) { clearReceipt(); return; }
-      receiptExit = receipt.animate([OPEN, SHUT], { duration: 340, easing: EASE_OUT, fill: 'forwards' });
-      receiptExit.onfinish = clearReceipt;
+      receipt.removeAttribute('data-open');
+      receiptExit = true;
+      receiptTimer = setTimeout(clearReceipt, 340);
     }
   }
 
@@ -344,6 +355,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const clockRunning = () => performance.now() < scrollUntil;
 
   function render(data, failure = '') {
+    if (data !== current) receivedAt = performance.now();
     current = data;
     message = failure;
     const replaying = Boolean(replayEnd(data?.recording, data?.generatedAt));
@@ -356,10 +368,15 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const doing = data?.doing ?? null;
     const compacting = !waiting && doing?.kind === 'compaction';
     const reading = prompt ? promptProgress(prompt) : null;
+    // The service's own reading window: every engine gets one, and its share is
+    // null when the engine reports no progress. It is what fills the stretch
+    // between sending and the first word.
+    const readingNow = !waiting && !prompt ? data?.gauge?.reading ?? null : null;
+    const now = (data?.generatedAt ?? Date.now()) + Math.min(1500, performance.now() - receivedAt);
     const prior = local?.engineTps ?? last?.tps;
     const unavailable = streamNotice(data?.stream, copy);
     const averageRate = local?.lastTurn?.tokensPerSecond;
-    const showingAverage = !turnInProgress(data) && !prompt && !compacting && !unavailable && Number.isFinite(averageRate);
+    const showingAverage = !turnInProgress(data) && !prompt && !readingNow && !compacting && !unavailable && Number.isFinite(averageRate);
     let phase = status, words = '', share = null;
     if (!data) { phase = 'notice'; words = failure || copy.connecting; }
     else if (unavailable && !prompt && !job) { phase = 'connection'; words = unavailable; }
@@ -374,6 +391,13 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       share = reading.share;
       words = phase === 'compaction' ? copy.compacting : copy.reading;
       if (reading.leftMs !== null) words += ` · ${time(reading.leftMs)} ${copy.left}`;
+    } else if (readingNow) {
+      // Every engine gets this window; only one that reports progress gets a
+      // percentage, and the rest count their own seconds instead.
+      phase = 'reading';
+      share = Number.isFinite(readingNow.share) ? readingNow.share : null;
+      words = copy.reading;
+      if (readingNow.newTokens > 0) words += ` · ${compact(readingNow.newTokens)} ${copy.newTokens}`;
     } else if (doing?.kind === 'tool') {
       phase = 'tool';
       words = doingWords(doing, copy);
@@ -404,17 +428,22 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
         : waiting ? 'waiting'
           : compacting ? (share !== null ? 'reading' : 'chase-read')
             : prompt ? 'reading'
-              : phase === 'tool' ? 'tool'
-                : status === 'failed' ? 'failed'
-                  : phase === 'render' ? 'render'
-                     : status === 'streaming' ? 'writing' : 'idle';
+              : phase === 'reading' ? 'reading'
+                : phase === 'tool' ? 'tool'
+                  : status === 'failed' ? 'failed'
+                    : phase === 'render' ? 'render'
+                       : status === 'streaming' ? 'writing' : 'idle';
     const writing = dialPhase === 'writing';
     const liveRate = !unavailable && Number.isFinite(data?.live?.tps) ? Math.max(0, data.live.tps) : null;
     const target = showingAverage ? averageRate : writing || liveRate === null ? liveRate : 0;
     let figure = rate(target);
     let units = `${copy.unit}${showingAverage ? ` ${copy.avg}` : writing ? ` ${copy.now}` : ''}`;
     unit.hidden = target === null;
-    digits.classList.toggle('stale', !writing || !(target > 0));
+    // Only a settled figure is muted: a live phase keeps its own colour from
+    // the first frame, so writing never starts grey.
+    const livePhase = writing || dialPhase === 'reading' || dialPhase === 'tool'
+      || dialPhase === 'compaction' || dialPhase === 'render';
+    digits.classList.toggle('stale', !livePhase);
     // While a prompt is read or a render runs, the big number is what the dial
     // shows: how far along it is.
     root.dataset.phase = dialPhase;
@@ -424,9 +453,19 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       unit.hidden = false;
       digits.classList.remove('stale');
     }
+    // A phase with no rate of its own counts its own seconds: a tool running, a
+    // compaction, or a prompt read by an engine that reports no progress.
+    const elapsed = dialPhase === 'tool' || dialPhase === 'compaction' ? doing?.ms
+      : dialPhase === 'reading' && share === null && readingNow ? now - readingNow.since : null;
+    if (Number.isFinite(elapsed)) {
+      figure = String(Math.max(0, Math.floor(elapsed / 1000)));
+      units = 's';
+      unit.hidden = false;
+    }
     dial.set({
       phase: dialPhase,
       share,
+      indeterminate: dialPhase === 'reading' && share === null,
       speed: writing ? liveRate : 0,
       peak: data?.rates?.peak,
       lastSpeed: showingAverage ? averageRate : prior,
@@ -443,9 +482,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // The value changes at once and its changed digits roll in the direction it
     // moved. A landing rolls every digit, one after another.
     const down = Number(figure) < Number(digits.textContent);
-    // A new kind of figure arrives alone; the old one only rolls out within its own kind.
-    const sameKind = unit.textContent === units;
-    rollText(digits, figure, { move: canMove(), direction: down ? -1 : 1, all: landed && canMove(), stagger: landed ? 55 : 0, ghost: sameKind && !landed });
+    rollText(digits, figure, { move: canMove(), direction: down ? -1 : 1, all: landed && canMove(), stagger: landed ? 55 : 0 });
     if (unit.textContent !== units) {
       unit.textContent = units;
       if (canMove()) rise(unit, { distance: 4, duration: 360 });

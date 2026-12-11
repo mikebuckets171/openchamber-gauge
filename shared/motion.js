@@ -4,35 +4,45 @@ import { el } from './dom.js';
 
 export const EASE_OUT = 'cubic-bezier(.16, 1, .3, 1)';
 export const EASE_IN = 'cubic-bezier(.4, 0, 1, 1)';
+// The odometer's own curve: quick off the mark, soft into place.
+export const EASE_ROLL = 'cubic-bezier(.2, .7, .2, 1)';
+export const ROLL_MS = 220;
 
 /**
  * Show `value` one character per slot and roll only the slots that changed,
- * lined up from the right. The outgoing character is drawn by a pseudo-element,
- * so the node's text is always exactly the new value.
+ * lined up from the right.
+ *
+ * Each slot is a window: the incoming glyph arrives from below while the
+ * outgoing one leaves upward, and the window clips both, so a frame can never
+ * show two glyphs sitting on top of each other. The outgoing glyph is drawn by
+ * the slot's `::after` from `data-was`, which is dropped the moment the roll
+ * ends — a pseudo-element keeps it out of the node's text, so the node always
+ * reads exactly the new value.
  */
-export function rollText(node, value, { move = true, direction = 1, stagger = 0, all = false, ghost = true } = {}) {
+export function rollText(node, value, { move = true, direction = 1, stagger = 0, all = false } = {}) {
   const previous = node.textContent;
   if (previous === value && !all) return;
   const old = [...previous];
-  const slots = [...value].map(char => el('span', 'd', char));
-  node.replaceChildren(...slots);
-  if (!move) return;
-  const offset = old.length - slots.length;
-  const travel = .7 * direction;
-  slots.forEach((slot, i) => {
+  const chars = [...value];
+  const offset = old.length - chars.length;
+  const slots = chars.map((char, i) => {
+    const cell = el('span', 'd');
+    cell.append(el('span', 'g', char));
     const was = old[i + offset] ?? '';
-    if (!all && was === slot.textContent) return;
-    // The new character is there almost at once (the ease is steep) while the
-    // old one thins out above it, so a live figure never blinks.
-    const delay = i * stagger;
-    const leaving = ghost && was && was !== slot.textContent;
-    slot.animate([{ opacity: leaving ? .25 : 0, transform: `translateY(${travel}em)` }, { opacity: 1, transform: 'none' }],
-      { duration: 420, delay, easing: EASE_OUT, fill: 'backwards' });
-    if (!leaving) return;
-    slot.dataset.was = was;
-    slot.animate([{ opacity: .45, transform: 'none' }, { opacity: 0, transform: `translateY(${-travel}em)` }],
-      { duration: 170, delay, easing: 'ease-out', fill: 'both', pseudoElement: '::after' });
+    if (!move || (!all && was === char)) return cell;
+    cell.style.setProperty('--i', String(i));
+    cell.style.setProperty('--dir', String(direction));
+    if (was && was !== char) cell.dataset.was = was;
+    cell.classList.add('roll');
+    // The roll is over when the incoming glyph lands; the ghost goes with it.
+    cell.addEventListener('animationend', event => {
+      if (event.animationName !== 'roll-in') return;
+      cell.classList.remove('roll');
+      delete cell.dataset.was;
+    }, { once: true });
+    return cell;
   });
+  node.replaceChildren(...slots);
 }
 
 /** Bring a block in from just below. */
