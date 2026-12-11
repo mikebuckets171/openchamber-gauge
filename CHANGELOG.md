@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.1.1
+
+- At rest the needle parks at zero and the arc goes dark, so an idle chat no
+  longer looks busy. The last reply's speed stays as a small marker tick on the
+  rim; the red best-step marker still wins when the two nearly coincide.
+- The needle has a real spring: about 13% overshoot, settled in roughly half a
+  second, integrated in fixed 1/240 s substeps so it feels the same at 60 and
+  120 Hz. A landing lets it dip a few degrees past zero and bounce back; the
+  power-on sweep overshoots the top and settles on the reading in about 1.1 s.
+- The line under the dial reaches the left edge again when a short recording
+  began inside the window: its measured zero is carried back to the start.
+
 ## 3.1.0
 
 - A finer dial: quarter marks, a tapered needle, a glow behind the lit arc and,

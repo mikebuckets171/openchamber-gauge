@@ -148,9 +148,35 @@ try {
     await rail.getByText('engine 47.8 t/s', { exact: true }).waitFor();
     for (const view of [status, rail]) {
       // The landed turn's digits freeze at its final average, muted, until the
-      // next turn starts; only the dial animates down.
+      // next turn starts; the needle sweeps back to zero.
       await view.locator('.value.stale').filter({hasText:/^45\.9$/}).waitFor();
       assert.equal(await view.locator('.unit').innerText(), 'tok/s avg');
+    }
+    // The needle parks at zero and the last reply's speed stays as a rim marker.
+    for (const frame of frames) {
+      await frame.waitForFunction(() => {
+        const host = document.querySelector('#root').shadowRoot ? document.querySelector('#root') : document.querySelector('.gauge-face');
+        const d = host.shadowRoot.querySelector('canvas.dial').__gaugeDial();
+        return d.phase === 'idle' && d.pos === 0 && d.vel === 0 && d.target === 0 && d.mark > .99;
+      });
+      const rest = await frame.evaluate(() => {
+        const host = document.querySelector('#root').shadowRoot ? document.querySelector('#root') : document.querySelector('.gauge-face');
+        const dial = host.shadowRoot.querySelector('canvas.dial');
+        const d = dial.__gaugeDial();
+        const rail = dial.width > 200;
+        const dpr = dial.width / (rail ? 270 : 92);
+        const R = rail ? 117 : 42, CX = rail ? 135 : 46, CY = rail ? 138 : 48;
+        const r = rail ? R + 9 : (R * .77 + R) / 2;
+        const angle = Math.PI * (1 + d.markAt);
+        const x = Math.round((CX + Math.cos(angle) * r) * dpr);
+        const y = Math.round((CY + Math.sin(angle) * r) * dpr);
+        const ink = dial.getContext('2d').getImageData(x - 2, y - 2, 5, 5).data;
+        let drawn = false;
+        for (let i = 0; i < ink.length; i += 4) if (ink[i + 3] > 128 && ink[i + 2] > ink[i] + 20) drawn = true;
+        return { ...d, drawn };
+      });
+      assert.ok(Math.abs(rest.markAt - 45.9 / rest.ceiling) < .01, `marker at ${rest.markAt}`);
+      assert.equal(rest.drawn, true, 'the last-reply marker is drawn on the rim');
     }
     assert.equal(await bars.count(), 15);
     // The landed turn raises its receipt under the trace; WebKit reads nothing
@@ -161,6 +187,21 @@ try {
     });
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
       'Took 48s · 1,331 tokens');
+    // A recording that began inside the window rests on the floor until its
+    // first sample: the line still reaches the left edge.
+    await page.route('**/sample?**', async route => {
+      const reply = await route.fetch(), state = await reply.json();
+      const tail = state.series.slice(-60);
+      for (const point of tail.slice(0, 8)) point.v = 0;
+      state.series = tail;
+      await route.fulfill({ json: state });
+    });
+    await statusFrame.waitForFunction(() => {
+      const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
+      const column = canvas.getContext('2d').getImageData(0, 0, 2, canvas.height).data;
+      return column.some((value, i) => i % 4 === 3 && value > 0);
+    });
+    await page.unroute('**/sample?**');
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
     for (const frame of frames) {
@@ -197,6 +238,11 @@ try {
     await pick('Replay');
     await rail.locator('.axis-to').getByText('ended').waitFor();
     await status.locator('.win').filter({hasText:'ended'}).waitFor();
+    // A reopened recording shows the resting picture at once, with no sweep.
+    const replayDial = await statusFrame.evaluate(() =>
+      document.querySelector('#root').shadowRoot.querySelector('canvas.dial').__gaugeDial());
+    assert.equal(replayDial.pos, 0);
+    assert.equal(replayDial.vel, 0);
     const chart = rail.locator('[data-role="live-line"]');
     const sparkShot = () => statusFrame.evaluate(() => document.querySelector('#root').shadowRoot.querySelector('canvas.trace').toDataURL());
     const beforeChart = await chart.getAttribute('d');

@@ -1,5 +1,6 @@
 // Small and large versions of the same dial: only the geometry changes.
 import { reducedMotion } from './readings.js';
+import { createSpring, springSettled, springSnap, springStep } from './spring.js';
 
 // Lengths marked × are fractions of the radius. `quarters` get the longer tick.
 const STRIP = {
@@ -58,10 +59,8 @@ const mix = (a, b, k) => [0, 1, 2].map(i => Math.round(a[i] + (b[i] - a[i]) * k)
 const clamp01 = x => Math.max(0, Math.min(1, x));
 const ease = x => 1 - (1 - x) ** 3;
 const glide = x => x < .5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2;
-// The needle's spring: one small overshoot, then still.
-const STIFF = 110, DAMP = 13.5;
-// How long the power-on sweep takes up and back.
-const SWEEP_UP = .55, SWEEP_BACK = .65;
+// How long the power-on sweep takes up, then back to the reading.
+const SWEEP_UP = .6, SWEEP_BACK = .8;
 
 /**
  * The dial on one canvas. Phases: writing, reading (a prompt, or compaction
@@ -89,13 +88,14 @@ export function mountDial(canvas, root, scaleLabel) {
   let share = 0, shown = 0;
   let speed = 0, lastSpeed = 0, best = 0;
   let ceiling = 50, ceilingTarget = 50;
-  let pos = 0, vel = 0;
+  const spring = createSpring();
   // Clocks for the three one-off moves, in seconds; Infinity when not running.
   let ig = Infinity, wave = Infinity, boot = Infinity, ping = Infinity;
   let fl = 0, landFrom = 0;
   // What is drawn eases toward what is meant: colour, the lit arc, each tick's
-  // light and the needle's brightness. So nothing switches in a single frame.
-  let hue = [...palette.write], light = 0, sweep = 0;
+  // light, the needle's brightness and the last-reply marker. So nothing
+  // switches in a single frame.
+  let hue = [...palette.write], light = 0, sweep = 0, mark = 0;
   const glow = new Float32Array(N), want = new Float32Array(N);
   let lastTs = 0;
   let drawnKey = '';
@@ -115,13 +115,15 @@ export function mountDial(canvas, root, scaleLabel) {
 
   const ratio = value => clamp01(value / Math.max(1, ceiling));
   // Where the needle belongs: the live speed, the share read or rendered, or —
-  // at rest — the average the big number shows.
+  // at rest — zero. The last reply's speed stays on the rim as a marker tick.
+  // While the landing crest runs, the needle holds where the reply ended.
   function targetPos() {
     if (phase === 'writing') return speed / Math.max(1, ceiling);
     if (phase === 'reading' || phase === 'render') return shown;
-    if (phase === 'idle') return ratio(lastSpeed);
+    if (phase === 'idle') return Number.isFinite(wave) ? landFrom : 0;
     return 0;
   }
+  const markWant = () => (phase === 'idle' && !booting() && lastSpeed > 0 ? 1 : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
   const booting = () => Number.isFinite(boot);
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
@@ -130,16 +132,15 @@ export function mountDial(canvas, root, scaleLabel) {
   const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
   /** How far round the arc is lit right now. */
   function litNow() {
-    if (booting()) return clamp01(pos);
+    if (booting()) return clamp01(spring.pos);
     if (phase === 'reading' || phase === 'render') return shown;
-    return phase === 'writing' ? Math.max(pos, envelope()) : 0;
+    return phase === 'writing' ? Math.max(spring.pos, envelope()) : 0;
   }
 
   /** Work out what each tick should look like. */
   function aim(ts) {
     const lit = litNow();
     const tinted = phase === 'waiting' || phase === 'failed';
-    const ghost = phase === 'idle' && !booting() ? ratio(lastSpeed) : 0;
     // The comet: one lap of the dial every 1.5s, its head fading in so ticks
     // never pop. Reduce Motion holds a solid block instead.
     const chase = phase === 'tool' || phase === 'chase-read';
@@ -155,7 +156,7 @@ export function mountDial(canvas, root, scaleLabel) {
       } else if (lit > 0) {
         // The last tick fills in gradually, so the arc glides between ticks.
         a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
-      } else if (f <= ghost) a = .34;
+      }
       want[i] = a;
     }
   }
@@ -164,6 +165,7 @@ export function mountDial(canvas, root, scaleLabel) {
     for (let i = 0; i < N; i++) if (Math.abs(glow[i] - want[i]) > .004) return true;
     const to = targetHue();
     return Math.abs(litNow() - sweep) > .002 || Math.abs(targetLight() - light) > .01
+      || Math.abs(markWant() - mark) > .01
       || Math.abs(to[0] - hue[0]) + Math.abs(to[1] - hue[1]) + Math.abs(to[2] - hue[2]) > 2;
   };
 
@@ -173,6 +175,7 @@ export function mountDial(canvas, root, scaleLabel) {
     const k = Math.min(1, dt * 9);
     for (let c = 0; c < 3; c++) hue[c] += (to[c] - hue[c]) * k;
     light += (targetLight() - light) * Math.min(1, dt * 8);
+    mark += (markWant() - mark) * Math.min(1, dt * 9);
     const lit = litNow();
     sweep += (lit - sweep) * Math.min(1, dt * (lit < sweep ? 11 : 28));
     for (let i = 0; i < N; i++) {
@@ -185,6 +188,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function snap() {
     hue = [...targetHue()];
     light = targetLight();
+    mark = markWant();
     sweep = litNow();
     glow.set(want);
   }
@@ -193,7 +197,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** True while anything moves; the host's rAF loop runs only then. */
   function busy() {
-    return Math.abs(vel) > .001 || Math.abs(targetPos() - pos) > .001 || Math.abs(share - shown) > .001
+    return Math.abs(spring.vel) > .001 || Math.abs(targetPos() - spring.pos) > .001 || Math.abs(share - shown) > .001
       || Number.isFinite(ig) || Number.isFinite(wave) || booting() || Number.isFinite(ping) || fl > 0
       || ceiling !== ceilingTarget || chasing() || unsettled();
   }
@@ -236,7 +240,7 @@ export function mountDial(canvas, root, scaleLabel) {
   }
 
   function needle(at, colour, alpha) {
-    const angle = Math.PI + Math.max(-.02, Math.min(1.03, at)) * Math.PI;
+    const angle = Math.PI + Math.max(-.04, Math.min(1.03, at)) * Math.PI;
     const x = Math.cos(angle), y = Math.sin(angle);
     const point = (along, across) => [CX + x * along - y * across, CY + y * along + x * across];
     ctx.fillStyle = rgba(colour, alpha);
@@ -252,11 +256,13 @@ export function mountDial(canvas, root, scaleLabel) {
   }
 
   function drawNeedle(colour, hubColour) {
+    // The landing dip is drawn no further than a few degrees past zero.
+    const at = Math.max(-.04, spring.pos);
     // A fast needle leaves a short trail, so the eye can follow where it came from.
-    if (!reducedMotion.matches && Math.abs(vel) > .5) {
-      for (let k = 3; k > 0; k--) needle(pos - vel * .016 * k, colour, .06 * (4 - k));
+    if (!reducedMotion.matches && Math.abs(spring.vel) > .5) {
+      for (let k = 3; k > 0; k--) needle(Math.max(-.04, spring.pos - spring.vel * .016 * k), colour, .06 * (4 - k));
     }
-    needle(pos, colour, 1);
+    needle(at, colour, 1);
     ctx.fillStyle = rgba(palette.bg, 1);
     ctx.strokeStyle = rgba(colour, 1);
     ctx.lineWidth = G.stroke;
@@ -286,12 +292,10 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.lineCap = 'round';
     label();
     const colour = shade();
-    const ghost = phase === 'idle' && !booting() ? ratio(lastSpeed) : 0;
     const chase = (phase === 'tool' || phase === 'chase-read') && !booting();
     const track = R + G.orbit;
     if (G.orbit) arc(track, 0, 1, palette.tick, palette.tick[3], 2);
     if (sweep > .004) bloom(0, sweep, colour, 1);
-    if (ghost > 0) bloom(0, ghost, colour, .45);
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
       bloom(Math.max(0, front - .22), front, colour, 1);
@@ -327,6 +331,25 @@ export function mountDial(canvas, root, scaleLabel) {
       if (G.orbit) arc(track, 0, front, palette.land, fl, 2.5);
     }
 
+    // The last reply's speed stays on the rim as a small tick while the needle
+    // rests at zero. The red best-step marker wins when the two nearly coincide.
+    const markAt = ratio(lastSpeed);
+    if (mark > .004 && phase === 'idle' && !booting() && lastSpeed > 0) {
+      const nearBest = best > 0 && Math.abs(markAt - ratio(best)) * LAST <= 2;
+      if (!nearBest) {
+        const angle = Math.PI * (1 + markAt);
+        const x = Math.cos(angle), y = Math.sin(angle);
+        const r0 = G.orbit ? track - 5.5 : R * G.inner - 1;
+        const r1 = G.orbit ? track + 5.5 : R + 1;
+        ctx.strokeStyle = rgba(palette.write, .9 * mark);
+        ctx.lineWidth = G.stroke;
+        ctx.beginPath();
+        ctx.moveTo(CX + x * r0, CY + y * r0);
+        ctx.lineTo(CX + x * r1, CY + y * r1);
+        ctx.stroke();
+      }
+    }
+
     // The comet has its own head, so the retreating arc doesn't keep one.
     if (G.orbit) {
       if (sweep > .004 && lit > 0) {
@@ -334,7 +357,6 @@ export function mountDial(canvas, root, scaleLabel) {
         dot(track, sweep, colour, .22, 8);
         dot(track, sweep, colour, 1, 3);
       } else if (sweep > .004) arc(track, 0, sweep, colour, .9 - .5 * (1 - light), 2.5);
-      else if (ghost > 0) arc(track, 0, ghost, colour, .4, 2.5);
       // The session's best step, held on the rim like a tachometer's marker.
       if (best > 0 && (phase === 'writing' || phase === 'idle') && !booting()) {
         dot(track, ratio(best), palette.bg, 1, 4.5);
@@ -377,7 +399,7 @@ export function mountDial(canvas, root, scaleLabel) {
       ig = wave = ping = Infinity;
       fl = 0;
       // The power-on sweep keeps the needle until it ends.
-      if (!booting()) { pos = targetPos(); vel = 0; }
+      if (!booting()) springSnap(spring, targetPos());
     } else {
       if (phase === 'writing' && was !== 'writing') { ig = 0; wave = ping = Infinity; fl = 0; }
       if (phase !== 'writing') ig = Infinity;
@@ -389,20 +411,21 @@ export function mountDial(canvas, root, scaleLabel) {
     if (key !== drawnKey || busy()) { drawnKey = key; draw(lastTs); }
   }
 
-  /** The turn landed: run the green crest up the arc from where the needle was. */
+  /** The turn landed: run the green crest up the arc, then let the needle fall. */
   function land() {
     if (reducedMotion.matches) return;
     wave = 0;
     ping = Infinity;
     fl = 1;
-    landFrom = clamp01(pos);
+    landFrom = clamp01(spring.pos);
   }
 
   /** The power-on sweep: once, when the frame first has a reading to show. */
   function ignite() {
     if (reducedMotion.matches || phase === 'dropped') return;
     boot = 0;
-    pos = vel = sweep = light = 0;
+    springSnap(spring, 0);
+    sweep = light = 0;
     glow.fill(0);
     aim(lastTs);
     draw(lastTs);
@@ -425,21 +448,23 @@ export function mountDial(canvas, root, scaleLabel) {
     }
     const target = targetPos();
     if (booting()) {
-      // Up to full and back down to the reading, eased at both ends.
+      // Spring to full, then spring to the reading: the top of the sweep
+      // overshoots a little and the whole move takes about 1.1 s.
       boot += dt;
-      const before = pos;
-      pos = boot < SWEEP_UP ? glide(boot / SWEEP_UP)
-        : 1 + (target - 1) * glide(clamp01((boot - SWEEP_UP) / SWEEP_BACK));
-      vel = dt > 0 ? (pos - before) / dt : 0;
-      if (boot >= SWEEP_UP + SWEEP_BACK) { boot = Infinity; vel = 0; }
+      const to = boot < SWEEP_UP ? 1 : target;
+      springStep(spring, to, dt);
+      if (boot >= SWEEP_UP + SWEEP_BACK || (boot >= SWEEP_UP && springSettled(spring, to))) {
+        boot = Infinity;
+        springSnap(spring, targetPos());
+      }
       moved = true;
     } else if (reducedMotion.matches) {
-      if (pos !== target || vel !== 0) { pos = target; vel = 0; moved = true; }
-    } else if (Math.abs(vel) > .001 || Math.abs(target - pos) > .001) {
-      vel += ((target - pos) * STIFF - vel * DAMP) * dt;
-      pos += vel * dt;
+      if (spring.pos !== target || spring.vel !== 0) { springSnap(spring, target); moved = true; }
+    } else if (Math.abs(spring.vel) > .001 || Math.abs(target - spring.pos) > .001) {
+      springStep(spring, target, dt);
+      if (springSettled(spring, target)) springSnap(spring, target);
       moved = true;
-    } else if (pos !== target || vel !== 0) { pos = target; vel = 0; moved = true; }
+    } else if (spring.pos !== target || spring.vel !== 0) { springSnap(spring, target); moved = true; }
     if (Number.isFinite(ig)) {
       ig += dt;
       if (ig >= 1) ig = Infinity;
@@ -465,7 +490,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function reset() {
     phase = 'idle';
     share = shown = speed = lastSpeed = best = 0;
-    pos = vel = 0;
+    springSnap(spring, 0);
     ig = wave = boot = ping = Infinity;
     fl = 0;
     ceiling = ceilingTarget = 50;
@@ -491,21 +516,22 @@ export function mountDial(canvas, root, scaleLabel) {
     fl = 0;
     ceiling = ceilingTarget;
     shown = share;
-    pos = targetPos();
-    vel = 0;
+    springSnap(spring, targetPos());
     drawnKey = '';
     aim(lastTs);
     snap();
     draw(lastTs);
   }
 
-  // The live numbers for proof drivers: the needle spring, the ignition clock
-  // (seconds, null once the envelope has ended) and the lit fraction drawn.
+  // The live numbers for proof drivers: the needle spring, the last-reply
+  // marker, the ignition clock (seconds, null once the envelope has ended) and
+  // the lit fraction drawn.
   canvas.__gaugeDial = () => ({
-    phase, pos, vel, target: targetPos(), ceiling,
+    phase, pos: spring.pos, vel: spring.vel, target: targetPos(), ceiling,
+    mark, markAt: ratio(lastSpeed),
     ig: Number.isFinite(ig) ? ig : null,
     env: envelope(),
-    lit: phase === 'writing' ? Math.max(pos, envelope()) : null,
+    lit: phase === 'writing' ? Math.max(spring.pos, envelope()) : null,
   });
 
   return { set, frame, busy, land, ignite, reset, retheme, still };
