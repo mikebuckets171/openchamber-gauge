@@ -37,8 +37,8 @@ Gauge reads; it never sends inference, starts a render or changes a setting.
   sessions list’s **More** menu on the phone. It shows the same readings and
   opens Cost by default.
 
-Reduce Motion shows the same readings without the needle spring, the chase,
-the landing sweep or the step and counter animations.
+Reduce Motion shows the same readings without the power-on sweep, the needle
+spring, the chase, the landing crest or the step and counter animations.
 
 ## What it needs
 

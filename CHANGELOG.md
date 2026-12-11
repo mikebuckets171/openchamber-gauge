@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.0
+
+- A finer dial: quarter marks, a tapered needle, a glow behind the lit arc and,
+  in the rail, a rim arc with the session's best step marked on it.
+- At rest the needle sits on the last reply's average. While a prompt is read or
+  a render runs, the needle and the big number both show how far along it is.
+- New motion: a power-on sweep, a green crest when a reply lands, digits that
+  drop into place, a smooth comet while tools run and a glowing head on the line.
+- Quieter chart grid and reference lines. The receipt no longer repeats the
+  average, and captions are in sentence case.
+
 ## 3.0.1
 
 - The line under the dial runs the whole width again when nothing was written in

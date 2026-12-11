@@ -39,8 +39,10 @@ try {
     }, session);
 
     for (const view of [status, rail]) {
-      await view.getByText(/reading prompt 62%/).first().waitFor();
-      assert.equal(await view.locator('.value').innerText(), '0');
+      await view.getByText(/reading prompt/).first().waitFor();
+      // Reading a prompt, the headline is the dial's own figure.
+      assert.equal(await view.locator('.value').innerText(), '62');
+      assert.equal(await view.locator('.unit').innerText(), '%');
       assert.equal(await view.locator('.hero').getAttribute('aria-expanded'), 'false');
       // The strip keeps its compact dial. The rail's larger dial fits the
       // guest width without distorting its geometry or duplicating the trace.
@@ -113,8 +115,11 @@ try {
     // Each frame polls on its own cadence.
     await rail.locator('.status-label').filter({hasText:'generating'}).waitFor();
     assert.equal(await rail.locator('.sparkrow').isVisible(), false);
-    await statusFrame.waitForFunction(() => Number(document.querySelector('#root').shadowRoot.querySelector('.value').textContent) > 10);
-    assert.equal(await status.locator('.unit').innerText(), 'tok/s now');
+    await statusFrame.waitForFunction(() => {
+      const root = document.querySelector('#root').shadowRoot;
+      // A prompt's percentage is also a number over ten, so wait for the unit too.
+      return root.querySelector('.unit').textContent === 'tok/s now' && Number(root.querySelector('.value').textContent) > 10;
+    });
     assert.ok(Math.abs((await status.locator('.value').boundingBox()).x - origin.x) < 1);
     const clock = status.locator('.sparkrow');
     const clockBounds = await clock.boundingBox();
@@ -150,7 +155,7 @@ try {
     assert.equal(await bars.count(), 15);
     // The landed turn stamps its receipt in under the trace.
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
-      'Took 48s · 45.9 tok/s avg · 1331 tokens');
+      'Took 48s · 1,331 tokens');
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
     for (const frame of frames) {
@@ -171,7 +176,7 @@ try {
     await railFrame.waitForFunction(() => document.querySelector('.cost-total').innerText.startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-total').innerText()).startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-billed').innerText()).startsWith('$'));
-    assert.match(await rail.locator('.price-note').innerText(), /no published price/);
+    assert.match(await rail.locator('.price-note').innerText(), /no published price/i);
     await rail.locator('.steps > summary').click();
     await rail.getByRole('button', { name: '1 subagent', exact: true }).click();
     await rail.getByText('Check the totals', { exact: true }).click();

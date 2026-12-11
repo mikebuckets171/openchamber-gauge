@@ -51,8 +51,8 @@ export function mountClock(button, onWindow, root) {
     }
   }
 
-  function draw(width, from, span, visible, heights, bands, resting) {
-    ctx.clearRect(0, 0, width, HEIGHT);
+  function draw(width, from, span, visible, heights, bands, resting, live) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     // Prompt-read spans: a two-pixel mark on the baseline, not a full-height
     // band — a band read as a rendering glitch, especially in light theme.
     for (const [start, stop] of bands ?? []) {
@@ -105,6 +105,17 @@ export function mountClock(button, onWindow, root) {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     ctx.stroke();
+    // A glowing head marks where the live reading is being written.
+    if (live && !resting) {
+      const tip = xy.at(-1);
+      const x = Math.min(tip.x, width - 4);
+      for (const [radius, alpha] of [[5.5, .22], [2.2, 1]]) {
+        ctx.fillStyle = rgba(colour, alpha);
+        ctx.beginPath();
+        ctx.arc(x, tip.y, radius, 0, 7);
+        ctx.fill();
+      }
+    }
   }
 
   // The window's right edge slides toward the present only while a turn is
@@ -134,7 +145,8 @@ export function mountClock(button, onWindow, root) {
       : moving ? state.generatedAt + elapsed
         : latest && state.generatedAt - latest < span ? latest : state.generatedAt;
     const from = now - span;
-    const width = fit();
+    // The window's label keeps a gutter of its own, so the line never runs under it.
+    const width = Math.max(40, fit() - label.offsetWidth - 8);
     const visible = points.filter(point => point.t >= from && point.t <= now);
     const peak = Math.max(1, ...visible.map(point => point.v));
     ceiling = moving ? nextScale(ceiling, [peak], Math.min(200, stamp - drawn)) : peak;
@@ -142,14 +154,14 @@ export function mountClock(button, onWindow, root) {
     const heights = motion(visible.map(point => ({ t: point.t, v: point.v / ceiling })), stamp, !moving);
     const resting = !visible.some(point => point.v > 0);
     const bands = state.gauge?.bands;
-    const next = [seconds, end ?? '', canvas.width, canvas.height, phase, resting,
+    const next = [seconds, end ?? '', width, canvas.width, canvas.height, phase, resting,
       visible.length, visible[0]?.t ?? 0, visible.at(-1)?.t ?? 0, visible.at(-1)?.v ?? 0,
       Math.round(ceiling * 10), bands?.length ?? 0, bands?.at(-1)?.[1] ?? 0].join('|');
     // At rest the picture is compared and drawn only when it changed; while the
     // window slides it is drawn on the cadence above, eased, every time.
     if (!force && !moving && !settle && next === signature) return;
     signature = next;
-    draw(width, from, span, visible, heights, bands, resting);
+    draw(width, from, span, visible, heights, bands, resting, moving);
   }
 
   function update(data, labels, nextPhase, force = false) {

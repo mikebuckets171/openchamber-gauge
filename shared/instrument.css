@@ -13,6 +13,7 @@
   --g-render: #c2397f;
   --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
   --g-peak: #1d1f22;
+  --g-hot: #0b4f7d;
 }
 :root[data-oc-theme="dark"], :host([data-oc-theme="dark"]) {
   --g-write: #62d0ff;
@@ -22,4 +23,5 @@
   --g-land-ink: var(--g-land);
   --g-render: #ff8fc7;
   --g-peak: #f2f2f3;
+  --g-hot: #f2f2f3;
 }

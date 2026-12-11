@@ -150,6 +150,8 @@
       }
       .plot-notes { display: grid; gap: 3px; }
       .tps-sub:empty { display: none; }
+      :is(.status-label, .tps-sub, .speed-last, .totals-source, .axis-peak, .price-note, .foot-text)::first-letter { text-transform: uppercase; }
+      .last-rate { color: var(--oc-fg); font-weight: 500; }
       .plot-head .chip {
         position: relative;
         flex: none;
@@ -626,6 +628,7 @@
       .chip:hover {
         color: var(--oc-fg);
       }
+      .chip:active:not(:disabled) { transform: scale(.96); }
       .chip:focus-visible {
         color: var(--oc-fg);
         outline: 2px solid var(--oc-primary);

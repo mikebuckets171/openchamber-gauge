@@ -71,6 +71,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let labelMotion = null, receiptMotion = null;
   let shown = null, target = null, stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
+  // The power-on sweep runs once per frame, not again on a chat switch.
+  let ignited = false;
   const canMove = () => !first && !document.hidden && !reducedMotion.matches;
 
   // The theme arrives on <html> as data-oc-theme; mirror it onto the host so
@@ -188,10 +190,11 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       receiptMotion?.cancel();
       receiptMotion = receiptBar.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: 200, easing: 'ease-out' });
     }
+    // The average is the big number above, so the receipt doesn't repeat it.
     const receiptBody = split ? [
       `${copy.took} <b>${time(split.totalMs + (mostWasAsk ? ask : 0))}</b>`,
-      Number.isFinite(turn?.tokensPerSecond) ? `<b>${rate(turn.tokensPerSecond)}</b> ${copy.unit} ${copy.avg}` : '',
-      Number.isSafeInteger(turn?.tokens) && turn.tokens > 0 ? `<b>${turn.tokens}</b> ${copy.tokens}` : '',
+      Number.isSafeInteger(turn?.tokens) && turn.tokens > 0
+        ? `<b>${turn.tokens.toLocaleString(element.lang === 'zh' ? 'zh-CN' : 'en-US')}</b> ${copy.tokens}` : '',
     ].filter(Boolean).join(' · ') : '';
     if (receiptBody && !busy) {
       if (receipt.dataset.body !== receiptBody) {
@@ -267,6 +270,16 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     if (key !== treeKey) { treeKey = key; tree.detail.replaceChildren(...lines.map(line => el('div', 'sub', line))); }
     fold();
     return Boolean(landed);
+  }
+
+  // The landed average settles into place a digit at a time. The value itself
+  // changes at once; this never counts through other numbers.
+  function roll(node) {
+    node.replaceChildren(...[...node.textContent].map(char => el('span', 'roll', char)));
+    [...node.children].forEach((span, i) => span.animate(
+      [{ opacity: 0, transform: 'translateY(.45em)' }, { opacity: 1, transform: 'none' }],
+      { duration: 400, delay: i * 45, easing: 'cubic-bezier(.2, 1.5, .35, 1)', fill: 'backwards' },
+    ));
   }
 
   function animateText(node, from, to) {
@@ -347,7 +360,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     } else if (prompt) {
       phase = prompt.kind;
       share = reading.share;
-      words = `${phase === 'compaction' ? copy.compacting : copy.reading} ${percent(share)}`;
+      words = phase === 'compaction' ? copy.compacting : copy.reading;
       if (reading.leftMs !== null) words += ` · ${time(reading.leftMs)} ${copy.left}`;
     } else if (doing?.kind === 'tool') {
       phase = 'tool';
@@ -392,6 +405,16 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     text(unit, `${copy.unit}${showingAverage ? ` ${copy.avg}` : writing ? ` ${copy.now}` : ''}`);
     unit.hidden = target === null;
     digits.classList.toggle('stale', !writing || !(target > 0));
+    // While a prompt is read or a render runs, the big number is what the dial
+    // shows: how far along it is.
+    root.dataset.phase = dialPhase;
+    if ((dialPhase === 'reading' || dialPhase === 'render') && share !== null) {
+      target = shown = null;
+      text(digits, String(Math.round(share * 100)));
+      text(unit, '%');
+      unit.hidden = false;
+      digits.classList.remove('stale');
+    }
     dial.set({
       phase: dialPhase,
       share,
@@ -409,6 +432,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     clock.update(data, copy, dialPhase);
     const landed = paintFacts(data, replaying);
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
+    if (data && !ignited && !document.hidden) { ignited = true; dial.ignite(); }
+    if (landed && canMove()) roll(digits);
     // Keep the loop alive for the trace's own cadence only while it slides; a
     // frozen frame is drawn once by update() and needs no frames after it.
     scrollUntil = data?.series?.v?.length && clock.animating()

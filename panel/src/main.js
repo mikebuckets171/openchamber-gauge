@@ -169,7 +169,7 @@ function build() {
     <details class="rail-section cost">
       <summary>Cost<span class="block-meta cost-summary"></span></summary>
       <div class="block">
-        <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>set budget</button></div>
+        <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>Set budget</button></div>
         <div class="budget-form" hidden></div>
         <div class="grid cost-grid">
           <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
@@ -193,8 +193,8 @@ function build() {
     <div class="foot">
       <span class="foot-text">reading OpenCode usage</span>
       <span class="foot-actions">
-        <button type="button" class="chip foot-copy" title="this session's numbers as a markdown table">copy stats</button>
-        <button type="button" class="chip foot-ceiling" title="the chart's ceiling: the whole tree, or this turn">tree peak</button>
+        <button type="button" class="chip foot-copy" title="this session's numbers as a markdown table">Copy stats</button>
+        <button type="button" class="chip foot-ceiling" title="the chart's ceiling: the whole tree, or this turn">Tree peak</button>
       </span>
       <span class="foot-clock"></span>
     </div>
@@ -669,7 +669,7 @@ function paintBudget(data) {
   }
   const chip = ui.budgetChip;
   if (!chip.disabled) {
-    chip.textContent = lines.length === 0 ? 'set budget' : shares.length ? `budget ${Math.round(Math.max(...shares) * 100)}%` : 'budget set';
+    chip.textContent = lines.length === 0 ? 'Set budget' : shares.length ? `Budget ${Math.round(Math.max(...shares) * 100)}%` : 'Budget set';
     chip.title = lines.length ? `${lines.join(' · ')} · click to change` : 'warn when this session or one turn passes a dollar amount';
   }
   chip.dataset.over = overSession || overTurn ? 'true' : 'false';
@@ -776,7 +776,7 @@ function ensureLive(svg, width, height, pad) {
   const timeLines = [0.25, 0.5, 0.75]
     .map((part) => {
       const x = (CHART_LEFT + (width - CHART_LEFT) * part).toFixed(1);
-      return `<line x1="${x}" y1="${pad}" x2="${x}" y2="${height - pad}" stroke="var(--g-tick)" data-role="time-grid" />`;
+      return `<line x1="${x}" y1="${pad}" x2="${x}" y2="${height - pad}" stroke="var(--g-tick)" stroke-dasharray="2 4" opacity="0.7" data-role="time-grid" />`;
     })
     .join('');
   svg.innerHTML =
@@ -791,11 +791,13 @@ function ensureLive(svg, width, height, pad) {
     `<path data-n="fill" fill="url(#tm-live-fill)" data-role="live-fill" />` +
     `<path data-n="line" fill="none" stroke="var(--g-write)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" data-role="live-line" />` +
     `<path data-n="prefill" fill="none" stroke="var(--g-read)" stroke-width="2" stroke-linecap="round" opacity="0.7"><title>Reading prompt</title></path>` +
+    // A glow under the head while a reply is being written.
+    `<circle data-n="halo" r="7" fill="var(--g-write)" opacity="0.22" />` +
     `<circle data-n="dot" r="2.6" fill="var(--g-write)" />` +
     // Main-session references use a dotted line, separate from the tree pair.
     ['main-avg', 'main-peak', 'avg', 'peak'].map((id) => {
       const solo = id.startsWith('main'), peak = id.endsWith('peak');
-      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref-${peak ? 'peak' : 'avg'})" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.65 : 0.85}" data-role="live-${id}" />`;
+      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref-${peak ? 'peak' : 'avg'})" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
     }).join('') +
     `<line data-n="cross" stroke="var(--oc-fg)" opacity="0.35" stroke-width="1" data-role="live-cross" />` +
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
@@ -1104,6 +1106,12 @@ function drawLive(data) {
     showPart(nodes.baseline, true);
   }
 
+  const glowing = streamingNow && nodes.dot.getAttribute('visibility') === 'visible';
+  if (glowing) {
+    for (const name of ['cx', 'cy']) nodes.halo.setAttribute(name, nodes.dot.getAttribute(name));
+  }
+  showPart(nodes.halo, glowing);
+
   const distance = (y) => liveHoverY === null || y === null ? Infinity : Math.abs(liveHoverY - y);
   const mainDistance = distance(mainPeakY);
   const peakDistance = distance(peakLineY);
@@ -1177,9 +1185,9 @@ function stepMeter(step, x, width, baseline, height, barHeight) {
   for (let i = 0; i < count; i += 1) {
     const bottom = baseline - i * (block + gap);
     const lit = Math.min(block, barHeight - (baseline - bottom));
-    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" />`);
+    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" fill-opacity="0.65" />`);
     if (lit > 0) {
-      const ink = i >= 9 ? 'var(--g-peak)' : fill;
+      const ink = i >= 9 ? 'var(--g-hot)' : fill;
       blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.45 + .55 * i / count).toFixed(2)}" />`);
     }
   }
@@ -2055,10 +2063,10 @@ host.onReady((ctx) => {
         // test's same-origin frame.
         if (typeof host.writeClipboard === 'function') await host.writeClipboard(text);
         else await navigator.clipboard.writeText(text);
-        flash(ui.footCopy, 'copied');
+        flash(ui.footCopy, 'Copied');
       } catch (error) {
         ui.footCopy.title = String(error?.message ?? error);
-        flash(ui.footCopy, 'copy failed');
+        flash(ui.footCopy, 'Copy failed');
       }
     });
     // The limits load once; until they do the chip cannot open a form that
@@ -2083,7 +2091,7 @@ host.onReady((ctx) => {
     });
     ui.footCeiling.addEventListener('click', () => {
       ceilingMode = ceilingMode === 'session' ? 'turn' : 'session';
-      ui.footCeiling.textContent = ceilingMode === 'turn' ? 'turn peak' : 'tree peak';
+      ui.footCeiling.textContent = ceilingMode === 'turn' ? 'Turn peak' : 'Tree peak';
       if (current) drawLive(current);
     });
     const inspectStep = (event) => {
