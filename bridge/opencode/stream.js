@@ -36,16 +36,35 @@ export function parseTimings(value) {
   return { tokens, ms, tps };
 }
 
+/**
+ * The same figures as oMLX hands them. It writes no `timings`; its final
+ * `usage` chunk — asked for with `stream_options: { include_usage: true }` —
+ * carries the completion tokens, the generation seconds and the rate it
+ * worked out, and its own chat window shows that same rate when the reply
+ * lands.
+ */
+export function parseUsage(value) {
+  if (!object(value)) return null;
+  const tokens = value.completion_tokens ?? value.output_tokens;
+  const tps = value.generation_tokens_per_second;
+  const seconds = value.generation_duration;
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) return null;
+  if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0 || tps > 5_000) return null;
+  const ms = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
+    ? Math.round(seconds * 1000) : Math.round((tokens / tps) * 1000);
+  return { tokens, ms, tps };
+}
+
 // This parser sees bytes already requested by the downstream consumer. It never
 // starts a second reader/tee, buffers a whole reply, or changes a response byte.
 //
 // Until the reply starts it reads the prompt's progress. After that it only
-// looks for the engine's closing `timings`, and parses no frame that does not
-// name them.
+// looks for the engine's closing figures — its `timings`, or oMLX's `usage` —
+// and parses no frame that does not name them.
 export function observeStream(response, { metadata, store, signal, live = null, onClose = () => {}, onObserver = () => {} }) {
   if (!response.body || !response.ok || !response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) return response;
   const reader = response.body.getReader(), decoder = new TextDecoder();
-  let buffer = '', frame = [], frameSize = 0, previous, responseModelKey, ended = false, writing = false, stopLive = null;
+  let buffer = '', frame = [], frameSize = 0, previous, responseModelKey, ended = false, writing = false, progressFrame = false, stopLive = null;
   const finish = () => {
     if (ended) return;
     ended = true; buffer = ''; frame = []; frameSize = 0;
@@ -55,13 +74,13 @@ export function observeStream(response, { metadata, store, signal, live = null, 
   const startWriting = () => {
     // The prompt is read: its progress goes, and the observer stays for the end.
     writing = true; previous = undefined; store.remove(metadata.requestID);
-    // The engine's own counters replace the character estimate while it writes.
-    if (live) stopLive = createLivePoller({ ...live, store, metadata });
   };
   const closing = body => {
     // Chat completions and Anthropic's messages carry them at the top of the
-    // closing frame; the Responses API inside the finished response.
-    const timings = parseTimings(body.timings ?? (object(body.response) ? body.response.timings : undefined));
+    // closing frame; the Responses API inside the finished response. oMLX
+    // names them in its closing `usage` chunk instead.
+    const timings = parseTimings(body.timings ?? (object(body.response) ? body.response.timings : undefined))
+      ?? parseUsage(body.usage ?? (object(body.response) ? body.response.usage : undefined));
     if (!timings) return false;
     // Kept under its own id so the end of the stream does not take it away: the
     // service claims it for the step that asked, and it expires on its own.
@@ -74,7 +93,7 @@ export function observeStream(response, { metadata, store, signal, live = null, 
     if (ended || !frame.length) { frame = []; frameSize = 0; return; }
     const data = frame.join('\n'); frame = []; frameSize = 0;
     if (data === '[DONE]') { finish(); return; }
-    if (writing && !data.includes('"timings"')) return;
+    if (writing && !data.includes('"timings"') && !data.includes('"usage"')) return;
     let body;
     try { body = JSON.parse(data); } catch { finish(); return; }
     if (!object(body)) return;
@@ -89,6 +108,7 @@ export function observeStream(response, { metadata, store, signal, live = null, 
     if (!Object.hasOwn(body, 'prompt_progress')) return;
     const progress = parseProgress(body.prompt_progress, previous);
     if (!progress) { finish(); return; }
+    progressFrame = true;
     previous = progress; store.update({ ...metadata, ...(responseModelKey ? { responseModelKey } : {}), ...progress });
   };
   const feed = bytes => {
@@ -109,6 +129,11 @@ export function observeStream(response, { metadata, store, signal, live = null, 
     }
     if (buffer.length + frameSize > MAX_FRAME_BYTES) finish();
   };
+  // The engine's counters are read from the first byte: oMLX reports the
+  // prompt it is reading there too, before any frame names its progress. A
+  // frame's own progress wins once one appears, and the poller keeps to the
+  // rate after that.
+  if (live) stopLive = createLivePoller({ ...live, store, metadata, progressAllowed: () => !progressFrame });
   onObserver(finish);
   signal?.addEventListener('abort', finish, { once: true });
   if (signal?.aborted) finish();

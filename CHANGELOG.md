@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.1.2
+
+- The trace line's left edge fades out again, as in 1.6: a short recording
+  arrives from the window's past instead of starting at a hard edge.
+- For replies through oMLX, Gauge now shows oMLX's own numbers. The landed
+  figure is read from the closing `usage` chunk it already streams — the same
+  tokens and tok/s its chat window prints — asked for with
+  `stream_options: { include_usage: true }`, on oMLX origins only; llama.cpp
+  and Splash keep their `timings` frames. The live rate moves on oMLX's own
+  3 s window instead of the last 400 ms.
+- While a prompt is being read, oMLX-hosted models now show its progress too:
+  Gauge reads the same per-request rows oMLX's own dashboard shows (the
+  active-models card on `/admin/api/stats`), and falls back to the pool's
+  totals when those rows are absent. Measured on this Mac: a 17,672-token
+  prompt read with live progress, and a reply that landed at the same 29.11
+  tok/s oMLX reported.
+
 ## 3.1.1
 
 - At rest the needle parks at zero and the arc goes dark, so an idle chat no

@@ -198,9 +198,23 @@ try {
     });
     await statusFrame.waitForFunction(() => {
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
-      const column = canvas.getContext('2d').getImageData(0, 0, 2, canvas.height).data;
+      const x = Math.round(canvas.width * .12);
+      const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
       return column.some((value, i) => i % 4 === 3 && value > 0);
     });
+    // The left edge fades out instead of starting at a hard edge.
+    const fadeInk = await statusFrame.evaluate(() => {
+      const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
+      const ctx = canvas.getContext('2d');
+      const peak = x => {
+        const column = ctx.getImageData(x, 0, 1, canvas.height).data;
+        let top = 0;
+        for (let i = 3; i < column.length; i += 4) top = Math.max(top, column[i]);
+        return top;
+      };
+      return { edge: peak(0), middle: peak(Math.round(canvas.width * .5)) };
+    });
+    assert.ok(fadeInk.middle > 0 && fadeInk.edge < fadeInk.middle, `left fade ${JSON.stringify(fadeInk)}`);
     await page.unroute('**/sample?**');
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
@@ -265,7 +279,8 @@ try {
     });
     await statusFrame.waitForFunction(() => {
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
-      const column = canvas.getContext('2d').getImageData(1, 0, 1, canvas.height).data;
+      const x = Math.round(canvas.width * .12);
+      const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
       return column.some((value, i) => i % 4 === 3 && value > 0);
     });
     await page.unroute('**/sample?**');

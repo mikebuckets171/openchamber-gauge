@@ -1,18 +1,21 @@
-// Gauge's OpenCode helper: prompt progress from a llama.cpp engine, nothing else.
+// Gauge's OpenCode helper: prompt progress and engine figures from a local engine.
 //
 // Ported from MLX Scope 6.0's helper (bridge/opencode, MIT) with its chat-delivery
-// observer removed. On a streaming request to a local llama.cpp engine it adds the
-// engine's own documented `return_progress: true` option, watches the same response
-// for `prompt_progress` frames until output starts, and writes `{ total, cache,
+// observer removed. On a streaming request to a local engine it adds the engine's
+// own documented options — `return_progress: true`, and for oMLX also
+// `stream_options: { include_usage: true }` — watches the same response for
+// `prompt_progress` frames until output starts, and writes `{ total, cache,
 // processed }` per request to ~/.cache/gauge/prompt-progress. It then watches on to
-// the reply's last frame for the engine's own `timings` (tokens, time, rate) and
-// writes those for the step that asked. Gauge's service reads
-// that file. Which engines may be asked is `providers.js`'s question: a name that
-// says llama.cpp or Splash, or an engine whose own `/props` says so. No prompt,
-// reply, header, key or raw session id is saved.
+// the reply's last frame for the engine's own figures: llama.cpp's `timings`
+// (tokens, time, rate) or oMLX's closing `usage`, whose rate is the number oMLX
+// itself displays. Gauge's service reads that file. Which engines may be asked is
+// `providers.js`'s question: a name that says llama.cpp or Splash, or an engine
+// whose own `/props` says so. No prompt, reply, header, key or raw session id is
+// saved.
 import { randomUUID } from 'node:crypto';
 import { createStore, key } from './store.js';
 import { observeStream } from './stream.js';
+import { resolveEngine } from './live.js';
 import { createProgressLookup, progressEndpoint } from './providers.js';
 
 const SHARED = Symbol.for('gauge.prompt-progress.1');
@@ -61,7 +64,7 @@ async function jsonBody(request) {
   } catch { return null; } finally { reader.releaseLock(); }
 }
 
-export function makePlugin({ storeFactory = createStore, shared = globalThis, warn = message => console.warn(message), probe } = {}) {
+export function makePlugin({ storeFactory = createStore, shared = globalThis, warn = message => console.warn(message), probe, fetchImpl = fetch } = {}) {
   return {
     id: 'gauge-prompt-progress',
     async setup(ctx) {
@@ -96,6 +99,19 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
         }
       };
       const hook = async (...args) => { registrations.push(await ctx.session.hook(...args)); };
+      // Which engine sits at a provider's origin: asked once per origin, since
+      // the answer decides which option Gauge adds to the request. A request
+      // never waits for a slow engine — the answer arrives for the next one.
+      const KIND_TTL_MS = 60_000, FIRST_LOOK_MS = 1_000, engineKinds = new Map();
+      const engineKind = async (target, event) => {
+        const hit = engineKinds.get(target.origin);
+        const entry = hit && Date.now() - hit.at < KIND_TTL_MS ? hit
+          : { at: Date.now(), value: resolveEngine(target.origin, event.request.headers, event.model.id, { fetchImpl })
+            .then(found => found?.kind ?? null, () => null) };
+        engineKinds.set(target.origin, entry);
+        const soon = new Promise(resolve => { const timer = setTimeout(() => resolve(null), FIRST_LOOK_MS); timer.unref?.(); });
+        return await Promise.race([entry.value, soon]);
+      };
       try {
         const filter = config ? [{ providerID: config.providerID }] : [];
         await hook('http.request', async event => {
@@ -105,7 +121,16 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
           const body = await jsonBody(event.request);
           if (!body || body.stream !== true || event.request.signal.aborted) return;
           const headers = new Headers(event.request.headers); headers.delete('content-length');
-          event.request = new Request(event.request, { headers, body: JSON.stringify({ ...body, return_progress: true }) });
+          const additions = { return_progress: true };
+          // oMLX answers no progress frames and no `timings` for a Splash-hosted
+          // model, but its usage chunk carries the very figures its own chat
+          // window shows; asking for it is what makes Gauge's landed number match.
+          if (await engineKind(target, event) === 'omlx') {
+            const asked = body.stream_options !== null && typeof body.stream_options === 'object' && !Array.isArray(body.stream_options)
+              ? body.stream_options : {};
+            additions.stream_options = { ...asked, include_usage: true };
+          }
+          event.request = new Request(event.request, { headers, body: JSON.stringify({ ...body, ...additions }) });
           prepared.set(event.request, target);
         }, ...filter);
         await hook('http.response', event => {
@@ -116,7 +141,7 @@ export function makePlugin({ storeFactory = createStore, shared = globalThis, wa
           const metadata = { requestID, sessionKey: key('session', event.sessionID), providerID: target.providerID,
             endpointKey: target.endpointKey, modelKey: key('model', event.model.id), kind: event.kind };
           event.response = observeStream(event.response, { metadata, store, signal: event.request.signal,
-            live: { origin: target.origin, headers: event.request.headers, model: event.model.id },
+            live: { origin: target.origin, headers: event.request.headers, model: event.model.id, fetchImpl },
             onObserver: finish => active.set(requestID, finish), onClose: () => active.delete(requestID) });
         }, ...filter);
         return teardown;
