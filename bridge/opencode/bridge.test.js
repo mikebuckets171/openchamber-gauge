@@ -191,7 +191,9 @@ test('an oMLX origin is also asked for its usage chunk', async () => {
 
 test('an origin that answers slowly is not waited for', async () => {
   const plugin = await setup(memory(), {}, '2.0.25', async () => {
-    await new Promise(resolve => { const timer = setTimeout(resolve, 5_000); timer.unref?.(); });
+    // A ref'd timer: like a real socket, the slow probe itself keeps the loop
+    // alive while the plugin's own race timers stay unref'd.
+    await new Promise(resolve => setTimeout(resolve, 2_000));
     return refusing('http://127.0.0.1:8000');
   });
   const started = Date.now(), input = event();
