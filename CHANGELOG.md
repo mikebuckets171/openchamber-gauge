@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.0.0 · Instrument
+
+- Work Status and the rail use a dial for live output, prompt reading, tools and
+  render progress. A finished reply leaves its average speed and a receipt.
+- The rail has a larger dial, separate chart labels and segmented step meters.
+  Step inspection and chart range controls work with touch. Reduce Motion shows
+  the same readings without the landing animation.
+- Gauge is available in the phone workspace drawer and as a full-screen
+  extension page. The full-screen page uses two columns on wider screens and
+  opens Cost by default.
+- Built with OpenChamber SDK 2.9.1. The extension ID, service permissions and
+  saved readings are unchanged.
+
 ## 2.2.0
 
 - **The live speed is the engine's own number, not an estimate.** While a local
