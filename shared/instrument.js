@@ -84,7 +84,10 @@ export function mountDial(canvas, root) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  /** The ignition envelope: 0→1 in 320ms cubic out, then 1→0 in 630ms. */
+  /**
+   * The ignition envelope (§3): 0→1 in 320ms cubic out, then 1→0 in 630ms. From
+   * 288 to 320 ms it is at least .999, so every tick is lit at the peak.
+   */
   function envelope() {
     if (!Number.isFinite(ig)) return 0;
     return ig < .32 ? ease(ig / .32) : ig < .95 ? 1 - ease((ig - .32) / .63) : 0;
@@ -236,6 +239,15 @@ export function mountDial(canvas, root) {
     drawnKey = '';
     draw(lastTs);
   }
+
+  // The live numbers for proof drivers: the needle spring, the ignition clock
+  // (seconds, null once the envelope has ended) and the lit fraction drawn.
+  canvas.__gaugeDial = () => ({
+    phase, pos, vel, target: targetPos(), ceiling,
+    ig: Number.isFinite(ig) ? ig : null,
+    env: envelope(),
+    lit: phase === 'writing' ? Math.max(pos, envelope()) : null,
+  });
 
   return { set, frame, busy, land, reset, retheme, still };
 }
