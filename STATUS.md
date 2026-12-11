@@ -14,9 +14,12 @@ overshoot, settled in about half a second, fixed 1/240 s substeps), so a landing
 dips past zero and the power-on sweep overshoots the top before it settles.
 
 The live speed is the engine's own counter while a local reply streams
-(Splash `/metrics` decode batches, llama.cpp `/slots` `n_decoded`), read only
-while one request is decoding; the character estimate is the fallback. The
-helper finds the engine behind llama-swap through `/running`.
+(Splash `/metrics` decode batches, llama.cpp `/slots` `n_decoded`, oMLX
+`/api/status` pool totals), read only while one request is decoding; the
+character estimate is the fallback. The helper finds the engine behind
+llama-swap through `/running`, and oMLX through its own `/api/status`. The
+loaded model comes from Splash's serve records, with the launcher's lock when
+oMLX's engine answers 401.
 
 The dial updates the two existing views. The phone rail and full-screen page
 reuse the same bundle. The browser fixtures cover the display and gestures

@@ -3,9 +3,10 @@
 // Gauge's headline used to be an estimate: characters over a learned ratio.
 // A local engine already knows how many tokens it has decoded, so this reads
 // that number instead. Splash reports it in `/metrics` as decode batches by
-// width; llama.cpp reports it per slot in `/slots`. Both are read only while
-// exactly one request is decoding, so the rate belongs to this reply and not
-// to another chat sharing the engine.
+// width; llama.cpp reports it per slot in `/slots`. oMLX, which fronts one
+// Splash engine per model, reports the pool's own totals in `/api/status`.
+// Each is read only while exactly one request is decoding, so the rate belongs
+// to this reply and not to another chat sharing the engine.
 //
 // Nothing here starts inference, changes a request or keeps a prompt. The
 // counters are server-wide; the poller subtracts its own baseline and writes
@@ -82,6 +83,21 @@ const text = async (response) => {
 const isSplashStatus = (value) => value !== null && typeof value === 'object'
   && typeof value.schema_version === 'number' && typeof value.ready === 'boolean';
 
+/**
+ * oMLX's `/api/status`: the pool's counters, not one engine's. `active_requests`
+ * is every request the pool is serving, and `total_completion_tokens` is the
+ * pool's running total, so a delta is this reply's only while one is active.
+ */
+const isOmlxStatus = (value) => value !== null && typeof value === 'object'
+  && value.status === 'ok' && typeof value.version === 'string'
+  && Number.isSafeInteger(value.active_requests) && value.active_requests >= 0
+  && Number.isSafeInteger(value.total_completion_tokens) && value.total_completion_tokens >= 0;
+
+export function parseOmlxStatus(value) {
+  if (!isOmlxStatus(value)) return null;
+  return { tokens: value.total_completion_tokens, active: value.active_requests };
+}
+
 const isLlamaProps = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && typeof value.src !== 'string' && (value.error === null || typeof value.error !== 'object')
   && (typeof value.total_slots === 'number' || Array.isArray(value.slots)
@@ -90,9 +106,10 @@ const isLlamaProps = (value) => value !== null && typeof value === 'object' && !
 /**
  * The engine behind a provider's `/v1` origin.
  *
- * A provider may point at the engine itself (Splash or llama.cpp) or at
- * llama-swap in front of it. llama-swap's `/running` names the upstream it
- * spawned, and the request's own headers carry the key it needs.
+ * A provider may point at the engine itself (Splash or llama.cpp), at oMLX in
+ * front of Splash, or at llama-swap in front of either. oMLX answers its own
+ * `/api/status` with the provider's key; llama-swap's `/running` names the
+ * upstream it spawned, and the request's own headers carry the key it needs.
  */
 export async function resolveEngine(origin, headers, model, { fetchImpl = fetch, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const get = (url, requestHeaders) => fetchImpl(url, {
@@ -102,6 +119,8 @@ export async function resolveEngine(origin, headers, model, { fetchImpl = fetch,
   if (isSplashStatus(direct)) return { kind: 'splash', base: origin };
   const props = await get(`${origin}/props`, { Accept: 'application/json' });
   if (isLlamaProps(props)) return { kind: 'llama', base: origin };
+  const omlx = await get(`${origin}/api/status`, headers);
+  if (isOmlxStatus(omlx)) return { kind: 'omlx', base: origin };
   const running = await get(`${origin}/running`, headers);
   const rows = Array.isArray(running?.running) ? running.running : [];
   const row = rows.find((item) => item && (item.model === model || item.name === model)) ?? rows[0];
@@ -147,6 +166,11 @@ export function createLivePoller({
         .then(text).catch(() => null);
       return body === null ? null : parseSplashMetrics(body);
     }
+    if (engine.kind === 'omlx') {
+      const body = await fetchImpl(`${engine.base}/api/status`, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+        .then(json).catch(() => null);
+      return body === null ? null : parseOmlxStatus(body);
+    }
     const body = await fetchImpl(`${engine.base}/slots`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
       .then(json).catch(() => null);
     return body === null ? null : parseLlamaSlots(body);
@@ -171,7 +195,8 @@ export function createLivePoller({
       const reading = await sample();
       if (stopped) return;
       if (reading) {
-        const active = engine.kind === 'splash' ? reading.decoding : reading.processing;
+        const active = engine.kind === 'splash' ? reading.decoding
+          : engine.kind === 'omlx' ? reading.active : reading.processing;
         const at = now();
         if (baseline === null) baseline = reading.tokens;
         // Only one request decoding: the rate is this reply's, not another chat's.

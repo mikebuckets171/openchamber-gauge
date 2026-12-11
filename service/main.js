@@ -731,6 +731,24 @@ var parseServeRecord = (file, body) => {
     return null;
   return { port, pid };
 };
+var parseServeLock = (file, body) => {
+  const name = /^serve-(\d{1,5})\.lock$/.exec(file);
+  if (!name)
+    return null;
+  const port = Number(name[1]);
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535)
+    return null;
+  const record = body;
+  if (!record || record.port !== port)
+    return null;
+  const pid = record.pid;
+  if (!Number.isSafeInteger(pid) || pid <= 0)
+    return null;
+  const model = record.model;
+  if (typeof model !== "string" || !model.trim())
+    return null;
+  return { port, pid, model: model.trim() };
+};
 var parseSplashStatus = (body) => {
   const doc = body;
   if (!doc || doc.ready !== true)
@@ -762,10 +780,14 @@ var parseSplashStatus = (body) => {
 var splitModelName = (model) => {
   const trimmed = model.trim();
   const colon = trimmed.lastIndexOf(":");
-  const quant = colon > 0 ? trimmed.slice(colon + 1) : "";
+  const variant = colon > 0 ? trimmed.slice(colon + 1) : "";
   const base = (colon > 0 ? trimmed.slice(0, colon) : trimmed).replace(/-GGUF$/i, "");
   const slash = base.indexOf("/");
-  const name = slash > 0 && !base.slice(slash + 1).includes("/") ? base.slice(slash + 1) : base;
+  let name = slash > 0 && !base.slice(slash + 1).includes("/") ? base.slice(slash + 1) : base;
+  const omlx = trimmed.startsWith("omlx/");
+  if (omlx)
+    name = name.replace(/-[0-9a-f]{8}$/i, "");
+  const quant = omlx && variant === "split" ? "" : variant;
   return { name, quant: /^[A-Za-z0-9_.-]{1,32}$/.test(quant) ? quant : null };
 };
 var readJsonFile = (file) => {
@@ -776,6 +798,13 @@ var readJsonFile = (file) => {
     return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
     return null;
+  }
+};
+var recordTime = (dir, name) => {
+  try {
+    return Math.round(fs.statSync(path.join(dir, name)).mtimeMs);
+  } catch {
+    return 0;
   }
 };
 var processAlive = (pid) => {
@@ -807,7 +836,7 @@ var fetchSplashStatus = async (port) => {
 var discoverSplash = async (dir = SPLASH_RUNTIME_DIR, read = fetchSplashStatus) => {
   let names;
   try {
-    names = fs.readdirSync(dir).filter((name) => name.startsWith("serve-") && name.endsWith(".json")).slice(0, 16);
+    names = fs.readdirSync(dir).filter((name) => name.startsWith("serve-") && name.endsWith(".json")).map((name) => ({ name, at: recordTime(dir, name) })).sort((a, b) => b.at - a.at).slice(0, 16).map((entry) => entry.name);
   } catch {
     return [];
   }
@@ -819,11 +848,17 @@ var discoverSplash = async (dir = SPLASH_RUNTIME_DIR, read = fetchSplashStatus) 
     if (!processAlive(record.pid))
       continue;
     const status = await read(record.port);
-    if (!status)
+    if (status) {
+      if (status.pid !== record.pid || status.port !== record.port)
+        continue;
+      found.push(status);
       continue;
-    if (status.pid !== record.pid || status.port !== record.port)
+    }
+    const lockName = `serve-${record.port}.lock`;
+    const lock = parseServeLock(lockName, readJsonFile(path.join(dir, lockName)));
+    if (!lock || lock.pid !== record.pid || !lock.model.startsWith("omlx/"))
       continue;
-    found.push(status);
+    found.push({ pid: record.pid, port: record.port, model: lock.model, startedAt: recordTime(dir, lockName), serving: false });
   }
   return found;
 };
