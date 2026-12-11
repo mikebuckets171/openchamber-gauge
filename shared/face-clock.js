@@ -66,8 +66,9 @@ export function mountClock(button, onWindow, root) {
       else ctx.rect(x0, HEIGHT - 2, w, 2);
       ctx.fill();
     }
-    if (visible.length < 2) {
-      // No curve to draw: the settled line along the floor, as before.
+    if (resting || visible.length < 2) {
+      // Nothing written, or no curve to draw: a line along the whole floor,
+      // however short the recording is.
       ctx.beginPath();
       ctx.moveTo(0, HEIGHT - BOTTOM);
       ctx.lineTo(width, HEIGHT - BOTTOM);

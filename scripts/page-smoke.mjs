@@ -196,6 +196,21 @@ try {
     await railFrame.waitForFunction(r => window.gaugeMotionProbe.readings >= r + 2, end);
     assert.equal(await chart.getAttribute('d'), beforeChart);
     assert.equal(await sparkShot(), beforeSpark);
+    // A short recording with nothing written still rests on a line across the whole clock.
+    await page.route('**/sample?**', async route => {
+      const reply = await route.fetch(), state = await reply.json();
+      const series = state.series, keep = 8;
+      if (series.d) series.d = series.d.slice(-keep);
+      else series.t0 += (series.v.length - keep) * series.step;
+      series.v = Array(keep).fill(0);
+      await route.fulfill({ json: state });
+    });
+    await statusFrame.waitForFunction(() => {
+      const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
+      const column = canvas.getContext('2d').getImageData(1, 0, 1, canvas.height).data;
+      return column.some((value, i) => i % 4 === 3 && value > 0);
+    });
+    await page.unroute('**/sample?**');
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
     await page.route('**/sample?**', async route => {

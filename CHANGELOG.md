@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.1
+
+- The line under the dial runs the whole width again when nothing was written in
+  its window. After a short reply it had shrunk to a stub at the right edge.
+
 ## 3.0.0 · Instrument
 
 - Work Status and the rail use a dial for live output, prompt reading, tools and

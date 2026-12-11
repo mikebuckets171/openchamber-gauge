@@ -1,6 +1,6 @@
 # Gauge
 
-Release: **3.0.0 — Instrument**, built on Token Meter v2.1.1, with
+Release: **3.0.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
