@@ -6093,6 +6093,10 @@ var turnFigures = (now) => {
   let lastId = "";
   let source = "tokens";
   let anyEngine = false;
+  let engineTokens = 0;
+  let engineMs = 0;
+  let allEngine = true;
+  let counted = 0;
   for (const id of turnStepOrder) {
     const step = steps2.get(id);
     if (!step)
@@ -6103,6 +6107,12 @@ var turnFigures = (now) => {
     tokens += figure.tokens;
     ms += figure.tokens / figure.tps * 1000;
     anyEngine = anyEngine || figure.source === "engine";
+    counted += 1;
+    if (figure.source === "engine") {
+      engineTokens += figure.tokens;
+      engineMs += figure.tokens / figure.tps * 1000;
+    } else
+      allEngine = false;
     last = figure;
     lastId = id;
   }
@@ -6110,7 +6120,8 @@ var turnFigures = (now) => {
     return null;
   if (anyEngine && last.source === "engine")
     source = "engine";
-  return { average: { tps: tokens / (ms / 1000), tokens, source }, last, lastId };
+  const engineAverage = allEngine && counted > 0 && engineMs >= 1 ? { tps: engineTokens / (engineMs / 1000), tokens: engineTokens, source: "engine" } : null;
+  return { average: { tps: tokens / (ms / 1000), tokens, source }, last, lastId, engineAverage };
 };
 var patchLastStep = (sessionId, endedAt, step) => {
   const state = sessionStates.get(sessionId);
@@ -6159,7 +6170,7 @@ var finalizeTurn = (now) => {
   if (sum || figures) {
     const turnCache = snapshotTurnCache();
     const writeMs = sum ? sum.netMs : 0;
-    const average = figures?.average ?? null;
+    const average = figures?.engineAverage ?? figures?.average ?? null;
     lastTurn = {
       tokensPerSecond: average ? average.tps : sum.tokens / (sum.netMs / 1000),
       source: average ? average.source === "estimate" ? "estimate" : "tokens" : sum.real ? "tokens" : "estimate",
@@ -6171,6 +6182,7 @@ var finalizeTurn = (now) => {
       cache: turnCache,
       split: turnSplit(now, writeMs),
       askMs: Math.round(turnWaitMs),
+      engineAverage: Boolean(figures?.engineAverage),
       ...figures ? { lastStep: { tps: figures.last.tps, source: figures.last.source, key: timelineKey(figures.lastId) } } : {}
     };
     const lastId = [...turnStepOrder].reverse().find((id) => steps2.get(id)?.endAt !== null);

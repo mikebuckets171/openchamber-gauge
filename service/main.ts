@@ -201,6 +201,8 @@ type TurnResult = {
   askMs?: number;
   /** The speed the reply ended at: its last step's. What the headline keeps once the turn is over. */
   lastStep?: { tps: number; source: 'engine' | 'tokens' | 'estimate'; key?: string };
+  /** True when `tokensPerSecond` is the engine's own token-weighted mean over every step. */
+  engineAverage?: boolean;
 };
 
 type WaitingKind = 'permission' | 'question';
@@ -2080,13 +2082,19 @@ const headlineFor = (state: SessionState, now: number): StepFigure | null => {
 const headlineFigure = (now: number): StepFigure | null => headlineFor(activeSession, now);
 
 /** The turn's speeds: every step that has one, the reply's average over them, and the last. */
-const turnFigures = (now: number): { average: StepFigure; last: StepFigure; lastId: string } | null => {
+const turnFigures = (now: number): { average: StepFigure; last: StepFigure; lastId: string; engineAverage: StepFigure | null } | null => {
   let tokens = 0;
   let ms = 0;
   let last: StepFigure | null = null;
   let lastId = '';
   let source: StepFigure['source'] = 'tokens';
   let anyEngine = false;
+  // The engine's own figures, weighted by their tokens: what the engine says it
+  // did per request, which is the number its own window shows.
+  let engineTokens = 0;
+  let engineMs = 0;
+  let allEngine = true;
+  let counted = 0;
   for (const id of turnStepOrder) {
     const step = steps.get(id);
     if (!step) continue;
@@ -2096,12 +2104,20 @@ const turnFigures = (now: number): { average: StepFigure; last: StepFigure; last
     tokens += figure.tokens;
     ms += (figure.tokens / figure.tps) * 1000;
     anyEngine = anyEngine || figure.source === 'engine';
+    counted += 1;
+    if (figure.source === 'engine') {
+      engineTokens += figure.tokens;
+      engineMs += (figure.tokens / figure.tps) * 1000;
+    } else allEngine = false;
     last = figure;
     lastId = id;
   }
   if (!last || !(ms >= 1)) return null;
   if (anyEngine && last.source === 'engine') source = 'engine';
-  return { average: { tps: tokens / (ms / 1000), tokens, source }, last, lastId };
+  const engineAverage = allEngine && counted > 0 && engineMs >= 1
+    ? { tps: engineTokens / (engineMs / 1000), tokens: engineTokens, source: 'engine' as const }
+    : null;
+  return { average: { tps: tokens / (ms / 1000), tokens, source }, last, lastId, engineAverage };
 };
 
 /** A turn that ended before its last step's engine figure was written: give it that figure when it lands. */
@@ -2167,7 +2183,10 @@ const finalizeTurn = (now: number): void => {
     // The receipt's writing slice stays the time words were arriving; the
     // speeds are the steps' own.
     const writeMs = sum ? sum.netMs : 0;
-    const average = figures?.average ?? null;
+    // The hero's average is the engine's own token-weighted mean when every
+    // step of the reply has one: the figure the engine's window shows. A reply
+    // with a timed step keeps the mixed average, and its label is unchanged.
+    const average = figures?.engineAverage ?? figures?.average ?? null;
     lastTurn = {
       tokensPerSecond: average ? average.tps : sum!.tokens / (sum!.netMs / 1000),
       source: average ? (average.source === 'estimate' ? 'estimate' : 'tokens') : (sum!.real ? 'tokens' : 'estimate'),
@@ -2179,6 +2198,7 @@ const finalizeTurn = (now: number): void => {
       cache: turnCache,
       split: turnSplit(now, writeMs),
       askMs: Math.round(turnWaitMs),
+      engineAverage: Boolean(figures?.engineAverage),
       ...(figures ? { lastStep: { tps: figures.last.tps, source: figures.last.source, key: timelineKey(figures.lastId) } } : {}),
     };
     // The last step's own figure can land a moment after the turn ends.

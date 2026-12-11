@@ -116,10 +116,9 @@ export function mountClock(button, onWindow, root) {
     if (visible[0].v === 0 && xy[0].x > .5) xy.unshift({ x: 0, y: HEIGHT - BOTTOM });
     // A stopped recording ends on the floor even while its earlier points ease.
     if (visible.at(-1).v === 0) xy.at(-1).y = HEIGHT - BOTTOM;
-    const colour = shade();
     const area = ctx.createLinearGradient(0, 0, 0, HEIGHT);
-    area.addColorStop(0, rgba(colour, .30));
-    area.addColorStop(1, rgba(colour, 0));
+    area.addColorStop(0, rgba(palette.write, .30));
+    area.addColorStop(1, rgba(palette.write, 0));
     ctx.beginPath();
     strokeCurve(xy);
     ctx.lineTo(xy.at(-1).x, HEIGHT);
@@ -127,9 +126,33 @@ export function mountClock(button, onWindow, root) {
     ctx.closePath();
     ctx.fillStyle = area;
     ctx.fill();
+    // The line keeps the colour of what happened then; only the head takes the
+    // colour of the phase running now.
     const line = ctx.createLinearGradient(0, 0, width, 0);
-    line.addColorStop(0, rgba(colour, .25));
-    line.addColorStop(1, rgba(colour, 1));
+    const cuts = [];
+    for (const [start, stop] of bands ?? []) {
+      const a = Math.max(from, start), b = Math.min(from + span, stop);
+      if (b > a) cuts.push([(a - from) * width / span, 'read'], [(b - from) * width / span, 'write']);
+    }
+    const doing = state?.doing;
+    if (doing?.kind === 'tool' || doing?.kind === 'compaction') {
+      const a = Math.max(from, from + span - doing.ms);
+      if (from + span > a) {
+        cuts.push([(a - from) * width / span, doing.kind === 'tool' ? 'tool' : 'read'],
+          [width, 'write']);
+      }
+    }
+    cuts.sort((p, q) => p[0] - q[0]);
+    let ink = 'write';
+    const stop = (at, name) => line.addColorStop(Math.max(0, Math.min(1, at / width)), rgba(palette[name], .25 + .75 * Math.min(1, at / width)));
+    stop(0, ink);
+    for (const [x, kind] of cuts) {
+      if (kind === ink) continue;
+      stop(x, ink);
+      stop(x, kind);
+      ink = kind;
+    }
+    stop(width, ink);
     ctx.beginPath();
     strokeCurve(xy);
     ctx.strokeStyle = resting ? rgba(palette.muted, .8) : line;
@@ -141,8 +164,11 @@ export function mountClock(button, onWindow, root) {
     if (live && !resting) {
       const tip = xy.at(-1);
       const x = Math.min(tip.x, width - 4);
+      const head = doing?.kind === 'tool' ? palette.tool
+        : state?.gauge?.prompt || state?.gauge?.reading ? palette.read
+          : state?.gauge?.render && state?.status === 'idle' ? palette.render : palette.write;
       for (const [radius, alpha] of [[5.5, .22], [2.2, 1]]) {
-        ctx.fillStyle = rgba(colour, alpha);
+        ctx.fillStyle = rgba(head, alpha);
         ctx.beginPath();
         ctx.arc(x, tip.y, radius, 0, 7);
         ctx.fill();
@@ -202,7 +228,8 @@ export function mountClock(button, onWindow, root) {
     const bands = state.gauge?.bands;
     const next = [seconds, end ?? '', width, canvas.width, canvas.height, phase, resting,
       visible.length, visible[0]?.t ?? 0, visible.at(-1)?.t ?? 0, visible.at(-1)?.v ?? 0,
-      Math.round(ceiling * 10), bands?.length ?? 0, bands?.at(-1)?.[1] ?? 0].join('|');
+      Math.round(ceiling * 10), bands?.length ?? 0, bands?.at(-1)?.[1] ?? 0,
+      state?.doing?.kind ?? '', Math.round((state?.doing?.ms ?? 0) / 1000)].join('|');
     // At rest the picture is compared and drawn only when it changed; while the
     // window slides it is drawn on the cadence above, eased, every time.
     if (!force && !moving && !settle && !changing && next === signature) return;

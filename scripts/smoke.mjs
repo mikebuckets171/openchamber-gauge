@@ -1035,6 +1035,13 @@ check(
     nameless.lastTurn?.lastStep?.source === 'engine' && nameless.lastTurn.lastStep.tps === 46,
     JSON.stringify(nameless.lastTurn?.lastStep),
   );
+  // D10: with an engine figure on every step, the hero is the engine's own
+  // token-weighted mean — the number its window shows per request.
+  check(
+    'the hero average is the engine\'s own token-weighted mean when every step has one',
+    nameless.lastTurn?.engineAverage === true && nameless.lastTurn.tokensPerSecond === 46,
+    JSON.stringify({ average: nameless.lastTurn?.tokensPerSecond, engineAverage: nameless.lastTurn?.engineAverage }),
+  );
   const LATE_CLOUD = 'ses_nameless_cloud';
   ev('session.created', { sessionID: LATE_CLOUD });
   for (let i = 0; i < 13; i += 1) {

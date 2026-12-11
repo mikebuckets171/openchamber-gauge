@@ -25,7 +25,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 6px;
   width: 100%;
   min-height: 60px;
   margin: 0;
@@ -61,18 +61,38 @@
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
   color: var(--oc-muted, #888);
-  transition: color .35s ease;
-  /* A counter's window: digits roll in and out of it, never over the words. */
-  clip-path: inset(0 -3px);
+  transition: color .3s ease;
+  /* The digits roll inside their own windows, so the line needs no clip. */
+  white-space: nowrap;
 }
 .value:not(.stale) { color: var(--oc-fg, inherit); }
 #root[data-phase="reading"] .value { color: var(--g-read); }
+#root[data-phase="tool"] .value { color: var(--g-tool); }
+#root[data-phase="compaction"] .value,
+#root[data-phase="chase-read"] .value { color: var(--g-read); }
 #root[data-phase="render"] .value { color: var(--g-render); }
-/* No fade into writing: it would show the new speed in the last phase's colour. */
-#root[data-phase="writing"] .value { transition: none; }
-.d { display: inline-block; position: relative; }
-/* The character that just left, drawn outside the node's text. */
-.d[data-was]::after { content: attr(data-was); position: absolute; left: 0; top: 0; opacity: 0; pointer-events: none; }
+/* One digit's window: the glyph rolls through it and is clipped at both ends,
+   with a two-pixel fade so an edge never reads as a cut. */
+.d {
+  display: inline-block;
+  position: relative;
+  clip-path: inset(0);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 2px, #000 calc(100% - 2px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 2px, #000 calc(100% - 2px), transparent 100%);
+}
+.d .g { display: inline-block; }
+/* The glyph that just left, drawn outside the node's text. */
+.d::after { content: attr(data-was); position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.d.roll .g { animation: roll-in 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
+.d.roll::after { animation: roll-out 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
+@keyframes roll-in {
+  from { opacity: 0; transform: translateY(calc(var(--dir, 1) * 100%)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes roll-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(calc(var(--dir, 1) * -100%)); }
+}
 .unit { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
 .state {
   display: block;
@@ -169,13 +189,23 @@
    one starts. Values lead; the words stay quiet. */
 .receipt {
   position: relative;
-  height: 26px;
+  display: grid;
+  grid-template-rows: 0fr;
   overflow: hidden;
   color: var(--oc-muted, #888);
   font-size: 12.5px;
   line-height: 26px;
   white-space: nowrap;
+  transition: grid-template-rows 320ms cubic-bezier(.2, .8, .2, 1);
 }
+.receipt[data-open] { grid-template-rows: 1fr; }
+.receipt-in {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 200ms ease 60ms;
+}
+.receipt[data-open] .receipt-in { opacity: 1; }
 .receipt b { color: var(--oc-fg, inherit); font-weight: 500; }
 /* The rows fold as one: the grid opens, each line enters a beat after the
    last. A memory alarm keeps its row while the rest stay folded away. */

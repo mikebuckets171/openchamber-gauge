@@ -85,7 +85,7 @@ function paint(nodes, data) {
       continue;
     }
     if (cell.key === 'cacheHitRate') {
-      node.value.firstChild.textContent = prompt > 0 ? percent(raw, 2) : '—';
+      node.value.firstChild.textContent = prompt > 0 ? percent(raw, 0) : '—';
       node.share.textContent = '';
       continue;
     }

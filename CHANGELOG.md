@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.2.0
+
+- **Reading has its own state.** From the moment you send until the first word,
+  the dial says the prompt is being read: an amber light sweeps the arc and the
+  number counts the seconds. When the engine reports progress, the arc fills to
+  a real percentage. It never shows the previous step's speed while waiting, and
+  never invents a percentage. The same holds after a tool returns.
+- **Prompt reading and speed match oMLX.** Gauge picked oMLX's per-request row
+  by counting rows, so with a second local chat in flight it recorded nothing,
+  or the other chat's prompt. Rows are now matched by `X-oMLX-Request-ID`. On
+  five live replies Gauge's speed equalled oMLX's own to the decimal and the
+  reading time came within 2%. The engine's own prefill time fills in reads
+  shorter than one poll.
+- **A tool shows its running time**, in violet, instead of a bright "0 tok/s";
+  compaction likewise.
+- **Digits roll like an odometer**: each digit is clipped to its own window, so
+  no ghost glyphs sit above the number and no two glyphs overlap mid-roll.
+- **No empty frame when writing starts**: the percentage rolls straight into
+  the speed while the colour eases from amber to blue.
+- The lit arc ends at the needle; the trace keeps the colour of what happened at
+  each moment (writing, reading, tool), and only its head takes the current one.
+- The small dial is no longer cut off on its left edge; the landing receipt
+  slides open instead of pushing the counters down; the entrance draws one
+  needle.
+- One unit (tok/s) and one set of state words everywhere, round chart ticks,
+  whole cache-hit percentages, and the reply average built from the engine's
+  own step figures when every step has one.
+- README rewritten with an animated hero and a picture of each state.
+
 ## 3.1.2
 
 - The trace line's left edge fades out again, as in 1.6: a short recording

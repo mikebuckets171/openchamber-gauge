@@ -11,7 +11,7 @@ const session = 'ses_preview';
 const local = 'Qwen3.8-Flash-Next-GSQ-RCO';
 const cloud = 'gpt-5.5';
 const child = 'ses_preview_child';
-const phases = { prompt: 'Read prompt', write: 'Write', tool: 'Run tool', done: 'Finish', render: 'Render', replay: 'Replay' };
+const phases = { read: 'Read (no %)', readpct: 'Read (%)', prompt: 'Read prompt', write: 'Write', tool: 'Run tool', compact: 'Compact', done: 'Finish', render: 'Render', replay: 'Replay' };
 const theme = { mode: 'dark', tokens: {
   background: '#151618', elevated: '#1d1f22', foreground: '#eeeeef', muted: '#a3a4a8', subtle: '#2a2c30',
   border: '#36383c', hover: '#292b2e', active: '#32353a', selection: '#424751', selectionForeground: '#fff',
@@ -52,7 +52,7 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, historyEnd - (14 - i) * 4500, i);
   if (phase === 'done') finishedStep(root, local, ended, 14);
   root.turnStartedAt = ended - 65_000;
-  root.turnActive = ['prompt', 'write', 'tool'].includes(phase);
+  root.turnActive = ['read', 'readpct', 'prompt', 'write', 'tool', 'compact'].includes(phase);
   root.status = phase === 'tool' ? 'tool' : root.turnActive ? 'streaming' : 'idle';
   // A shell call that has been running for twelve seconds, as the service reads it.
   if (phase === 'tool') {
@@ -74,11 +74,17 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   root.seriesLong = Array.from({ length: 300 }, (_, i) => ({ t: ended - (299 - i) * 1000, sum: values[i % 240], n: 1 }));
   root.seriesWide = Array.from({ length: 360 }, (_, i) => ({ t: ended - (359 - i) * 10_000, sum: values[i % 240], n: 1 }));
   const answer = snapshot(root, now, [root, sub], PRICE_BOOK);
+  if (phase === 'compact') answer.doing = { kind: 'compaction', ms: 40_000 };
   answer.live.charsPerSecond = phase === 'write' ? 168 : 0;
   answer.recording = { state: root.turnActive ? 'live' : 'saved', endedAt: root.turnActive ? null : ended };
   answer.stream = { state: 'open' };
   answer.gauge = {
     prompt: phase === 'prompt' ? { kind: 'primary', total: 20_000, processed: 12_400, timeMs: 3400 } : null,
+    // The service's own reading window: every engine gets one, and only an
+    // engine that reports progress gets a share.
+    reading: phase === 'read' ? { since: now - 12_000, newTokens: null, share: null }
+      : phase === 'readpct' ? { since: now - 3_400, newTokens: 18_000, share: .62 }
+        : null,
     engineTps: root.turnActive ? null : 47.8,
     bands: [[ended - 57_000, ended - 53_000], [ended - 27_000, ended - 24_000],
       ...(phase === 'prompt' ? [[ended - 3400, now]] : [])],
@@ -149,9 +155,9 @@ function page(full, light) {
   }
   play.addEventListener('click', () => {
     if (playback.length) { stopPlayback(); return; }
-    selectPhase('prompt');
+    selectPhase('read');
     play.textContent = 'Pause';
-    playback = [[1800,'write'],[5200,'tool'],[7400,'done']].map(([ms,key]) => setTimeout(() => {
+    playback = [[1800,'readpct'],[3600,'write'],[5600,'tool'],[7600,'read'],[9200,'write'],[11200,'done']].map(([ms,key]) => setTimeout(() => {
       selectPhase(key);
       if (key === 'done') stopPlayback();
     }, ms));

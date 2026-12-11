@@ -60,6 +60,21 @@ export function rateTicks(maximum, height, minGap = 22) {
 }
 
 /**
+ * Round ticks for a linear axis: 0, 25, 50, 75 … up to the ceiling, which keeps
+ * its own label. A rate axis that read 97/73/49/24 was arithmetic, not a scale.
+ */
+export function linearTicks(maximum) {
+  const max = rateCeiling(maximum);
+  const step = max > 50 ? 25 : max > 20 ? 10 : max > 8 ? 5 : max > 2 ? 1 : .5;
+  const ticks = [];
+  for (let value = 0; value < max - step * .4; value += step) {
+    ticks.push({ value, share: value / max, label: rateTickLabel(value) });
+  }
+  ticks.push({ value: max, share: 1, label: rateTickLabel(Math.round(max)) });
+  return ticks;
+}
+
+/**
  * Average and best rate over measured steps: tokens ÷ stream time, and the
  * fastest single step. Steps without a measured span are left out of both, so
  * the two numbers describe the same set of steps.

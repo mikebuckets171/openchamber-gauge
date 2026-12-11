@@ -198,6 +198,8 @@
       .chart[data-chart='live'] {
         overflow: visible;
       }
+      /* The head takes the running phase's colour, easing into it. */
+      .chart [data-n='dot'], .chart [data-n='halo'] { transition: fill .3s ease; }
       .axis {
         display: grid;
         grid-template-columns: auto minmax(0, 1fr) auto;
