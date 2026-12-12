@@ -1,6 +1,6 @@
 # Gauge
 
-Candidate: **3.2.1 — Instrument**, built on Token Meter v2.1.1, with
+Version: **3.2.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
@@ -33,8 +33,7 @@ Both dial and trace stopped repainting after landing.
 
 ## Next
 
-- Merge the reviewed PR, tag 3.2.1 and update the installed extension.
-- On the physical iPhone, check Work Status during prompt reading, a tool and
-  compaction, the Gauge tab in the workspace drawer and the full-screen page
-  under **More**. Browser checks do not settle the phone.
+- After the tagged update, check Work Status on the physical iPhone during
+  prompt reading, a tool and compaction. Check the Gauge tab in the workspace
+  drawer and the full-screen page under **More**.
 - The listing email remains on hold.

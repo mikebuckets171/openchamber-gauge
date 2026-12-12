@@ -23,7 +23,10 @@ try {
         return animate.apply(this, args);
       };
       window.addEventListener('message', event => {
-        if (event.data?.type === 'result' && event.data.payload?.body) probe.readings++;
+        if (event.data?.type === 'result' && event.data.payload?.body) {
+          probe.readings++;
+          probe.seriesLength = JSON.parse(event.data.payload.body).series?.v?.length;
+        }
       });
     });
     await page.goto(url);
@@ -416,7 +419,9 @@ try {
     assert.equal((await fact(status, 'reply').locator('button').innerText()).replace(/\s+/g, ' '),
       'Took 48s · 1,331 tokens');
     // A recording that began inside the window rests on the floor until its
-    // first sample: the line still reaches the left edge.
+    // first sample: the line still reaches the left edge. Wait for the short
+    // series itself: the previous trace can already have ink there. Drain
+    // both guests' outstanding polls before removing each interception.
     await page.route('**/sample?**', async route => {
       const reply = await route.fetch(), state = await reply.json();
       // The feed's series is columnar: offsets `d` from `t0`, values `v`.
@@ -428,6 +433,7 @@ try {
       await route.fulfill({ json: state });
     });
     await statusFrame.waitForFunction(() => {
+      if (window.gaugeMotionProbe.seriesLength !== 60) return false;
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
       const x = Math.round(canvas.width * .12);
       const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
@@ -446,7 +452,7 @@ try {
       return { edge: peak(0), middle: peak(Math.round(canvas.width * .5)) };
     });
     assert.ok(fadeInk.middle > 0 && fadeInk.edge < fadeInk.middle, `left fade ${JSON.stringify(fadeInk)}`);
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     await fact(status, 'reply').getByRole('button').click();
     await fact(status, 'reply').getByText('45.9 tok/s · measured', {exact:true}).waitFor();
     assert.equal(await fact(status, 'reply').getByText(/47\.8 tok\/s/).count(), 0);
@@ -510,12 +516,13 @@ try {
       await route.fulfill({ json: state });
     });
     await statusFrame.waitForFunction(() => {
+      if (window.gaugeMotionProbe.seriesLength !== 8) return false;
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
       const x = Math.round(canvas.width * .12);
       const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
       return column.some((value, i) => i % 4 === 3 && value > 0);
     });
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
     await page.route('**/sample?**', async route => {
@@ -544,7 +551,7 @@ try {
     assert.equal(await status.locator('.totals-grid').isVisible(), false);
     assert.equal(await status.locator('.receipt').isVisible(), false);
     assert.equal(await rail.locator('details[open]').count(), 0);
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     await selectSession({id:'ses_another', model:'splash/test'});
     await status.getByRole('group', { name: 'Session totals' }).waitFor();
     await rail.locator('.totals-grid .cell-value').first().filter({hasText:'18k'}).waitFor();
