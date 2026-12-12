@@ -253,21 +253,25 @@ try {
       const cadence = await statusFrame.evaluate(async () => {
         const value = document.querySelector('#root').shadowRoot.querySelector('.value');
         const until = performance.now() + 3000;
-        // Only intervals between two observed changes say anything: the first
-        // change may land at any point of the hold when sampling begins.
+        // Measure both cadence and legibility over complete readings. A
+        // fixed window can include a final roll but none of its still time.
         let last = value.textContent, prevChange = null;
         const changes = [];
-        let frames = 0, rolling = 0;
+        let frames = 0, rolling = 0, span = 0, moving = 0;
         await new Promise(done => {
-          const step = () => {
-            frames += 1;
-            if (value.parentElement.querySelector('.roll, .previous')) rolling += 1;
+          const step = now => {
             if (value.textContent !== last) {
-              const now = performance.now();
-              if (prevChange !== null) changes.push(now - prevChange);
+              if (prevChange !== null) {
+                changes.push(now - prevChange);
+                frames += span;
+                rolling += moving;
+              }
+              span = moving = 0;
               prevChange = now;
               last = value.textContent;
             }
+            span++;
+            if (value.parentElement.querySelector('.roll, .previous')) moving++;
             if (performance.now() < until) requestAnimationFrame(step); else done();
           };
           requestAnimationFrame(step);
@@ -280,7 +284,7 @@ try {
         assert.ok(gap >= 450, `the headline changed after ${Math.round(gap)} ms`);
       }
       assert.ok(cadence.rolling / cadence.frames <= .4,
-        `the figure rolled in ${(cadence.rolling / cadence.frames * 100).toFixed(0)}% of writing frames`);
+        `the figure rolled in ${cadence.rolling}/${cadence.frames} writing frames: ${JSON.stringify(cadence.changes)}`);
     }
     for (const label of ['5m', '1h', '30s']) {
       await clock.click();
@@ -652,6 +656,22 @@ try {
         });
       }
       await page.unrouteAll({ behavior: 'wait' });
+      // Work Status can stay mounted behind a closed drawer. A zero-width
+      // reading must not resize the host; reopening gets the current height.
+      const strip = page.locator('#status');
+      await strip.evaluate(el => { el.style.width = '0px'; });
+      await page.waitForFunction(() => document.querySelector('#status').contentWindow.innerWidth === 0);
+      const hiddenHeight = await strip.evaluate(el => el.style.height);
+      await pick('Render');
+      await status.locator('.state').filter({ hasText: /render 8 \/ 20/i }).waitFor({ state: 'attached' });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await strip.evaluate(el => el.style.height), hiddenHeight);
+      await strip.evaluate(el => el.style.removeProperty('width'));
+      await page.waitForFunction(() => {
+        const frame = document.querySelector('#status').contentWindow;
+        const box = frame.document.querySelector('#root').getBoundingClientRect();
+        return box.width > 0 && frame.innerHeight === Math.ceil(box.height) + 2;
+      });
     }
     await page.close();
     console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);

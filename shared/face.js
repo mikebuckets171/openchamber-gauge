@@ -78,6 +78,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   // moves four times a second never settles long enough to read.
   const DIGIT_HOLD_MS = 500;
   let digitPending = null, digitAt = 0;
+  let digitFrames = 0, rollingFrames = 0;
   // The service's clock at the last answer, advanced by the time since it came.
   let receivedAt = 0;
   // The power-on sweep runs once per frame, not again on a chat switch.
@@ -345,7 +346,16 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     stamp = now;
     // Start rolls on a paint boundary. A timeout between paints can leave
     // the old glyph hanging in a new slot for an extra frame.
-    if (digitPending !== null && now - digitAt >= DIGIT_HOLD_MS) {
+    // A busy browser can spend more than 40% of the delivered frames on
+    // the 180 ms roll. Give the settled figure at least three frames for
+    // every two in motion. After a long suspension catch up immediately.
+    if (root.dataset.phase === 'writing') {
+      digitFrames++;
+      if (departing || digits.querySelector('.roll')) rollingFrames++;
+    }
+    const held = now - digitAt;
+    if (digitPending !== null && held >= DIGIT_HOLD_MS
+      && (rollingFrames <= digitFrames * .4 || held >= 1000)) {
       showFigure(digitPending, false);
       digitPending = null;
     }
@@ -388,6 +398,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
     rollText(digits, value, { move: move && !reformat, direction, all, stagger: all ? 55 : 0 });
     digitAt = performance.now();
+    digitFrames = 0;
+    rollingFrames = move ? 1 : 0; // Include this paint, before the next tick.
   }
   function render(data, failure = '') {
     if (data !== current) receivedAt = performance.now();
@@ -607,9 +619,13 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     render(current, message);
   });
   let layoutWidth = -1;
-  new ResizeObserver(() => {
-    if (element.clientWidth === layoutWidth) return;
-    layoutWidth = element.clientWidth;
+  new ResizeObserver(([entry]) => {
+    // A hidden host can still deliver heights while a row is closing. Reading
+    // layout again here makes WebKit start another resize pass at zero width.
+    const { width } = entry.contentRect;
+    if (width === layoutWidth) return;
+    layoutWidth = width;
+    if (!width) return;
     requestAnimationFrame(() => render(current, message));
   }).observe(element);
   expandedClock?.addEventListener('toggle', () => render(current, message));

@@ -17,8 +17,11 @@ let emptyNotice = 'Open a chat to read its usage.';
 
 // Observe the content, never the enclosing iframe: the host follows every
 // intermediate height as the three rows slide out, including on touch screens.
-new ResizeObserver(() => {
-  const height = Math.max(24, Math.ceil(root.getBoundingClientRect().height) + 2);
+new ResizeObserver(([entry]) => {
+  // At zero width text wraps a letter at a time. Wait for the host to show
+  // the strip again before sending it a height.
+  if (!entry.contentRect.width) return;
+  const height = Math.max(24, Math.ceil(entry.contentRect.height) + 2);
   if (!started || height === lastHeight) return;
   lastHeight = height;
   void host.setHeight(height).catch(() => { if (height === lastHeight) lastHeight = 0; });

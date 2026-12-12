@@ -25,11 +25,13 @@ engine behind llama-swap through `/running`, and oMLX through its own
 `/api/status`. The loaded model comes from Splash's serve records, with the
 launcher's lock when oMLX's engine answers 401.
 
-The dial updates the two existing views. The phone rail and full-screen page
-reuse the same bundle. The browser fixtures cover the display and gestures
-at 320–1120 px. In dark and light at 390 and 1120 px, the longest guest
-frame was 16.8 ms. The digits were still for 63–67% of writing frames.
-Both dial and trace stopped repainting after landing.
+Work Status, the rail and Took show one reply average. Step history keeps
+the individual speeds. Both charts support keyboard inspection. Chrome and
+WebKit fixtures cover 320–1440 px. No totals overlapped at any of 431 widths
+tested per browser. Saved replies opened at zero with no entrance motion.
+Writing speeds hold for at least half a second. In Chrome at normal speed
+and with 4× and 8× CPU slowdown, the digits were still for 61.3% of frames
+across complete readings. The dial and trace stop repainting at rest.
 
 ## Next
 
