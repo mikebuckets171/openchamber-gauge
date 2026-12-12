@@ -4,9 +4,10 @@ import { el } from './dom.js';
 
 export const EASE_OUT = 'cubic-bezier(.16, 1, .3, 1)';
 export const EASE_IN = 'cubic-bezier(.4, 0, 1, 1)';
-// The odometer's own curve: quick off the mark, soft into place.
+// The odometer's own curve: quick off the mark, soft into place. A roll is
+// short enough that a figure held for half a second reads as settled.
 export const EASE_ROLL = 'cubic-bezier(.2, .7, .2, 1)';
-export const ROLL_MS = 220;
+export const ROLL_MS = 180;
 
 /**
  * Show `value` one character per slot and roll only the slots that changed,

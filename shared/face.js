@@ -71,6 +71,11 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let labelMotion = null, receiptMotion = null, receiptExit = null;
   let stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
+  // While writing the headline changes at most every 500 ms and holds the
+  // latest value between: mid-roll digits are unreadable, and a figure that
+  // moves four times a second never settles long enough to read.
+  const DIGIT_HOLD_MS = 500;
+  let digitPending = null, digitAt = 0, digitTimer = 0;
   // The service's clock at the last answer, advanced by the time since it came.
   let receivedAt = 0;
   // The power-on sweep runs once per frame, not again on a chat switch.
@@ -134,6 +139,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     unfolded = !unfolded;
     if (!unfolded) openKey = null;
     fold();
+    // Folding the facts folds the receipt away and moves its figures into the
+    // Took row; unfolding brings the receipt back. Repaint the reply fact and
+    // the receipt so the two never say "Took" twice.
+    if (current) paintFacts(current, Boolean(replayEnd(current.recording, current.generatedAt)));
   });
   function fact(key) {
     const row = el('div', 'row');
@@ -196,7 +205,13 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const main = split ? biggestSlice(split) : null;
     const mostWasAsk = ask > 0 && (!main || ask > sliceMs(split, main));
     text(reply.label, copy.took);
-    text(reply.value, split ? time(split.totalMs + (mostWasAsk ? ask : 0)) : dash);
+    const took = split ? time(split.totalMs + (mostWasAsk ? ask : 0)) : dash;
+    const replyTokens = Number.isSafeInteger(turn?.tokens) && turn.tokens > 0 ? turn.tokens : null;
+    // With the facts open the receipt folds away, so its figures ride the Took
+    // row instead of sitting twice on the screen.
+    text(reply.value, unfolded && replyTokens !== null
+      ? `${took} · ${replyTokens.toLocaleString(element.lang === 'zh' ? 'zh-CN' : 'en-US')} ${copy.tokens}`
+      : took);
     const slices = SLICES.filter(key => split && sliceMs(split, key) >= 50).map(key => `${time(sliceMs(split, key))} ${copy[key]}`);
     if (ask) slices.push(`${time(ask)} ${copy.askYou}`);
     text(splitText, slices.join(' · '));
@@ -211,11 +226,13 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
     // The average is the big number above, so the receipt doesn't repeat it.
     const receiptBody = split ? [
-      `${copy.took} <b>${time(split.totalMs + (mostWasAsk ? ask : 0))}</b>`,
-      Number.isSafeInteger(turn?.tokens) && turn.tokens > 0
-        ? `<b>${turn.tokens.toLocaleString(element.lang === 'zh' ? 'zh-CN' : 'en-US')}</b> ${copy.tokens}` : '',
+      `${copy.took} <b>${took}</b>`,
+      replyTokens !== null
+        ? `<b>${replyTokens.toLocaleString(element.lang === 'zh' ? 'zh-CN' : 'en-US')}</b> ${copy.tokens}` : '',
     ].filter(Boolean).join(' · ') : '';
-    showReceipt(busy ? '' : receiptBody, Boolean(landed));
+    // The open facts already carry those figures in the Took row, so the
+    // receipt folds away with the same grid-rows motion while they are open.
+    showReceipt(busy || unfolded ? '' : receiptBody, Boolean(landed));
     priorEnd = turn?.endedAt;
     priorBusy = busy;
     mostly('mostly', mostWasAsk ? copy.askYou : main ? copy[main] : dash);
@@ -354,6 +371,21 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let scrollUntil = 0;
   const clockRunning = () => performance.now() < scrollUntil;
 
+  // The odometer's two hands: show a figure now, or hold the latest one until
+  // the writing cadence allows the next visible change.
+  function showFigure(value, all) {
+    const down = Number(value) < Number(digits.textContent);
+    rollText(digits, value, { move: canMove(), direction: down ? -1 : 1, all, stagger: all ? 55 : 0 });
+    digitAt = performance.now();
+  }
+  function flushDigit() {
+    digitTimer = 0;
+    if (digitPending === null) return;
+    const value = digitPending;
+    digitPending = null;
+    showFigure(value, false);
+  }
+
   function render(data, failure = '') {
     if (data !== current) receivedAt = performance.now();
     current = data;
@@ -482,9 +514,19 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     clock.update(data, copy, dialPhase);
     const landed = paintFacts(data, replaying);
     // The value changes at once and its changed digits roll in the direction it
-    // moved. A landing rolls every digit, one after another.
-    const down = Number(figure) < Number(digits.textContent);
-    rollText(digits, figure, { move: canMove(), direction: down ? -1 : 1, all: landed && canMove(), stagger: landed ? 55 : 0 });
+    // moved. A landing rolls every digit, one after another. While writing, the
+    // hold keeps visible changes at most every 500 ms and the latest figure wins.
+    if (dialPhase === 'writing' && !landed && canMove() && figure !== digits.textContent) {
+      digitPending = figure;
+      if (digitTimer === 0) {
+        digitTimer = setTimeout(flushDigit, Math.max(0, digitAt + DIGIT_HOLD_MS - performance.now()));
+      }
+    } else {
+      clearTimeout(digitTimer);
+      digitTimer = 0;
+      digitPending = null;
+      if (figure !== digits.textContent || landed) showFigure(figure, landed && canMove());
+    }
     if (unit.textContent !== units) {
       unit.textContent = units;
       if (canMove()) rise(unit, { distance: 4, duration: 360 });
@@ -525,6 +567,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     openKey = activityNode = priorEnd = null;
     activity = '';
     unfolded = priorBusy = false;
+    clearTimeout(digitTimer);
+    digitTimer = 0;
+    digitPending = null;
     clearReceipt();
     for (const fact of facts.values()) { fact.leaving?.cancel(); fact.leaving = null; }
     dial.reset();
