@@ -30,6 +30,10 @@ export function mountClock(button, onWindow, root) {
   let wasMoving = false;
   // The line's colour eases between phases, and the first picture draws itself in.
   let hue = null, hueAt = 0, mixing = false, revealAt = null;
+  // Layout is measured once per answer, never per frame: reading it inside the
+  // sliding window's frame forced a synchronous layout every frame, right after
+  // an answer had dirtied the page.
+  let cssWidth = 1, gutter = 8;
   const shade = () => (hue ?? phaseColour()).map(Math.round);
   const revealed = stamp => revealAt === null ? 1 : Math.min(1, Math.max(0, (stamp - revealAt) / 1000));
 
@@ -39,13 +43,17 @@ export function mountClock(button, onWindow, root) {
     : phase === 'tool' ? palette.tool
       : phase === 'render' ? palette.render : palette.write;
 
+  function measure() {
+    cssWidth = Math.max(1, canvas.getBoundingClientRect().width);
+    gutter = label.offsetWidth;
+  }
+
   function fit() {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const width = Math.max(1, canvas.getBoundingClientRect().width);
-    const bw = Math.round(width * dpr), bh = Math.round(HEIGHT * dpr);
+    const bw = Math.round(cssWidth * dpr), bh = Math.round(HEIGHT * dpr);
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return width;
+    return cssWidth;
   }
 
   function strokeCurve(xy) {
@@ -218,7 +226,7 @@ export function mountClock(button, onWindow, root) {
         : latest && state.generatedAt - latest < span ? latest : state.generatedAt;
     const from = now - span;
     // The window's label keeps a gutter of its own, so the line never runs under it.
-    const width = Math.max(40, fit() - label.offsetWidth - 8);
+    const width = Math.max(40, fit() - gutter - 8);
     const visible = points.filter(point => point.t >= from && point.t <= now);
     const peak = Math.max(1, ...visible.map(point => point.v));
     ceiling = moving ? nextScale(ceiling, [peak], Math.min(200, stamp - drawn)) : peak;
@@ -243,6 +251,9 @@ export function mountClock(button, onWindow, root) {
     if (state !== data) received = at;
     state = data;
     copy = labels;
+    // Layout is measured here, at answer time: the page is already dirty from
+    // the previous answer, so this pays for itself instead of stalling a frame.
+    measure();
     end = data ? replayEnd(data.recording, data.generatedAt) : null;
     const key = seconds === 3600 && data?.seriesWide?.v?.length ? 'seriesWide' : seconds > 30 ? 'seriesLong' : 'series';
     points = data ? seriesPoints(data, data[key]?.v?.length ? key : 'series') : [];

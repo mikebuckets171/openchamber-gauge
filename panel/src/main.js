@@ -76,7 +76,7 @@ let subsDetailOpen = false;
 let subsDetailUntil = 0;
 let subsDetailKey = '';
 let stepHover = null;
-let lastDrawnSteps = null;
+let lastStepsSig = '';
 let lastDrawnLimit = null;
 let lastDrawnKey = '';
 let lastDrawnW = 0;
@@ -137,10 +137,8 @@ function build() {
         <div class="chart-wrap"><svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg></div>
         <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
         <div class="live-refs" role="group" aria-label="Output reference rates" hidden>
-          <span class="ref peak" data-ref="peak" hidden></span>
-          <span class="ref average" data-ref="avg" hidden></span>
-          <span class="ref peak main-ref" data-ref="main-peak" hidden></span>
-          <span class="ref average main-ref" data-ref="main-avg" hidden></span>
+          <span class="ref" data-ref="session"></span>
+          <span class="ref main-ref" data-ref="main" hidden></span>
         </div>
       </div>
     </details>
@@ -148,7 +146,7 @@ function build() {
     <details class="rail-section steps" data-default-open>
       <summary>Step history<span class="block-meta steps-count"></span></summary>
       <div class="block">
-        <div class="plot-head"><span class="step-refs"><span class="steps-avg"></span><span class="steps-peak"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
+        <div class="plot-head"><span class="step-refs"><span class="steps-summary"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
         <div class="chart-wrap"><svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg></div>
         <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
         <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
@@ -254,8 +252,7 @@ function build() {
     stepsChart: app.querySelector('[data-chart="steps"]'),
     stepRange: app.querySelector('.step-range'),
     stepsCount: app.querySelector('.steps-count'),
-    stepsAvg: app.querySelector('.steps-avg'),
-    stepsPeak: app.querySelector('.steps-peak'),
+    stepsSummary: app.querySelector('.steps-summary'),
     stepsAxis: app.querySelector('.steps-axis'),
     stepsStart: app.querySelector('.steps-start'),
     stepsNow: app.querySelector('.steps-now'),
@@ -805,9 +802,11 @@ function ensureLive(svg, width, height, pad) {
     `<circle data-n="halo" r="7" fill="var(--g-write)" opacity="0.22" />` +
     `<circle data-n="dot" r="2.6" fill="var(--g-write)" />` +
     // Main-session references use a dotted line, separate from the tree pair.
+    // Reference ink is the muted foreground: no red or green for a number
+    // that is not an alarm.
     ['main-avg', 'main-peak', 'avg', 'peak'].map((id) => {
-      const solo = id.startsWith('main'), peak = id.endsWith('peak');
-      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref-${peak ? 'peak' : 'avg'})" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
+      const solo = id.startsWith('main');
+      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--oc-muted)" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
     }).join('') +
     `<line data-n="cross" stroke="var(--oc-fg)" opacity="0.35" stroke-width="1" data-role="live-cross" />` +
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
@@ -835,23 +834,6 @@ const placeY = (node, y) => {
     node.setAttribute('y2', value);
   }
 };
-
-/**
- * Keep the exact line heights, but put the labels in a key under the plot.
- * A cluster of similar rates can't crowd the trace or hide another label.
- */
-function placeRefs(items) {
-  let any = false;
-  for (const item of items) {
-    const visible = item.y !== null;
-    showPart(item.line, visible);
-    if (visible) placeY(item.line, item.y);
-    if (item.label.hidden === visible) item.label.hidden = !visible;
-    if (visible && item.label.textContent !== item.text) item.label.textContent = item.text;
-    any ||= visible;
-  }
-  if (ui.liveRefs.hidden === any) ui.liveRefs.hidden = !any;
-}
 
 /** Paint the scale in its own gutter. References still sit at measured values. */
 function scaleGrid(maximum, width, height, pad) {
@@ -1054,37 +1036,35 @@ function drawLive(data) {
   }
 
   // Scope stays explicit, even when a main rate and a tree rate coincide.
-  const mainPeakY = mainPeak > 0 && mainPeak <= max ? lineY(mainPeak) : null;
+  // The main split draws only while a subagent filter is picked: then the view
+  // is about one member, and the main session's pair is its context. A turn-
+  // scale chart can sit below the session's best main step; drawing that line
+  // above the plot would put a number at a height it never reached.
+  const filtered = Boolean(stepFilter);
+  const mainAvgY = filtered && mainAvg > 0 && mainAvg <= max ? lineY(mainAvg) : null;
+  const mainPeakY = filtered && mainPeak > 0 && mainPeak <= max ? lineY(mainPeak) : null;
   const peakLineY = ceilingPeak > 0 ? lineY(ceilingPeak) : null;
-  const refs = [
-    {
-      line: nodes['main-avg'],
-      label: ui.refLabels['main-avg'],
-      y: mainAvg > 0 ? lineY(mainAvg) : null,
-      text: `Main avg ${Math.round(mainAvg)} tok/s`,
-    },
-    {
-      line: nodes['main-peak'],
-      label: ui.refLabels['main-peak'],
-      // A turn-scale chart can sit below the session's best main step; drawing
-      // the line above the plot would put a number at a height it never reached.
-      y: mainPeakY,
-      text: `Main peak ${Math.round(mainPeak)} tok/s`,
-    },
-    {
-      line: nodes.avg,
-      label: ui.refLabels.avg,
-      y: totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null,
-      text: `Total avg ${Math.round(totalAvg)} tok/s`,
-    },
-    {
-      line: nodes.peak,
-      label: ui.refLabels.peak,
-      y: peakLineY,
-      text: `${peakLabel[0].toUpperCase()}${peakLabel.slice(1)} ${Math.round(ceilingPeak)} tok/s`,
-    },
-  ];
-  placeRefs(refs);
+  const avgLineY = totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null;
+  for (const [line, y] of [[nodes.avg, avgLineY], [nodes.peak, peakLineY],
+    [nodes['main-avg'], mainAvgY], [nodes['main-peak'], mainPeakY]]) {
+    showPart(line, y !== null);
+    if (y !== null) placeY(line, y);
+  }
+  // One quiet legend line per pair, in the muted foreground: the same words as
+  // the Step history header, and no red or green for a number that is not an
+  // alarm. The peak keeps its own word when the axis is scoped to the turn.
+  const peakWord = ceilingMode === 'turn' ? 'turn' : 'session';
+  const sessionParts = [];
+  if (ceilingPeak > 0) sessionParts.push(`${peakWord} peak ${Math.round(ceilingPeak)}`);
+  if (totalAvg > 0) sessionParts.push(`session avg ${Math.round(totalAvg)}`);
+  putText(ui.refLabels.session, sessionParts.join(' · '));
+  ui.refLabels.session.hidden = sessionParts.length === 0;
+  const mainParts = [];
+  if (mainPeak > 0) mainParts.push(`main peak ${Math.round(mainPeak)}`);
+  if (mainAvg > 0) mainParts.push(`main avg ${Math.round(mainAvg)}`);
+  putText(ui.refLabels.main, filtered ? mainParts.join(' · ') : '');
+  ui.refLabels.main.hidden = !filtered || mainParts.length === 0;
+  ui.liveRefs.hidden = ui.refLabels.session.hidden && ui.refLabels.main.hidden;
 
   // The sample nearest the pointer. Geometry follows the smoothed curve, but
   // the readout keeps the sample's raw rate, never a logarithmic coordinate.
@@ -1286,9 +1266,15 @@ function drawSteps(data) {
   // A list that shrank under the pointer has no bar at that index any more.
   if (stepHover !== null && stepHover >= steps.length) stepHover = null;
   const hover = stepHover;
+  // Content signature, not array identity: a server that rebuilds its list —
+  // or the preview fixture — sends a fresh array with the same steps four
+  // times a second, and an identity check would rebuild every rect for
+  // nothing. One integer pass over the drawn bars costs microseconds.
+  let sigSeed = steps.length * 31 + known;
+  for (const step of steps) sigSeed = (sigSeed * 31 + Math.round(step.tps * 10) + step.tokens) | 0;
+  const stepsSig = `${sigSeed}`;
   if (steps.length === 0) {
-    ui.stepsAvg.textContent = '';
-    ui.stepsPeak.textContent = '';
+    ui.stepsSummary.textContent = '';
     ui.stepsAxis.hidden = true;
     ui.stepsHover.hidden = true;
     ui.stepsHover.textContent = '';
@@ -1297,8 +1283,8 @@ function drawSteps(data) {
     drawnBars = [];
     drawnHoverCol = null;
     stepHover = null;
-    if (data.steps === lastDrawnSteps && limit === lastDrawnLimit && drawKey === lastDrawnKey && width === lastDrawnW && height === lastDrawnH) return;
-    lastDrawnSteps = data.steps;
+    if (stepsSig === lastStepsSig && limit === lastDrawnLimit && drawKey === lastDrawnKey && width === lastDrawnW && height === lastDrawnH) return;
+    lastStepsSig = stepsSig;
     lastDrawnLimit = limit;
     lastDrawnKey = drawKey;
     lastDrawnW = width;
@@ -1333,8 +1319,13 @@ function drawSteps(data) {
   // Dense history still shows one positive-width mark per step. Zooming in
   // restores its segments without changing the time or the rate of that step.
   const barWidth = Math.min(24, Math.max(Math.min(1, slot), slot - gap));
-  ui.stepsAvg.textContent = average > 0 ? `Avg ${Math.round(average)} tok/s` : '';
-  ui.stepsPeak.textContent = peak > 0 ? `Peak ${Math.round(peak)} tok/s` : '';
+  // The same quiet words as the output chart's legend, over the bars drawn:
+  // peak first, avg after, in the muted foreground — no red or green for a
+  // number that is not an alarm.
+  const summary = [];
+  if (peak > 0) summary.push(`peak ${Math.round(peak)}`);
+  if (average > 0) summary.push(`avg ${Math.round(average)}`);
+  ui.stepsSummary.textContent = summary.join(' · ');
   // The readout takes the axis row while a bar is under the pointer: the two
   // time labels have nothing to say about one step.
   if (hover === null) {
@@ -1353,7 +1344,7 @@ function drawSteps(data) {
   drawnSteps = steps;
   drawnSlot = slot;
   const sameGeometry =
-    data.steps === lastDrawnSteps &&
+    stepsSig === lastStepsSig &&
     limit === lastDrawnLimit &&
     drawKey === lastDrawnKey &&
     width === lastDrawnW &&
@@ -1394,7 +1385,7 @@ function drawSteps(data) {
     lastDrawnHover = hover;
     return;
   }
-  lastDrawnSteps = data.steps;
+  lastStepsSig = stepsSig;
   lastDrawnLimit = limit;
   lastDrawnKey = drawKey;
   lastDrawnW = width;
@@ -1416,17 +1407,17 @@ function drawSteps(data) {
     );
   });
   // The session's own average and best step, over the bars drawn: the same
-  // numbers the header shows, in the same colours.
+  // numbers the header shows, in the same quiet muted ink.
   if (average > 0) {
     const avgY = height - pad - symlogShare(average, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--g-ref-avg)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
+      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--oc-muted)" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   if (peak > 0) {
     const peakY = height - pad - symlogShare(peak, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--g-ref-peak)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
+      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--oc-muted)" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   svg.innerHTML = pieces.join('');
@@ -1681,7 +1672,7 @@ function refreshChartWindows(now) {
   if (!liveHovering && now > zoomResetAt) liveTargetMs = ZOOM_MIN_MS;
   if (!stepHovering && !stepDrag && now > stepResetAt) {
     stepTarget = 0;
-    if (stepPan > 0) { stepPan = 0; lastDrawnSteps = null; }
+    if (stepPan > 0) { stepPan = 0; lastStepsSig = ''; }
   }
   if (subsDetailOpen && now > subsDetailUntil
     && !ui.subsDetail.matches(':hover') && !ui.subsDetail.contains(document.activeElement)) {
@@ -1829,21 +1820,18 @@ function render(data) {
   // Only name the owner when there is somebody else in the tree to tell apart.
   const lastSub = lastStep?.sub ? ' · subagent' : (data.subagents?.count ?? 0) > 0 ? ' · main' : '';
   const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
-  const engine = data.gauge?.engineTps;
   const heroAvg = data.gauge?.lastTurn?.tokensPerSecond;
-  const engineAvg = data.gauge?.lastTurn?.engineAverage && Number.isFinite(heroAvg) ? heroAvg : null;
-  if (engineAvg > 0) {
-    // The hero's figure is the engine's own mean, so the line under it leads
-    // with the same number instead of a second, different speed.
-    ui.lastRate.textContent = `avg ${engineAvg.toFixed(1)} tok/s`;
-    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
-  } else if (engine > 0 || Number.isFinite(lastStep?.tps)) {
-    ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} tok/s` : `last ${Math.round(lastStep.tps)} tok/s`;
+  // One resting speed: the header leads with the reply average — the hero's
+  // own figure and words — and nothing else beside it. The engine's figure is
+  // not a second speed to sit there, and the last step's rate belongs to Step
+  // history, labelled as a step.
+  if (Number.isFinite(heroAvg) && heroAvg > 0) {
+    ui.lastRate.textContent = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
     ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
   } else {
     ui.lastRate.textContent = '';
     ui.lastRest.textContent = lastStep
-      ? `last step ${seconds(lastStep.ms)}${tokensText} · too short to rate${lastSub}${lastCost}`
+      ? `last step ${seconds(lastStep.ms)}${tokensText}${Number.isFinite(lastStep.tps) && lastStep.tps > 0 ? '' : ' · too short to rate'}${lastSub}${lastCost}`
       : 'no finished step yet';
   }
 
@@ -2264,7 +2252,7 @@ host.onSession((session) => {
   ui.subsToggle.hidden = true;
   // The drawn chart belongs to the session that left: force the empty one, and
   // never let the idle skip compare against the previous session's drawing.
-  lastDrawnSteps = null;
+  lastStepsSig = '';
   stepHover = null;
   liveHovering = stepHovering = false;
   zoomResetAt = stepResetAt = 0;

@@ -38,8 +38,6 @@
         --t: .2s;
         --e: cubic-bezier(.2,.7,.2,1);
         --counter-size: 1.1429rem;
-        --g-ref-avg: var(--oc-success-text, var(--oc-success));
-        --g-ref-peak: var(--oc-error-text, var(--oc-error));
         container-type: inline-size;
         padding: 10px 16px 16px;
         box-sizing: border-box;
@@ -217,6 +215,9 @@
         row-gap: .2857rem;
         font-size: .7857rem;
         font-variant-numeric: tabular-nums;
+        /* Reference numbers are not alarms: the quiet foreground ink, never
+           red or green. */
+        color: var(--oc-muted);
       }
       .live-refs {
         display: grid;
@@ -231,8 +232,6 @@
         flex: none;
       }
       .main-ref::before { border-top-style: dotted; }
-      .ref.average, .steps-avg { color: var(--g-ref-avg); }
-      .ref.peak, .steps-peak { color: var(--g-ref-peak); }
       .step-refs span:empty { display: none; }
       .thin-bar, [data-bar='step'] { transform-box: fill-box; transform-origin: center bottom; }
       /* Opening a section brings its content up, also where the height can't ease. */

@@ -111,7 +111,9 @@ try {
       assert.equal(await status.locator('[data-fact="memory"]').evaluate(el => getComputedStyle(el).animationDelay), '0.12s');
     }
     // D1: a reading with no engine progress counts its own seconds, never a
-    // made-up percentage, and never falls back to the last step's speed.
+    // made-up percentage, and never falls back to the last step's speed. Under
+    // motion the needle breathes with the reading band — at most 5° off zero —
+    // and Reduce Motion parks it at rest.
     await pick('Read (no %)');
     for (const view of [status, rail]) {
       await view.getByText('reading prompt', { exact: true }).waitFor();
@@ -119,16 +121,28 @@ try {
       assert.match(await view.locator('.value').innerText(), /^\d+$/);
       assert.equal(/last step/i.test(await view.locator('.state').innerText()), false);
       const dial = await view.locator('canvas.dial').evaluate(async el => {
-        const until = performance.now() + 4000;
+        // Let the answer land and the needle settle wherever this phase parks
+        // it (the poll, the share easing and the spring take about a second and
+        // a half), then watch one whole band pass: the breath lifts at most 4°
+        // and eases back, once every cycle.
+        await new Promise(done => setTimeout(done, 2200));
+        const until = performance.now() + 2400;
+        let min = Infinity, max = -Infinity, d = el.__gaugeDial();
         while (performance.now() < until) {
-          const d = el.__gaugeDial();
-          if (d.phase === 'reading' && Math.abs(d.pos) < .01) return d;
+          d = el.__gaugeDial();
+          if (d.phase === 'reading') { min = Math.min(min, d.pos); max = Math.max(max, d.pos); }
           await new Promise(done => requestAnimationFrame(done));
         }
-        return el.__gaugeDial();
+        return { ...d, min, max };
       });
       assert.equal(dial.phase, 'reading');
-      assert.ok(Math.abs(dial.pos) < .01, `needle parked at ${dial.pos}`);
+      if (phone) {
+        assert.ok(Math.abs(dial.pos) < .01, `needle parked at ${dial.pos}`);
+        assert.ok(dial.max - dial.min < .005, `needle moved ${(dial.max - dial.min) * 180}° under Reduce Motion`);
+      } else {
+        assert.ok(dial.max <= 5 / 180 + .004, `the breath peaked at ${dial.max * 180}°`);
+        assert.ok(dial.max - dial.min >= .01, `the needle never lifted (${(dial.max - dial.min) * 180}°)`);
+      }
     }
     // D2: a tool counts its own seconds, in its own colour, not "0 tok/s".
     await pick('Run tool');
@@ -217,6 +231,43 @@ try {
       for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
       return false;
     }));
+    if (!phone) {
+      // S3: while writing, the headline's visible changes are held at least
+      // 450 ms apart and the settled figure rests for most of the writing —
+      // mid-roll digits are unreadable, and a figure that moves four times a
+      // second never settles. Reduce Motion keeps plain instant updates.
+      const cadence = await statusFrame.evaluate(async () => {
+        const value = document.querySelector('#root').shadowRoot.querySelector('.value');
+        const until = performance.now() + 3000;
+        // Only intervals between two observed changes say anything: the first
+        // change may land at any point of the hold when sampling begins.
+        let last = value.textContent, prevChange = null;
+        const changes = [];
+        let frames = 0, rolling = 0;
+        await new Promise(done => {
+          const step = () => {
+            frames += 1;
+            if (value.querySelectorAll('.roll').length) rolling += 1;
+            if (value.textContent !== last) {
+              const now = performance.now();
+              if (prevChange !== null) changes.push(now - prevChange);
+              prevChange = now;
+              last = value.textContent;
+            }
+            if (performance.now() < until) requestAnimationFrame(step); else done();
+          };
+          requestAnimationFrame(step);
+        });
+        return { frames, rolling, changes };
+      });
+      assert.ok(cadence.frames > 60, `sampled ${cadence.frames} frames`);
+      assert.ok(cadence.changes.length >= 3, `the headline changed ${cadence.changes.length} times in 3 s`);
+      for (const gap of cadence.changes) {
+        assert.ok(gap >= 450, `the headline changed after ${Math.round(gap)} ms`);
+      }
+      assert.ok(cadence.rolling / cadence.frames <= .4,
+        `the figure rolled in ${(cadence.rolling / cadence.frames * 100).toFixed(0)}% of writing frames`);
+    }
     for (const label of ['5m', '1h', '30s']) {
       await clock.click();
       assert.equal(await clock.innerText(), label);
@@ -251,6 +302,25 @@ try {
     assert.ok(segStops.includes('var(--g-tool)'), `tool stop: ${segStops}`);
     assert.ok(segStops.includes('var(--g-write)'), `write stop: ${segStops}`);
     // D8: the receipt opens its own row, so the counters glide instead of jumping.
+    // S6 first: the facts opened above would fold the receipt away, so they shut
+    // before the turn lands and the receipt is free to stamp in.
+    await status.locator('.hero').click();
+    await statusFrame.waitForFunction(() => document.querySelector('#root').shadowRoot
+      .querySelector('.hero').getAttribute('aria-expanded') === 'false');
+    // The folded facts collapse their rows — and they keep their layout for a
+    // 260 ms exit animation before the collapse, so require a long stable
+    // stretch: the glide measured below is the receipt's alone.
+    await statusFrame.evaluate(async () => {
+      const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
+      let prev = grid.getBoundingClientRect().top, stable = 0;
+      const until = performance.now() + 3000;
+      while (performance.now() < until && stable < 25) {
+        await new Promise(done => requestAnimationFrame(done));
+        const now = grid.getBoundingClientRect().top;
+        stable = Math.abs(now - prev) < .5 ? stable + 1 : 0;
+        prev = now;
+      }
+    });
     const receiptsBefore = await Promise.all(frames.map(frame => frame.evaluate(() => window.gaugeMotionProbe.receipts)));
     const gridSampling = statusFrame.evaluate(async () => {
       const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
@@ -275,7 +345,7 @@ try {
     if (!phone) assert.ok(gridMove.jump <= 8, `the counter grid jumped ${gridMove.jump}px in one frame`);
     assert.ok(gridMove.moved > 20, `the grid moved ${gridMove.moved}px`);
     await status.getByText('Last reply', {exact:true}).waitFor();
-    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
+    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
     for (const view of [status, rail]) {
       // The landed turn's digits freeze at its final average, muted, until the
       // next turn starts; the needle sweeps back to zero.
@@ -316,6 +386,15 @@ try {
       return Math.round(receipt.getBoundingClientRect().height) === 26;
     });
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
+      'Took 48s · 1,331 tokens');
+    // S6: reopening the facts folds the receipt away with the same grid-rows
+    // motion, and the Took row carries its figures instead of repeating them.
+    await status.locator('.hero').click();
+    await statusFrame.waitForFunction(() => {
+      const receipt = document.querySelector('#root').shadowRoot.querySelector('.receipt');
+      return receipt.hidden || Math.round(receipt.getBoundingClientRect().height) === 0;
+    });
+    assert.equal((await fact(status, 'reply').locator('button').innerText()).replace(/\s+/g, ' '),
       'Took 48s · 1,331 tokens');
     // A recording that began inside the window rests on the floor until its
     // first sample: the line still reaches the left edge.
@@ -361,7 +440,7 @@ try {
     await railFrame.waitForFunction(n => window.gaugeMotionProbe.readings > n, foldedAt);
     assert.equal(await rail.locator('.live').evaluate(el => el.open), false);
     await rail.locator('.live > summary').click();
-    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
+    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
     await rail.locator('.live-range').focus();
     await page.keyboard.press('Enter');
     await rail.locator('.axis-from').getByText('5 min ago', { exact: true }).waitFor();
