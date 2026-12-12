@@ -81,8 +81,10 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   answer.gauge = {
     prompt: phase === 'prompt' ? { kind: 'primary', total: 20_000, processed: 12_400, timeMs: 3400 } : null,
     // The service's own reading window: every engine gets one, and only an
-    // engine that reports progress gets a share.
-    reading: phase === 'read' ? { since: now - 12_000, newTokens: null, share: null }
+    // engine that reports progress gets a share. A reading with no share counts
+    // its own seconds, so its window starts at the phase the page selected and
+    // keeps growing, the way a real one does.
+    reading: phase === 'read' ? { since: phaseAt - 4_000, newTokens: null, share: null }
       : phase === 'readpct' ? { since: now - 3_400, newTokens: 18_000, share: .62 }
         : null,
     engineTps: root.turnActive ? null : 47.8,

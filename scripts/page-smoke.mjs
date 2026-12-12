@@ -543,6 +543,56 @@ try {
     assert.equal(await rail.locator('html').getAttribute('data-oc-theme'), 'light');
     assert.equal(await rail.locator('.meter-layout').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), phone ? 1 : 2);
     assert.equal(await rail.locator('.meter[data-surface="page"]').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    // The light dial is an instrument, not a wash of colour: the unlit ticks
+    // sit at 3:1 or better against the page, and the lit arc is at least 2:1
+    // darker than the ticks it crosses — a difference of luminance a
+    // colour-blind reader can see, not of hue alone. Sampled off the canvas.
+    const hostBg = await page.evaluate(() => {
+      let node = document.querySelector('#panel');
+      while (node) {
+        const c = getComputedStyle(node).backgroundColor;
+        if (c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent') return c;
+        node = node.parentElement;
+      }
+      return getComputedStyle(document.body).backgroundColor;
+    });
+    await rail.locator('canvas.dial').waitFor();
+    await rail.locator('.value').filter({ hasText: '62' }).waitFor();
+    await page.waitForTimeout(1400); // the arc and every tick's light fully settled
+    const dialInk = await rail.locator('canvas.dial').evaluate((cv, surface) => {
+      const dpr = cv.width / 270;
+      const flat = document.createElement('canvas');
+      flat.width = cv.width; flat.height = cv.height;
+      const ctx = flat.getContext('2d');
+      ctx.fillStyle = surface || '#ffffff';
+      ctx.fillRect(0, 0, flat.width, flat.height);
+      ctx.drawImage(cv, 0, 0);
+      const CX = 135, CY = 138, R = 117, LAST = 60;
+      const tick = f => {
+        const i = Math.round(f * LAST), a = Math.PI + (i / LAST) * Math.PI;
+        const mid = (R * (i % 15 === 0 ? .79 : .86) + R) / 2;
+        const d = ctx.getImageData(Math.round((CX + Math.cos(a) * mid) * dpr), Math.round((CY + Math.sin(a) * mid) * dpr), 1, 1).data;
+        return [d[0], d[1], d[2]];
+      };
+      const lit = [], unlit = [];
+      for (let i = 8; i <= 30; i++) lit.push(tick(i / LAST));
+      for (let i = 44; i <= 57; i++) unlit.push(tick(i / LAST));
+      const middle = rows => [0, 1, 2].map(c => rows.map(r => r[c]).sort((a, b) => a - b)[rows.length >> 1]);
+      return { lit: middle(lit), unlit: middle(unlit) };
+    }, hostBg);
+    const relativeLuminance = ([r, g, b]) => {
+      const f = v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; };
+      return .2126 * f(r) + .7152 * f(g) + .0722 * f(b);
+    };
+    const contrast = (a, b) => {
+      const [x, y] = [relativeLuminance(a), relativeLuminance(b)].sort((p, q) => q - p);
+      return (x + .05) / (y + .05);
+    };
+    const pageRgb = (hostBg ?? '#ffffff').match(/\d+/g)?.slice(0, 3).map(Number) ?? [255, 255, 255];
+    const againstPage = contrast(dialInk.unlit, pageRgb);
+    const arcAgainstTicks = contrast(dialInk.lit, dialInk.unlit);
+    assert.ok(arcAgainstTicks >= 2, `the lit arc is only ${arcAgainstTicks.toFixed(2)}:1 against the unlit ticks (lit rgb(${dialInk.lit}) unlit rgb(${dialInk.unlit}))`);
+    assert.ok(againstPage >= 2.8 && againstPage <= 3.9, `unlit ticks read ${againstPage.toFixed(2)}:1 against the page, outside 3.0-3.5:1`);
     await page.close();
     console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);
   }

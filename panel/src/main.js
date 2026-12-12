@@ -803,7 +803,7 @@ function ensureLive(svg, width, height, pad) {
     // that is not an alarm.
     ['main-avg', 'main-peak', 'avg', 'peak'].map((id) => {
       const solo = id.startsWith('main');
-      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--oc-muted)" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
+      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref, var(--oc-muted))" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
     }).join('') +
     `<line data-n="cross" stroke="var(--oc-fg)" opacity="0.35" stroke-width="1" data-role="live-cross" />` +
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
@@ -1266,10 +1266,15 @@ function drawSteps(data) {
   // Content signature, not array identity: a server that rebuilds its list —
   // or the preview fixture — sends a fresh array with the same steps four
   // times a second, and an identity check would rebuild every rect for
-  // nothing. One integer pass over the drawn bars costs microseconds.
-  let sigSeed = steps.length * 31 + known;
-  for (const step of steps) sigSeed = (sigSeed * 31 + Math.round(step.tps * 10) + step.tokens) | 0;
-  const stepsSig = `${sigSeed}`;
+  // nothing. One integer pass over the drawn bars costs microseconds. It mixes
+  // by xor-then-multiply rather than by addition, so a step that gains 1 tok/s
+  // while its neighbour loses 10 tokens can't add up to the same number, and
+  // it carries the subagent flag because that is the bar's colour.
+  let sig = 0x811c9dc5;
+  for (const step of steps) {
+    sig = (sig ^ (Math.round(step.tps * 10) + step.tokens + (step.sub ? 1 : 0))) * 16777619 | 0;
+  }
+  const stepsSig = `${steps.length}|${known}|${sig}`;
   if (steps.length === 0) {
     ui.stepsSummary.textContent = '';
     ui.stepsAxis.hidden = true;
@@ -1408,13 +1413,13 @@ function drawSteps(data) {
   if (average > 0) {
     const avgY = height - pad - symlogShare(average, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--oc-muted)" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
+      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--g-ref, var(--oc-muted))" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   if (peak > 0) {
     const peakY = height - pad - symlogShare(peak, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--oc-muted)" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
+      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--g-ref, var(--oc-muted))" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   svg.innerHTML = pieces.join('');

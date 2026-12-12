@@ -39,6 +39,12 @@ export function readPalette(root) {
     const scale = computed.startsWith('color(srgb ') ? 255 : 1;
     return [numbers[0] * scale, numbers[1] * scale, numbers[2] * scale, numbers[3] ?? 1];
   };
+  // A dial number lives in CSS next to the dial colours, so the light and dark
+  // dials can differ without the drawing code knowing which theme it is in.
+  const number = (token, fallback) => {
+    const value = Number(getComputedStyle(probe).getPropertyValue(token));
+    return Number.isFinite(value) ? value : fallback;
+  };
   const palette = {
     write: resolve('--g-write', '#62d0ff'),
     read: resolve('--g-read', '#ffb547'),
@@ -51,6 +57,17 @@ export function readPalette(root) {
     muted: resolve('--oc-muted', '#888'),
     warning: resolve('--oc-warning', '#fb0'),
     error: resolve('--oc-error', '#f66'),
+    // What the lit arc is painted with. On a light page these are ink shades
+    // of the phase colours; on a dark page they are the phase colours.
+    arc: {
+      write: resolve('--g-arc-write', 'var(--g-write)'),
+      read: resolve('--g-arc-read', 'var(--g-read)'),
+      tool: resolve('--g-arc-tool', 'var(--g-tool)'),
+      land: resolve('--g-arc-land', 'var(--g-land)'),
+      render: resolve('--g-arc-render', 'var(--g-render)'),
+    },
+    litFloor: number('--g-lit-floor', .45),
+    bandTint: number('--g-band-tint', .28),
   };
   probe.remove();
   return palette;
@@ -104,7 +121,7 @@ export function mountDial(canvas, root, scaleLabel) {
   // What is drawn eases toward what is meant: colour, the lit arc, each tick's
   // light, the needle's brightness and the last-reply marker. So nothing
   // switches in a single frame.
-  let hue = [...palette.write], light = 0, sweep = 0, mark = 0;
+  let hue = [...palette.arc.write], light = 0, sweep = 0, mark = 0;
   const glow = new Float32Array(N), want = new Float32Array(N);
   let lastTs = 0;
   let drawnKey = '';
@@ -138,12 +155,12 @@ export function mountDial(canvas, root, scaleLabel) {
   const markWant = () => (phase === 'idle' && !booting() && lastSpeed > 0 ? 1 : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
   // The reading band: one pass every 1.8 s over a dim amber arc — the whole
-  // arc rests tinted at 28%, one brighter gaussian band (~20% of it, peak at
-  // full plus a 35% glow) travels 0→100% eased in and out, holds at the end
-  // and fades out over 250 ms before it restarts. A short fade-in keeps the
-  // band from popping at the start of a pass.
+  // arc rests tinted (--g-band-tint), one brighter gaussian band (~20% of it,
+  // peak at full plus a 35% glow) travels 0→100% eased in and out, holds at
+  // the end and fades out over 250 ms before it restarts. A short fade-in keeps
+  // the band from popping at the start of a pass.
   const BAND_MS = 1800, BAND_FADE_MS = 250, BAND_IN_MS = 150;
-  const BAND_SIGMA = .05, BAND_TINT = .28, BAND_GLOW = .35;
+  const BAND_SIGMA = .05, BAND_GLOW = .35;
   const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
   const bandAt = ts => {
     const t = ts % (BAND_MS + BAND_FADE_MS);
@@ -168,9 +185,9 @@ export function mountDial(canvas, root, scaleLabel) {
   const DISSOLVE_MS = 250;
   let dissolve = null, wasBanding = false;
   const booting = () => Number.isFinite(boot);
-  const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
-    : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
-      : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.write;
+  const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.arc.read
+    : phase === 'tool' ? palette.arc.tool : phase === 'render' ? palette.arc.render
+      : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.arc.write;
   const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
   /** How far round the arc is lit right now. It ends at the needle: a lit arc
    *  that ran past it read as a second, faster speed. */
@@ -192,6 +209,11 @@ export function mountDial(canvas, root, scaleLabel) {
     const at = band ? bandAt(ts) : 0, fade = band ? bandFade(ts) : 0;
     const tail = LAST / 4;
     const head = reducedMotion.matches ? tail : (ts / 1500 % 1) * N;
+    // The lit arc's own shape: full strength at the needle, a floor out at the
+    // start, and the last tick filling in gradually so it glides between ticks.
+    const floor = palette.litFloor, tint = palette.bandTint;
+    const arcLevel = f => lit > 0
+      ? clamp01((lit - f) * LAST + 1) * (floor + (1 - floor) * Math.min(1, f / Math.max(lit, .01)) ** 2) : 0;
     for (let i = 0; i < N; i++) {
       const f = i / LAST;
       let a = 0;
@@ -203,19 +225,19 @@ export function mountDial(canvas, root, scaleLabel) {
         // The whole arc rests at a dim amber, and one brighter gaussian band
         // travels over it: the light has no hard edge to read as a value.
         const d = (f - at) / BAND_SIGMA;
-        a = Math.max(BAND_TINT, Math.exp(-d * d) * fade);
+        a = Math.max(tint, Math.exp(-d * d) * fade);
       } else if (dissolve) {
         // The finished band dissolves where it stood while the determinate
-        // reading takes over: no leftover mark at the far end of the arc.
+        // reading takes over: no leftover mark at the far end of the arc, and
+        // the real arc is already drawn under the fading one.
         const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
         const d = (f - dissolve.at) / BAND_SIGMA;
-        a = Math.max(BAND_TINT, Math.exp(-d * d)) * (1 - p);
+        a = Math.max(arcLevel(f), Math.max(tint, Math.exp(-d * d)) * (1 - p));
       } else if (lit > 0) {
-        // The last tick fills in gradually, so the arc glides between ticks.
-        a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
+        a = arcLevel(f);
       } else if (indeterminate && phase === 'reading') {
         // Reduce Motion holds the dim amber arc: no band, and the needle rests.
-        a = BAND_TINT;
+        a = tint;
       }
       want[i] = a;
     }
@@ -398,13 +420,13 @@ export function mountDial(canvas, root, scaleLabel) {
     const top = Math.max(landFrom, ratio(lastSpeed));
     if (fl > 0) {
       const front = top * glide(Number.isFinite(wave) ? clamp01(wave) : 1);
-      bloom(0, front, palette.land, 1.5 * fl);
+      bloom(0, front, palette.arc.land, 1.5 * fl);
       for (const stop of stops) {
         if (stop.f > front + .001) break;
         const crest = Number.isFinite(wave) && front - stop.f < 2.5 / LAST;
-        tickLine(stop, rgba(crest ? mix(palette.land, palette.peak, .65) : palette.land, crest ? 1 : fl));
+        tickLine(stop, rgba(crest ? mix(palette.arc.land, palette.peak, .65) : palette.arc.land, crest ? 1 : fl));
       }
-      if (G.orbit) arc(track, 0, front, palette.land, fl, 2.5);
+      if (G.orbit) arc(track, 0, front, palette.arc.land, fl, 2.5);
     }
 
     // The last reply's speed stays on the rim as a small tick while the needle
@@ -417,7 +439,7 @@ export function mountDial(canvas, root, scaleLabel) {
         const x = Math.cos(angle), y = Math.sin(angle);
         const r0 = G.orbit ? track - 5.5 : R * G.inner - 1;
         const r1 = G.orbit ? track + 5.5 : R + 1;
-        ctx.strokeStyle = rgba(palette.write, .9 * mark);
+        ctx.strokeStyle = rgba(palette.arc.write, .9 * mark);
         ctx.lineWidth = G.stroke;
         ctx.beginPath();
         ctx.moveTo(CX + x * r0, CY + y * r0);
@@ -444,7 +466,7 @@ export function mountDial(canvas, root, scaleLabel) {
     if (Number.isFinite(ping)) {
       const angle = Math.PI * (1 + top), r = G.orbit ? track : R;
       const p = ease(ping);
-      ctx.strokeStyle = rgba(palette.land, .8 * (1 - p));
+      ctx.strokeStyle = rgba(palette.arc.land, .8 * (1 - p));
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(CX + Math.cos(angle) * r, CY + Math.sin(angle) * r, 2 + p * (G.orbit ? 16 : 6), 0, 7);
@@ -453,7 +475,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
     const resting = mix(palette.peak, palette.bg, .38);
     drawNeedle(mix(resting, palette.peak, light),
-      light > .5 ? colour : phase === 'idle' && lastSpeed > 0 ? palette.write : palette.muted);
+      light > .5 ? colour : phase === 'idle' && lastSpeed > 0 ? palette.arc.write : palette.muted);
   }
 
   /** Take one answer's worth of state. Drawing happens only when the picture changes. */
