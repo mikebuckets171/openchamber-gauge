@@ -1,6 +1,7 @@
 import { createCurveMotion, nextScale, seriesPoints, smoothSegments } from './chart.js';
 import { reducedMotion, replayEnd } from './readings.js';
 import { readPalette, rgba } from './instrument.js';
+import { mixOklch } from './motion.js';
 
 // The strip's trace: Gauge 3's Instrument drawing (area gradient, gradient
 // line, prompt bands) on a canvas, over the clock's own window, points and
@@ -204,8 +205,10 @@ export function mountClock(button, onWindow, root) {
     const goal = phaseColour();
     if (!hue || reducedMotion.matches) hue = [...goal];
     else {
-      const k = Math.min(1, Math.max(0, stamp - hueAt) / 1000 * 9);
-      for (let c = 0; c < 3; c++) hue[c] += (goal[c] - hue[c]) * Math.min(.3, k);
+      const k = Math.min(.3, Math.min(1, Math.max(0, stamp - hueAt) / 1000 * 9));
+      // Through OKLCH's shorter hue path: the trace keeps its chroma across a
+      // phase handoff instead of crossing grey.
+      hue = mixOklch(hue, goal, k);
     }
     hueAt = stamp;
     mixing = goal.some((value, c) => Math.abs(value - hue[c]) > 2);

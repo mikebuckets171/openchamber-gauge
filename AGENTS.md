@@ -18,4 +18,7 @@ tokens cost. It reads. It never sends inference, starts a render, or changes a s
   of gauge work, and never touch model routing or the local model's memory from here.
 - Phone display is settled only by a check on the physical iPhone; a desktop render does not
   settle the status line.
+- Smoothness is measured in-page — requestAnimationFrame deltas inside each guest frame, per
+  phase — never from headless screencast frames: the capture path drops frames on its own
+  even when the page renders every one (proven with CPU profile and timeline traces).
 - A gauge task reports what it measured in numbers, and says what stayed unverified.

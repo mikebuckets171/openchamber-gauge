@@ -112,9 +112,6 @@ const STATUS = {
   failed: 'last turn failed',
 };
 
-/** Characters are not tokens: the subline says the same unit as the headline. */
-const tokensOf = chars => Math.round((Number(chars) || 0) / 4);
-
 function build() {
   notice = el('div', 'notice');
   root.append(notice);
@@ -1775,9 +1772,11 @@ function render(data) {
         ? data.live?.subagent
           ? 'a subagent is thinking · nothing streamed in the last 3 s'
           : 'thinking · nothing streamed in the last 3 s'
-        : data.live?.subagent
-          ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
-          : `last 3 s · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
+          // One live speed on screen: the subline keeps its words and drops
+          // the number while the hero counts the reply's own rate.
+          : data.live?.subagent
+            ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing`
+            : 'last 3 s'
       : data.status === 'tool'
         ? data.live?.subagent
           ? 'a subagent is running a tool · the model is not streaming'
@@ -1822,11 +1821,15 @@ function render(data) {
   const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
   const heroAvg = data.gauge?.lastTurn?.tokensPerSecond;
   // One resting speed: the header leads with the reply average — the hero's
-  // own figure and words — and nothing else beside it. The engine's figure is
-  // not a second speed to sit there, and the last step's rate belongs to Step
-  // history, labelled as a step.
+  // own figure and words — and nothing else beside it. While a turn is in
+  // flight the hero counts something else (a live rate, seconds of a reading
+  // or a tool), so the numeric line names itself as the previous reply
+  // instead of reading as a second, competing speed.
+  const inFlight = data.status !== 'idle' || Boolean(data.doing)
+    || Boolean(data.gauge?.reading) || Boolean(data.turn?.active);
   if (Number.isFinite(heroAvg) && heroAvg > 0) {
-    ui.lastRate.textContent = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
+    const figure = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
+    ui.lastRate.textContent = inFlight ? `Last reply ${figure}` : figure;
     ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
   } else {
     ui.lastRate.textContent = '';

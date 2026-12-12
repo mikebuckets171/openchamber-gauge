@@ -31,9 +31,18 @@ at 320–1120 px; the manifest and generated bundles are checked before release.
 
 ## Next
 
-- Merge the 3.2.0 PR, tag it, and pull the installed extension
-  (`~/.config/openchamber/extensions/gauge`).
-- On the physical iPhone, check Status during a prompt read, a tool run and a
-  compaction, the Gauge tab in the workspace drawer, and Gauge from the
-  sessions list's **More** menu. Browser checks do not settle the phone.
+- The 3.2.1 strict-motion pass: S1–S7 and review corrections C1–C5 are implemented and
+  committed on `design/gauge-3-2-1`; the full suite is green (59/59) and every correction
+  has measured proof (OKLCH chroma midpoint 100% of the weakest endpoint, light ticks
+  3.21:1 sampled, one live speed asserted in the smoke test, band dissolve 231 ms,
+  in-page rAF p99 16.8 ms with zero gaps over 20 ms).
+- What remains, for the worker who takes this branch over: S8 README assets — refit the
+  state stills (rail dial plus Output history only, cropped at the section boundary, 720 px,
+  identical framing per state) and the hero (30 fps animated WebP, 8–10 s seamless loop,
+  ≤6 MB; `docs/` still holds the 3.2.0 images), then the clip and contact-sheet battery at
+  1120 and 390, dark and light, including entrance, the full send-to-landing sequence,
+  facts open/close and a write:9000 gap run. Proof scripts live in the gitignored `work/`
+  (`cap.mjs`, `contrast.mjs`, `smooth.mjs`, `c4.mjs`, `readme-cap.mjs`).
+- After that: merge, tag 3.2.1, pull the installed extension. The phone checks stand —
+  browser proofs do not settle the status line on the physical iPhone.
 - The listing email remains on hold.

@@ -1,5 +1,6 @@
 // Small and large versions of the same dial: only the geometry changes.
 import { reducedMotion } from './readings.js';
+import { mixOklch } from './motion.js';
 import { createSpring, springSettled, springSnap, springStep } from './spring.js';
 
 // Lengths marked × are fractions of the radius. `quarters` get the longer tick.
@@ -161,6 +162,11 @@ export function mountDial(canvas, root, scaleLabel) {
   // has mass; the cap keeps it under 5° whatever the pass does.
   const BREATHE_DEG = 4;
   const breathe = () => Math.min(Math.sin(Math.PI * clamp01(bandAt(lastTs))) * (BREATHE_DEG / 180), 5 / 180);
+  // When the engine's progress arrives mid-band, the band dissolves where it
+  // stands over 250 ms instead of vanishing in a frame or lingering at the
+  // far end of the arc as a mark that reads like a value.
+  const DISSOLVE_MS = 250;
+  let dissolve = null, wasBanding = false;
   const booting = () => Number.isFinite(boot);
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
     : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
@@ -176,6 +182,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** Work out what each tick should look like. */
   function aim(ts) {
+    if (dissolve && ts - dissolve.ts >= DISSOLVE_MS) dissolve = null;
     const lit = litNow();
     const tinted = phase === 'waiting' || phase === 'failed';
     // The comet: one lap of the dial every 1.5s, its head fading in so ticks
@@ -197,6 +204,12 @@ export function mountDial(canvas, root, scaleLabel) {
         // travels over it: the light has no hard edge to read as a value.
         const d = (f - at) / BAND_SIGMA;
         a = Math.max(BAND_TINT, Math.exp(-d * d) * fade);
+      } else if (dissolve) {
+        // The finished band dissolves where it stood while the determinate
+        // reading takes over: no leftover mark at the far end of the arc.
+        const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
+        const d = (f - dissolve.at) / BAND_SIGMA;
+        a = Math.max(BAND_TINT, Math.exp(-d * d)) * (1 - p);
       } else if (lit > 0) {
         // The last tick fills in gradually, so the arc glides between ticks.
         a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
@@ -220,14 +233,17 @@ export function mountDial(canvas, root, scaleLabel) {
   function relax(dt) {
     const to = targetHue();
     const k = Math.min(1, dt * 9);
-    for (let c = 0; c < 3; c++) hue[c] += (to[c] - hue[c]) * k;
+    // Through OKLCH's shorter hue path: an amber-to-blue handoff keeps its
+    // chroma on the way instead of crossing the grey mud an RGB lerp leaves.
+    hue = mixOklch(hue, to, k);
     light += (targetLight() - light) * Math.min(1, dt * 8);
     mark += (markWant() - mark) * Math.min(1, dt * 9);
     const lit = litNow();
     sweep += (lit - sweep) * Math.min(1, dt * (lit < sweep ? 11 : 28));
     // The band's trailing edge falls faster than a settled arc's, so a pass
-    // reads as one soft band rather than a smear.
-    const fall = banding() ? 8 : 2.8;
+    // reads as one soft band rather than a smear — and a dissolving band's
+    // falls with it, so nothing lingers past its 250 ms.
+    const fall = banding() || dissolve ? 8 : 2.8;
     for (let i = 0; i < N; i++) {
       glow[i] = want[i] >= glow[i] ? glow[i] + (want[i] - glow[i]) * Math.min(1, dt * 30)
         : Math.max(want[i], glow[i] - dt * fall);
@@ -249,7 +265,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function busy() {
     return Math.abs(spring.vel) > .001 || Math.abs(targetPos() - spring.pos) > .001 || Math.abs(share - shown) > .001
       || Number.isFinite(ig) || Number.isFinite(wave) || booting() || Number.isFinite(ping) || fl > 0
-      || ceiling !== ceilingTarget || chasing() || banding() || unsettled();
+      || ceiling !== ceilingTarget || chasing() || banding() || Boolean(dissolve) || unsettled();
   }
 
   function arc(radius, from, to, colour, alpha, width) {
@@ -352,6 +368,9 @@ export function mountDial(canvas, root, scaleLabel) {
       // The band's own glow peaks at 35% under it; bloom()'s strength scales
       // its two soft arcs.
       bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, (BAND_GLOW / .11) * bandFade(ts));
+    } else if (dissolve) {
+      const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
+      bloom(Math.max(0, dissolve.at - .09), Math.min(1, dissolve.at + .09), colour, (BAND_GLOW / .11) * (1 - p));
     }
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
@@ -448,6 +467,13 @@ export function mountDial(canvas, root, scaleLabel) {
     best = Number.isFinite(next.peak) ? Math.max(0, next.peak) : 0;
     const required = Math.max(50, best, lastSpeed, phase === 'writing' ? speed : 0);
     ceilingTarget = Math.ceil(required / 50) * 50;
+    // A band that loses its reason to travel because the engine reported
+    // progress dissolves where it stands; any other handoff simply ends it.
+    const nowBanding = banding();
+    if (wasBanding && !nowBanding && phase === 'reading' && !indeterminate && !booting()) {
+      dissolve = { at: bandAt(lastTs), ts: lastTs };
+    }
+    wasBanding = nowBanding;
     // A new prompt starts from empty; it doesn't slide down from the last one.
     if (phase !== was && (phase === 'reading' || phase === 'render')) shown = 0;
     if (next.still || reducedMotion.matches) {
@@ -545,8 +571,9 @@ export function mountDial(canvas, root, scaleLabel) {
       moved = true;
     }
     if (chasing()) moved = true;
-    // The reading band travels on its own clock, even through its faded ends.
-    if (banding()) moved = true;
+    // The reading band travels on its own clock, even through its faded ends;
+    // a dissolving band keeps redrawing until it is fully gone.
+    if (banding() || dissolve) moved = true;
     aim(ts);
     if (unsettled()) { relax(dt); moved = true; }
     if (moved) draw(ts);
@@ -557,6 +584,8 @@ export function mountDial(canvas, root, scaleLabel) {
     phase = 'idle';
     indeterminate = false;
     share = shown = speed = lastSpeed = best = 0;
+    dissolve = null;
+    wasBanding = false;
     springSnap(spring, 0);
     ig = wave = boot = ping = Infinity;
     fl = 0;
@@ -599,6 +628,11 @@ export function mountDial(canvas, root, scaleLabel) {
     ig: Number.isFinite(ig) ? ig : null,
     env: envelope(),
     lit: phase === 'writing' ? clamp01(spring.pos) : null,
+    colour: shade(),
+    // The travelling band's position, and the progress of its dissolve once
+    // the engine reports progress mid-band (null when neither is running).
+    bandAt: banding() ? bandAt(lastTs) : null,
+    dissolve: dissolve ? clamp01((lastTs - dissolve.ts) / DISSOLVE_MS) : null,
   });
 
   return { set, frame, busy, land, ignite, reset, retheme, still };

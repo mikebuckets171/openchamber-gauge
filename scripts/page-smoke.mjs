@@ -216,6 +216,12 @@ try {
     // Each frame polls on its own cadence.
     await rail.locator('.status-label').filter({hasText:'writing'}).waitFor();
     assert.equal(await rail.locator('.sparkrow').isVisible(), false);
+    // One live speed while the turn is in flight: the numeric line names
+    // itself as the previous reply, and the subline keeps its words but
+    // carries no rate figure beside the hero's.
+    await rail.locator('.last-rate').filter({hasText:'Last reply 45.9 tok/s avg'}).waitFor();
+    assert.ok(!(await rail.locator('.tps-sub').innerText()).includes('tok/s'),
+      'the subline drops its number while writing');
     await statusFrame.waitForFunction(() => {
       const root = document.querySelector('#root').shadowRoot;
       // A prompt's percentage is also a number over ten, so wait for the unit too.

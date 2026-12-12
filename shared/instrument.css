@@ -11,9 +11,11 @@
   --g-land: #1f9d5a;
   --g-land-ink: #146942;
   --g-render: #c2397f;
-  /* Light theme: the unlit ticks and the track are marks, not ghosts — at
-     least 3:1 against the page (WCAG non-text), measured on sampled pixels. */
-  --g-tick: color-mix(in srgb, var(--oc-fg) 55%, transparent);
+  /* Light theme: the unlit ticks and the track are marks, not ghosts — but
+     marks, not competitors: 3.0-3.5:1 against the page (WCAG non-text), so
+     the lit arc keeps the hierarchy. Measured on sampled pixels: 50% ink
+     composites to ~3.2:1 on white; 55% overshot at 3.7:1. */
+  --g-tick: color-mix(in srgb, var(--oc-fg) 50%, transparent);
   --g-peak: #1d1f22;
   --g-hot: #0b4f7d;
 }
