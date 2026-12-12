@@ -52,8 +52,8 @@
 /* Connection dropped: the whole face steps back to 40%. */
 .hero .dial.dim { opacity: .4; }
 .tx { flex: 1; min-width: 0; }
-.nm { display: flex; align-items: baseline; white-space: nowrap; }
-.value {
+.nm { display: flex; align-items: baseline; white-space: nowrap; position: relative; overflow: clip; }
+.value, .previous::before {
   /* The headline number: the dial's own scale lives beside it. */
   font-size: var(--speed-size, 30px);
   font-weight: 650;
@@ -93,7 +93,19 @@
   from { opacity: 1; transform: none; }
   to { opacity: 0; transform: translateY(calc(var(--dir, 1) * -100%)); }
 }
-.unit { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
+.unit, .previous::after { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
+/* Different formats roll as whole readings. A decimal point cannot share
+   a counter window with a digit, nor should 45.9 turn into a lone 9. */
+.previous {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: inherit;
+  pointer-events: none;
+}
+.previous::before { content: attr(data-number); color: inherit; }
+.previous::after { content: attr(data-unit); }
 .state {
   display: block;
   color: var(--oc-muted, #888);

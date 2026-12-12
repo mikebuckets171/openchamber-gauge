@@ -254,14 +254,13 @@ export function mountClock(button, onWindow, root) {
     if (state !== data) received = at;
     state = data;
     copy = labels;
-    // Layout is measured here, at answer time: the page is already dirty from
-    // the previous answer, so this pays for itself instead of stalling a frame.
-    measure();
     end = data ? replayEnd(data.recording, data.generatedAt) : null;
     const key = seconds === 3600 && data?.seriesWide?.v?.length ? 'seriesWide' : seconds > 30 ? 'seriesLong' : 'series';
     points = data ? seriesPoints(data, data[key]?.v?.length ? key : 'series') : [];
     const windowLabel = seconds === 30 ? copy.clock30 : seconds === 300 ? copy.clock5 : copy.clock60;
     label.textContent = end === null ? windowLabel : `${windowLabel} · ${copy.ended}`;
+    // Measure after the label changes so a longer replay label never overlaps.
+    if (!button.disabled) measure();
     button.setAttribute('aria-label', `${copy.clockAria}: ${label.textContent}`);
     button.title = end === null ? label.textContent : `${label.textContent} · ${new Date(end).toLocaleString()}`;
     paint(at, force);

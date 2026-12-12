@@ -10,7 +10,7 @@ import { mountDial } from './instrument.js';
 import { mountCells, paintCells } from './cells.js';
 import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
-import { EASE_IN, rise, rollText } from './motion.js';
+import { EASE_IN, EASE_ROLL, ROLL_MS, rise, rollText } from './motion.js';
 import { sameModelId } from './models.ts';
 import { reducedMotion, replayEnd, turnInProgress } from './readings.js';
 import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
@@ -75,7 +75,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   // latest value between: mid-roll digits are unreadable, and a figure that
   // moves four times a second never settles long enough to read.
   const DIGIT_HOLD_MS = 500;
-  let digitPending = null, digitAt = 0, digitTimer = 0;
+  let digitPending = null, digitAt = 0;
   // The service's clock at the last answer, advanced by the time since it came.
   let receivedAt = 0;
   // The power-on sweep runs once per frame, not again on a chat switch.
@@ -139,9 +139,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     unfolded = !unfolded;
     if (!unfolded) openKey = null;
     fold();
-    // Folding the facts folds the receipt away and moves its figures into the
-    // Took row; unfolding brings the receipt back. Repaint the reply fact and
-    // the receipt so the two never say "Took" twice.
+    // Opening the facts moves the receipt into the Took row.
     if (current) paintFacts(current, Boolean(replayEnd(current.recording, current.generatedAt)));
   });
   function fact(key) {
@@ -183,7 +181,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const segments = SLICES.map(key => el('i', `seg ${key}`));
   receiptBar.append(...segments);
   reply.detail.append(receiptBar, splitText);
-  const mostly = item(reply.detail), average = item(reply.detail), firstWord = item(reply.detail), measured = item(reply.detail);
+  const mostly = item(reply.detail), average = item(reply.detail), firstWord = item(reply.detail);
   const billed = item(model.detail), list = item(model.detail), hit = item(model.detail);
   const [stepCache, totalCache] = meters(model.detail, 2);
   const engine = item(model.detail), fullName = el('div', 'sub id');
@@ -239,9 +237,6 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const avg = turn?.tokensPerSecond;
     average('speed', Number.isFinite(avg) ? `${rate(avg)} ${copy.unit} · ${turn.source === 'estimate' ? copy.estimated : copy.measured}` : dash);
     firstWord('firstWord', time(busy ? data.live?.ttftMs : turn?.ttftMs ?? data?.live?.ttftMs));
-    const exact = gauge?.engineTps;
-    const stepRate = data?.live?.lastStep?.tps;
-    measured(exact > 0 ? 'engineSpeed' : 'lastStep', `${rate(exact > 0 ? exact : stepRate)} ${copy.unit}`, !(exact > 0 || stepRate > 0));
 
     const chat = gauge?.chatModel, loaded = gauge?.model, cost = data?.cost;
     text(model.label, copy.model);
@@ -365,27 +360,52 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const dt = Math.min(.05, Math.max(0, (now - stamp) / 1000));
     const moved = dial.frame(dt, now);
     stamp = now;
+    // Start rolls on a paint boundary. A timeout between paints can leave
+    // the old glyph hanging in a new slot for an extra frame.
+    if (digitPending !== null && now - digitAt >= DIGIT_HOLD_MS) {
+      showFigure(digitPending, false);
+      digitPending = null;
+    }
     clock.paint(now);
-    if (canMove() && (moved || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
+    if (canMove() && (moved || digitPending !== null || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
   }
   let scrollUntil = 0;
   const clockRunning = () => performance.now() < scrollUntil;
 
   // The odometer's two hands: show a figure now, or hold the latest one until
   // the writing cadence allows the next visible change.
-  function showFigure(value, all) {
-    const down = Number(value) < Number(digits.textContent);
-    rollText(digits, value, { move: canMove(), direction: down ? -1 : 1, all, stagger: all ? 55 : 0 });
+  let departing = null, arriving = null;
+  function clearHandoff() {
+    departing?.remove();
+    arriving?.cancel();
+    departing = arriving = null;
+  }
+  function showFigure(value, all, units = unit.textContent) {
+    clearHandoff();
+    const previous = digits.textContent;
+    const direction = Number(value) < Number(previous) ? -1 : 1;
+    const move = canMove();
+    const reformat = move && previous !== dash && value !== dash &&
+      (previous.length !== value.length || previous.indexOf('.') !== value.indexOf('.'));
+    if (reformat) {
+      const old = el('span', 'previous');
+      old.setAttribute('aria-hidden', 'true');
+      old.dataset.number = previous;
+      old.dataset.unit = unit.textContent;
+      old.style.color = getComputedStyle(digits).color;
+      digits.parentNode.append(old);
+      departing = old;
+      const timing = { duration: ROLL_MS, easing: EASE_ROLL, fill: 'forwards' };
+      const exit = old.animate([{ opacity: 1, transform: 'none' },
+        { opacity: 0, transform: `translateY(${-direction * 100}%)` }], timing);
+      exit.onfinish = () => { old.remove(); if (departing === old) departing = null; };
+      arriving = digits.animate([{ opacity: 0, transform: `translateY(${direction * 100}%)` },
+        { opacity: 1, transform: 'none' }], { duration: ROLL_MS, easing: EASE_ROLL });
+      if (unit.textContent === units) rise(unit, { distance: 4, duration: ROLL_MS });
+    }
+    rollText(digits, value, { move: move && !reformat, direction, all, stagger: all ? 55 : 0 });
     digitAt = performance.now();
   }
-  function flushDigit() {
-    digitTimer = 0;
-    if (digitPending === null) return;
-    const value = digitPending;
-    digitPending = null;
-    showFigure(value, false);
-  }
-
   function render(data, failure = '') {
     if (data !== current) receivedAt = performance.now();
     current = data;
@@ -448,11 +468,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       words = last && !Number.isFinite(prior) ? copy.tooShort : copy.lastReply;
     } else if (status === 'streaming' && Number.isFinite(data?.live?.tps) && data.live.tps > 0) {
       words = copy.write;
-    } else if (Number.isFinite(prior)) {
-      // The full rail graph already prints the measured step with its source.
-      if (!expandedClock?.open) words = `${copy.lastStep} ${rate(prior)} ${copy.unit}`;
     } else if (idle) {
-      if (last) words = copy.tooShort;
+      if (last && !Number.isFinite(prior)) words = copy.tooShort;
       else words = local?.lastTurn || data.totals?.steps ? copy.lastReply : copy.noReplyYet;
     }
     present(phase, words);
@@ -480,6 +497,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     digits.classList.toggle('stale', !livePhase);
     // While a prompt is read or a render runs, the big number is what the dial
     // shows: how far along it is.
+    const wasWriting = root.dataset.phase === 'writing';
     root.dataset.phase = dialPhase;
     if ((dialPhase === 'reading' || dialPhase === 'render') && share !== null) {
       figure = String(Math.round(share * 100));
@@ -502,7 +520,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       indeterminate: dialPhase === 'reading' && share === null,
       speed: writing ? liveRate : 0,
       peak: data?.rates?.peak,
-      lastSpeed: showingAverage ? averageRate : prior,
+      lastSpeed: averageRate,
       still: first || replaying,
     });
     const history = data && (data.series?.v?.length || last || local?.lastTurn || writing);
@@ -516,16 +534,12 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // The value changes at once and its changed digits roll in the direction it
     // moved. A landing rolls every digit, one after another. While writing, the
     // hold keeps visible changes at most every 500 ms and the latest figure wins.
-    if (dialPhase === 'writing' && !landed && canMove() && figure !== digits.textContent) {
+    // Never hold the previous phase's seconds or percentage under a new unit.
+    if (writing && wasWriting && !landed && canMove() && figure !== digits.textContent) {
       digitPending = figure;
-      if (digitTimer === 0) {
-        digitTimer = setTimeout(flushDigit, Math.max(0, digitAt + DIGIT_HOLD_MS - performance.now()));
-      }
     } else {
-      clearTimeout(digitTimer);
-      digitTimer = 0;
       digitPending = null;
-      if (figure !== digits.textContent || landed) showFigure(figure, landed && canMove());
+      if (figure !== digits.textContent || landed) showFigure(figure, landed && canMove(), units);
     }
     if (unit.textContent !== units) {
       unit.textContent = units;
@@ -551,7 +565,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   // chase, a flash, the ceiling, or the streaming clock's cadence.
   function kick() {
     if (frame !== null || !canMove()) return;
-    if (!dial.busy() && (spark.hidden || spark.disabled || !clockRunning())) return;
+    if (!dial.busy() && digitPending === null && (spark.hidden || spark.disabled || !clockRunning())) return;
     stamp = performance.now();
     frame = requestAnimationFrame(tick);
   }
@@ -567,8 +581,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     openKey = activityNode = priorEnd = null;
     activity = '';
     unfolded = priorBusy = false;
-    clearTimeout(digitTimer);
-    digitTimer = 0;
+    clearHandoff();
     digitPending = null;
     clearReceipt();
     for (const fact of facts.values()) { fact.leaving?.cancel(); fact.leaving = null; }
@@ -588,6 +601,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   }
   reducedMotion.addEventListener('change', () => {
     if (reducedMotion.matches) {
+      clearHandoff();
       for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
       labelMotion = null;
       state.hidden = activityNode !== state;

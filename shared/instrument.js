@@ -42,7 +42,7 @@ export function readPalette(root) {
   // A dial number lives in CSS next to the dial colours, so the light and dark
   // dials can differ without the drawing code knowing which theme it is in.
   const number = (token, fallback) => {
-    const value = Number(getComputedStyle(probe).getPropertyValue(token));
+    const value = parseFloat(getComputedStyle(probe).getPropertyValue(token));
     return Number.isFinite(value) ? value : fallback;
   };
   const palette = {
@@ -162,14 +162,16 @@ export function mountDial(canvas, root, scaleLabel) {
   const BAND_MS = 1800, BAND_FADE_MS = 250, BAND_IN_MS = 150;
   const BAND_SIGMA = .05, BAND_GLOW = .35;
   const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
+  let bandStart = null;
+  const bandTime = ts => Math.max(0, ts - (bandStart ?? ts)) % (BAND_MS + BAND_FADE_MS);
   const bandAt = ts => {
-    const t = ts % (BAND_MS + BAND_FADE_MS);
+    const t = bandTime(ts);
     if (t >= BAND_MS) return 1;
     const p = t / BAND_MS;
     return p < .5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2;
   };
   const bandFade = ts => {
-    const t = ts % (BAND_MS + BAND_FADE_MS);
+    const t = bandTime(ts);
     if (t < BAND_IN_MS) return t / BAND_IN_MS;
     if (t <= BAND_MS) return 1;
     return 1 - (t - BAND_MS) / BAND_FADE_MS;
@@ -183,7 +185,7 @@ export function mountDial(canvas, root, scaleLabel) {
   // stands over 250 ms instead of vanishing in a frame or lingering at the
   // far end of the arc as a mark that reads like a value.
   const DISSOLVE_MS = 250;
-  let dissolve = null, wasBanding = false;
+  let dissolve = null;
   const booting = () => Number.isFinite(boot);
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.arc.read
     : phase === 'tool' ? palette.arc.tool : phase === 'render' ? palette.arc.render
@@ -232,7 +234,7 @@ export function mountDial(canvas, root, scaleLabel) {
         // the real arc is already drawn under the fading one.
         const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
         const d = (f - dissolve.at) / BAND_SIGMA;
-        a = Math.max(arcLevel(f), Math.max(tint, Math.exp(-d * d)) * (1 - p));
+        a = Math.max(arcLevel(f), Math.max(tint, Math.exp(-d * d) * dissolve.fade) * (1 - p));
       } else if (lit > 0) {
         a = arcLevel(f);
       } else if (indeterminate && phase === 'reading') {
@@ -330,6 +332,26 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.lineCap = 'round';
   }
 
+  // Feather the travelling light along the tangent so its ends don't look
+  // like square brackets around a group of ticks.
+  function bandBloom(at, colour, fade) {
+    const angle = Math.PI * (1 + at);
+    const radius = R * (1 + G.inner) / 2;
+    const x = CX + radius * Math.cos(angle), y = CY + radius * Math.sin(angle);
+    const dx = -Math.sin(angle) * radius * .28, dy = Math.cos(angle) * radius * .28;
+    const ink = ctx.createLinearGradient(x - dx, y - dy, x + dx, y + dy);
+    for (const t of [0, .25, .5, .75, 1]) {
+      ink.addColorStop(t, rgba(colour, BAND_GLOW * fade * Math.sin(Math.PI * t) ** 2));
+    }
+    ctx.lineCap = 'butt';
+    ctx.lineWidth = R * (1 - G.inner) + (G.orbit ? 8 : 2);
+    ctx.strokeStyle = ink;
+    ctx.beginPath();
+    ctx.arc(CX, CY, radius, Math.PI * (1 + Math.max(0, at - .1)), Math.PI * (1 + Math.min(1, at + .1)));
+    ctx.stroke();
+    ctx.lineCap = 'round';
+  }
+
   function needle(at, colour, alpha) {
     const angle = Math.PI + Math.max(-.04, Math.min(1.03, at)) * Math.PI;
     const x = Math.cos(angle), y = Math.sin(angle);
@@ -386,13 +408,10 @@ export function mountDial(canvas, root, scaleLabel) {
     if (G.orbit) arc(track, 0, 1, palette.tick, palette.tick[3], 2);
     if (sweep > .004) bloom(0, sweep, colour, 1);
     if (banding()) {
-      const at = bandAt(ts);
-      // The band's own glow peaks at 35% under it; bloom()'s strength scales
-      // its two soft arcs.
-      bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, (BAND_GLOW / .11) * bandFade(ts));
+      bandBloom(bandAt(ts), colour, bandFade(ts));
     } else if (dissolve) {
       const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
-      bloom(Math.max(0, dissolve.at - .09), Math.min(1, dissolve.at + .09), colour, (BAND_GLOW / .11) * (1 - p));
+      bandBloom(dissolve.at, colour, dissolve.fade * (1 - p));
     }
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
@@ -491,13 +510,14 @@ export function mountDial(canvas, root, scaleLabel) {
     ceilingTarget = Math.ceil(required / 50) * 50;
     // A band that loses its reason to travel because the engine reported
     // progress dissolves where it stands; any other handoff simply ends it.
-    const nowBanding = banding();
-    if (wasBanding && !nowBanding && phase === 'reading' && !indeterminate && !booting()) {
-      dissolve = { at: bandAt(lastTs), ts: lastTs };
+    if (phase !== 'reading' || indeterminate || next.still || reducedMotion.matches) {
+      dissolve = null;
+    } else if (bandStart !== null) {
+      dissolve = { at: bandAt(lastTs), fade: bandFade(lastTs), ts: lastTs };
     }
-    wasBanding = nowBanding;
+    if (!banding()) bandStart = null;
     // A new prompt starts from empty; it doesn't slide down from the last one.
-    if (phase !== was && (phase === 'reading' || phase === 'render')) shown = 0;
+    if (indeterminate || (phase !== was && (phase === 'reading' || phase === 'render'))) shown = 0;
     if (next.still || reducedMotion.matches) {
       // Reopening a recording or first mounting the dial doesn't replay it.
       ceiling = ceilingTarget;
@@ -540,6 +560,7 @@ export function mountDial(canvas, root, scaleLabel) {
   /** Advance the springs; returns whether a frame was drawn. */
   function frame(dt, ts) {
     lastTs = ts;
+    if (banding() && bandStart === null) bandStart = ts;
     let moved = false;
     if (ceiling !== ceilingTarget) {
       // The ceiling eases over 400ms when it changes.
@@ -607,7 +628,7 @@ export function mountDial(canvas, root, scaleLabel) {
     indeterminate = false;
     share = shown = speed = lastSpeed = best = 0;
     dissolve = null;
-    wasBanding = false;
+    bandStart = null;
     springSnap(spring, 0);
     ig = wave = boot = ping = Infinity;
     fl = 0;
@@ -630,6 +651,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** Reduce Motion switched on mid-flight: settle everything to its still frame. */
   function still() {
+    bandStart = dissolve = null;
     ig = wave = boot = ping = Infinity;
     fl = 0;
     ceiling = ceilingTarget;

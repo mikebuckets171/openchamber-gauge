@@ -32,7 +32,9 @@ function oklchToRgb([L, C, hDeg]) {
   const l = (L + .3963377774 * A + .2158037573 * B) ** 3;
   const m = (L - .1055613458 * A - .0638541728 * B) ** 3;
   const s = (L - .0894841775 * A - 1.2914855480 * B) ** 3;
-  const channel = v => Math.round(255 * Math.min(1, Math.max(0, encode(v))));
+  // Keep subpixel changes until paint. Rounding each easing step can strand a
+  // channel three units from its goal and keep requesting frames forever.
+  const channel = v => 255 * Math.min(1, Math.max(0, encode(v)));
   return [
     channel(4.0767416621 * l - 3.3077115913 * m + .2309699292 * s),
     channel(-1.2684380046 * l + 2.6097574011 * m - .3413193965 * s),
@@ -71,11 +73,11 @@ export function rollText(node, value, { move = true, direction = 1, stagger = 0,
     const cell = el('span', 'd');
     cell.append(el('span', 'g', char));
     const was = old[i + offset] ?? '';
-    if (!move || (!all && was === char)) return cell;
+    if (!move || (was === char && (!all || char === '.'))) return cell;
     cell.style.setProperty('--i', String(i));
     cell.style.setProperty('--dir', String(direction));
     cell.style.setProperty('--stagger', `${stagger}ms`);
-    if (was && was !== char) cell.dataset.was = was;
+    if (was) cell.dataset.was = was;
     cell.classList.add('roll');
     // The roll is over when the incoming glyph lands; the ghost goes with it.
     const done = event => {

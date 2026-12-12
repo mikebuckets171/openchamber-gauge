@@ -147,6 +147,8 @@
         min-width: 0;
       }
       .plot-notes { display: grid; gap: 3px; }
+      /* Reserve both lines across a handoff. Only the receipt moves the plot. */
+      .live .plot-head { min-height: calc(2.382rem + 3px); }
       .tps-sub:empty { display: none; }
       :is(.status-label, .tps-sub, .speed-last, .totals-source, .axis-peak, .price-note, .foot-text)::first-letter { text-transform: uppercase; }
       .last-rate { color: var(--oc-fg); font-weight: 500; }
@@ -220,8 +222,6 @@
         color: var(--oc-muted);
       }
       .live-refs {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
         padding-top: .2857rem;
       }
       .ref { display: flex; align-items: center; gap: 5px; }

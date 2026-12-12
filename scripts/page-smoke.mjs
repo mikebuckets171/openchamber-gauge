@@ -165,7 +165,7 @@ try {
     for (const view of [status, rail]) {
       const cells = await view.locator('.value').evaluate(async el => {
         const read = () => ({
-          was: el.querySelectorAll('[data-was]').length,
+          was: el.parentElement.querySelectorAll('[data-was], .previous').length,
           rolling: el.querySelectorAll('.roll').length,
           glyphs: el.querySelectorAll('.d .g').length,
           text: el.textContent,
@@ -192,7 +192,11 @@ try {
       await new Promise(done => {
         const step = () => {
           frames += 1;
-          if (!value.textContent.trim()) blank += 1;
+          const old = value.parentElement.querySelector('.previous');
+          const incoming = Number(getComputedStyle(value).opacity);
+          const outgoing = old ? Number(getComputedStyle(old).opacity) : 0;
+          if (!value.textContent.trim() || incoming + outgoing < .9) blank += 1;
+          if (incoming > .5 && outgoing > .5) doubles += 1;
           // D3: no cell may show two glyphs above half opacity at once.
           for (const cell of value.querySelectorAll('.d')) {
             const glyph = cell.querySelector('.g');
@@ -220,6 +224,7 @@ try {
     // itself as the previous reply, and the subline keeps its words but
     // carries no rate figure beside the hero's.
     await rail.locator('.last-rate').filter({hasText:'Last reply 45.9 tok/s avg'}).waitFor();
+    assert.match(await rail.locator('.last-line').innerText(), /1\.3k tok$/);
     assert.ok(!(await rail.locator('.tps-sub').innerText()).includes('tok/s'),
       'the subline drops its number while writing');
     await statusFrame.waitForFunction(() => {
@@ -253,7 +258,7 @@ try {
         await new Promise(done => {
           const step = () => {
             frames += 1;
-            if (value.querySelectorAll('.roll').length) rolling += 1;
+            if (value.parentElement.querySelector('.roll, .previous')) rolling += 1;
             if (value.textContent !== last) {
               const now = performance.now();
               if (prevChange !== null) changes.push(now - prevChange);
@@ -385,6 +390,14 @@ try {
       assert.equal(rest.drawn, true, 'the last-reply marker is drawn on the rim');
     }
     assert.equal(await bars.count(), 15);
+    if (!phone) {
+      // The chart owns pointer events, including the gap between lit segments.
+      const stepsChart = rail.locator('[data-chart="steps"]');
+      const { width, height } = await stepsChart.boundingBox();
+      await stepsChart.hover({ position: { x: width - 5, y: height / 2 } });
+      await rail.locator('.steps-hover').filter({hasText: /^Step 47\.8 tok\/s/}).waitFor();
+      await page.mouse.move(0, 0);
+    }
     // The landed turn raises its receipt under the trace; WebKit reads nothing
     // from it until it has opened.
     await statusFrame.waitForFunction(() => {
@@ -435,7 +448,8 @@ try {
     assert.ok(fadeInk.middle > 0 && fadeInk.edge < fadeInk.middle, `left fade ${JSON.stringify(fadeInk)}`);
     await page.unroute('**/sample?**');
     await fact(status, 'reply').getByRole('button').click();
-    await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
+    await fact(status, 'reply').getByText('45.9 tok/s · measured', {exact:true}).waitFor();
+    assert.equal(await fact(status, 'reply').getByText(/47\.8 tok\/s/).count(), 0);
     for (const [index, frame] of frames.entries()) {
       assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.receipts), phone ? receiptsBefore[index] : receiptsBefore[index] + 1);
     }
@@ -543,11 +557,27 @@ try {
     assert.equal(await rail.locator('html').getAttribute('data-oc-theme'), 'light');
     assert.equal(await rail.locator('.meter-layout').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), phone ? 1 : 2);
     assert.equal(await rail.locator('.meter[data-surface="page"]').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
-    // The light dial is an instrument, not a wash of colour: the unlit ticks
-    // sit at 3:1 or better against the page, and the lit arc is at least 2:1
-    // darker than the ticks it crosses — a difference of luminance a
-    // colour-blind reader can see, not of hue alone. Sampled off the canvas.
-    const hostBg = await page.evaluate(() => {
+    await page.close();
+    console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);
+  }
+  // The light dial, sampled off its own canvas on the display it is designed
+  // for: a 2x screen, which is what every Mac and phone this panel runs on.
+  // The unlit ticks are marks (3.0-3.5:1 against the page); the lit arc is at
+  // least 2:1 darker than the ticks it crosses, so the arc reads as a
+  // difference of luminance a colour-blind reader can see, not of hue alone.
+  {
+    const inkPage = await browser.newPage({ viewport: { width: 900, height: 850 }, deviceScaleFactor: 2 });
+    inkPage.setDefaultTimeout(7000);
+    inkPage.on('pageerror', error => errors.push(`light dial: ${error.message}`));
+    await inkPage.goto(new URL('full?theme=light', url).href);
+    const dialAt = inkPage.frameLocator('#panel').locator('canvas.dial');
+    await dialAt.waitFor();
+    assert.equal(await inkPage.frameLocator('#panel').locator('html').getAttribute('data-oc-theme'), 'light');
+    await inkPage.click('[data-phase=readpct]');
+    await inkPage.waitForTimeout(1500); // the arc and each tick's light fully settled
+    // The surface the guest sits on: the guest chain is transparent, the host
+    // paints the page behind the iframe.
+    const pageBg = await inkPage.evaluate(() => {
       let node = document.querySelector('#panel');
       while (node) {
         const c = getComputedStyle(node).backgroundColor;
@@ -556,10 +586,7 @@ try {
       }
       return getComputedStyle(document.body).backgroundColor;
     });
-    await rail.locator('canvas.dial').waitFor();
-    await rail.locator('.value').filter({ hasText: '62' }).waitFor();
-    await page.waitForTimeout(1400); // the arc and every tick's light fully settled
-    const dialInk = await rail.locator('canvas.dial').evaluate((cv, surface) => {
+    const dialInk = await dialAt.evaluate((cv, surface) => {
       const dpr = cv.width / 270;
       const flat = document.createElement('canvas');
       flat.width = cv.width; flat.height = cv.height;
@@ -567,19 +594,39 @@ try {
       ctx.fillStyle = surface || '#ffffff';
       ctx.fillRect(0, 0, flat.width, flat.height);
       ctx.drawImage(cv, 0, 0);
+      const lum = ([r, g, b]) => {
+        const f = v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; };
+        return .2126 * f(r) + .7152 * f(g) + .0722 * f(b);
+      };
+      // A tick's core: the darkest opaque pixel near where the tick is drawn.
+      // A 2 px stroke can straddle a pixel boundary, and the half-covered grey
+      // would read as a weaker mark than the dial actually draws.
+      const core = (x, y) => {
+        const span = Math.max(2, Math.round(2 * dpr));
+        const px = Math.round(x * dpr), py = Math.round(y * dpr);
+        const x0 = Math.max(0, px - span), y0 = Math.max(0, py - span);
+        const x1 = Math.min(flat.width - 1, px + span), y1 = Math.min(flat.height - 1, py + span);
+        const box = ctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data;
+        let best = null, bestL = Infinity;
+        for (let i = 0; i < box.length; i += 4) {
+          if (box[i + 3] === 0) continue;
+          const rgb = [box[i], box[i + 1], box[i + 2]], l = lum(rgb);
+          if (l < bestL) { bestL = l; best = rgb; }
+        }
+        return best;
+      };
       const CX = 135, CY = 138, R = 117, LAST = 60;
       const tick = f => {
         const i = Math.round(f * LAST), a = Math.PI + (i / LAST) * Math.PI;
         const mid = (R * (i % 15 === 0 ? .79 : .86) + R) / 2;
-        const d = ctx.getImageData(Math.round((CX + Math.cos(a) * mid) * dpr), Math.round((CY + Math.sin(a) * mid) * dpr), 1, 1).data;
-        return [d[0], d[1], d[2]];
+        return core(CX + Math.cos(a) * mid, CY + Math.sin(a) * mid);
       };
       const lit = [], unlit = [];
       for (let i = 8; i <= 30; i++) lit.push(tick(i / LAST));
       for (let i = 44; i <= 57; i++) unlit.push(tick(i / LAST));
       const middle = rows => [0, 1, 2].map(c => rows.map(r => r[c]).sort((a, b) => a - b)[rows.length >> 1]);
-      return { lit: middle(lit), unlit: middle(unlit) };
-    }, hostBg);
+      return { lit: middle(lit), unlit: middle(unlit), phase: cv.__gaugeDial?.().phase ?? null };
+    }, pageBg);
     const relativeLuminance = ([r, g, b]) => {
       const f = v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; };
       return .2126 * f(r) + .7152 * f(g) + .0722 * f(b);
@@ -588,13 +635,14 @@ try {
       const [x, y] = [relativeLuminance(a), relativeLuminance(b)].sort((p, q) => q - p);
       return (x + .05) / (y + .05);
     };
-    const pageRgb = (hostBg ?? '#ffffff').match(/\d+/g)?.slice(0, 3).map(Number) ?? [255, 255, 255];
+    const pageRgb = (pageBg ?? '#ffffff').match(/\d+/g)?.slice(0, 3).map(Number) ?? [255, 255, 255];
     const againstPage = contrast(dialInk.unlit, pageRgb);
     const arcAgainstTicks = contrast(dialInk.lit, dialInk.unlit);
+    assert.equal(dialInk.phase, 'reading', `the dial is ${dialInk.phase}, not reading`);
     assert.ok(arcAgainstTicks >= 2, `the lit arc is only ${arcAgainstTicks.toFixed(2)}:1 against the unlit ticks (lit rgb(${dialInk.lit}) unlit rgb(${dialInk.unlit}))`);
-    assert.ok(againstPage >= 2.8 && againstPage <= 3.9, `unlit ticks read ${againstPage.toFixed(2)}:1 against the page, outside 3.0-3.5:1`);
-    await page.close();
-    console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);
+    assert.ok(againstPage >= 3 && againstPage <= 3.5, `unlit ticks read ${againstPage.toFixed(2)}:1 against the page, outside 3.0-3.5:1`);
+    console.log(`PASS light dial ink: unlit ticks ${againstPage.toFixed(2)}:1 against the page, lit arc ${arcAgainstTicks.toFixed(2)}:1 against them`);
+    await inkPage.close();
   }
   assert.deepEqual(errors, []);
 } finally {

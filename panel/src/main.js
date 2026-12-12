@@ -76,7 +76,7 @@ let subsDetailOpen = false;
 let subsDetailUntil = 0;
 let subsDetailKey = '';
 let stepHover = null;
-let lastStepsSig = '';
+let lastDrawnAverage = null;
 let lastDrawnLimit = null;
 let lastDrawnKey = '';
 let lastDrawnW = 0;
@@ -1157,7 +1157,7 @@ const putText = (node, value) => { if (node.textContent !== value) node.textCont
 function stepReadout(step) {
   // In and out apart, in the order the step spent them: a step that read 90k
   // and wrote 2k is a different animal from one that read 2k and wrote 90k.
-  let text = `${Math.round(step.tps)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
+  let text = `Step ${step.tps.toFixed(step.tps >= 100 ? 0 : 1)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
   const at = dateClock(step.at);
   if (at) text += ` · ${at}`;
   if (step.cost > 0) text += ` · ${money4(step.cost)}`;
@@ -1245,7 +1245,7 @@ function drawSteps(data) {
   ui.stepRange.textContent = limit ? `${limit} shown` : 'All steps';
   // What the bars depend on besides the list itself: a filter or a pan picks a
   // different slice of the same list, and the cache below must see that.
-  const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}`;
+  const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}|${known}`;
   // The count is every step the session and its subagents ran, not only the
   // bars the meter can draw or rate.
   if (stepFilter) {
@@ -1263,18 +1263,8 @@ function drawSteps(data) {
   // A list that shrank under the pointer has no bar at that index any more.
   if (stepHover !== null && stepHover >= steps.length) stepHover = null;
   const hover = stepHover;
-  // Content signature, not array identity: a server that rebuilds its list —
-  // or the preview fixture — sends a fresh array with the same steps four
-  // times a second, and an identity check would rebuild every rect for
-  // nothing. One integer pass over the drawn bars costs microseconds. It mixes
-  // by xor-then-multiply rather than by addition, so a step that gains 1 tok/s
-  // while its neighbour loses 10 tokens can't add up to the same number, and
-  // it carries the subagent flag because that is the bar's colour.
-  let sig = 0x811c9dc5;
-  for (const step of steps) {
-    sig = (sig ^ (Math.round(step.tps * 10) + step.tokens + (step.sub ? 1 : 0))) * 16777619 | 0;
-  }
-  const stepsSig = `${steps.length}|${known}|${sig}`;
+  const sameWindow = limit === lastDrawnLimit && drawKey === lastDrawnKey &&
+    width === lastDrawnW && height === lastDrawnH;
   if (steps.length === 0) {
     ui.stepsSummary.textContent = '';
     ui.stepsAxis.hidden = true;
@@ -1285,8 +1275,8 @@ function drawSteps(data) {
     drawnBars = [];
     drawnHoverCol = null;
     stepHover = null;
-    if (stepsSig === lastStepsSig && limit === lastDrawnLimit && drawKey === lastDrawnKey && width === lastDrawnW && height === lastDrawnH) return;
-    lastStepsSig = stepsSig;
+    if (sameWindow && lastDrawnAverage === null) return;
+    lastDrawnAverage = null;
     lastDrawnLimit = limit;
     lastDrawnKey = drawKey;
     lastDrawnW = width;
@@ -1309,7 +1299,7 @@ function drawSteps(data) {
   const ended = replayEnd(data.recording, data.generatedAt);
   ui.stepsNow.textContent = atRightEdge && !ended ? `now ${dateClock(Date.now())}` : `last ${dateClock(lastDrawnAt)}`;
   ui.stepsNow.title = atRightEdge && !ended ? 'the current time' : 'the newest step on the chart';
-  // Tokens over stream time across the bars on screen: the green line and the
+  // Tokens over stream time across the bars on screen: the dashed line and the
   // label describe the same steps the chart draws.
   const totalTokens = steps.reduce((sum, step) => sum + step.tokens, 0);
   const totalMs = steps.reduce((sum, step) => sum + step.ms, 0);
@@ -1341,16 +1331,15 @@ function drawSteps(data) {
     ui.stepsStart.hidden = true;
     ui.stepsNow.hidden = true;
   }
+  // Polls can return fresh objects for identical bars. Compare the actual
+  // heights, colours and average line, including duration-only corrections.
+  const sameGeometry = sameWindow && average === lastDrawnAverage &&
+    steps.length === drawnSteps.length && steps.every((step, i) =>
+      step.tps === drawnSteps[i].tps && step.sub === drawnSteps[i].sub);
   // The pointer handler maps a position to the bar under it with these, so they
   // always describe the list that was last drawn.
   drawnSteps = steps;
   drawnSlot = slot;
-  const sameGeometry =
-    stepsSig === lastStepsSig &&
-    limit === lastDrawnLimit &&
-    drawKey === lastDrawnKey &&
-    width === lastDrawnW &&
-    height === lastDrawnH;
   // Nothing changed: keep the bars, and with them the column the pointer is
   // reading. This runs four times a second and rebuilding a thousand rects each
   // time was the most expensive thing on the page.
@@ -1387,7 +1376,7 @@ function drawSteps(data) {
     lastDrawnHover = hover;
     return;
   }
-  lastStepsSig = stepsSig;
+  lastDrawnAverage = average;
   lastDrawnLimit = limit;
   lastDrawnKey = drawKey;
   lastDrawnW = width;
@@ -1674,7 +1663,7 @@ function refreshChartWindows(now) {
   if (!liveHovering && now > zoomResetAt) liveTargetMs = ZOOM_MIN_MS;
   if (!stepHovering && !stepDrag && now > stepResetAt) {
     stepTarget = 0;
-    if (stepPan > 0) { stepPan = 0; lastStepsSig = ''; }
+    if (stepPan > 0) { stepPan = 0; lastDrawnKey = ''; }
   }
   if (subsDetailOpen && now > subsDetailUntil
     && !ui.subsDetail.matches(':hover') && !ui.subsDetail.contains(document.activeElement)) {
@@ -1781,7 +1770,7 @@ function render(data) {
           // the number while the hero counts the reply's own rate.
           : data.live?.subagent
             ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing`
-            : 'last 3 s'
+            : 'rate over the last 3 s'
       : data.status === 'tool'
         ? data.live?.subagent
           ? 'a subagent is running a tool · the model is not streaming'
@@ -1816,15 +1805,8 @@ function render(data) {
   paintSubsDetail(members, subagents.count ?? 0);
 
   const lastStep = data.live?.lastStep;
-  // The tokens the turn generated (output + reasoning), not its whole bill: the
-  // line answers "what did this turn produce", and the step answers a different
-  // one. Never fall back to consumed — that reads IN+CACHE+OUT and overstates it.
-  const turnTokens = Number.isFinite(data.turn?.tokens) ? data.turn.tokens : null;
-  const tokensText = turnTokens === null ? '' : ` · ${compact(turnTokens)} tok`;
-  // Only name the owner when there is somebody else in the tree to tell apart.
-  const lastSub = lastStep?.sub ? ' · subagent' : (data.subagents?.count ?? 0) > 0 ? ' · main' : '';
-  const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
-  const heroAvg = data.gauge?.lastTurn?.tokensPerSecond;
+  const reply = data.gauge?.lastTurn;
+  const heroAvg = reply?.tokensPerSecond;
   // One resting speed: the header leads with the reply average — the hero's
   // own figure and words — and nothing else beside it. While a turn is in
   // flight the hero counts something else (a live rate, seconds of a reading
@@ -1835,11 +1817,15 @@ function render(data) {
   if (Number.isFinite(heroAvg) && heroAvg > 0) {
     const figure = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
     ui.lastRate.textContent = inFlight ? `Last reply ${figure}` : figure;
-    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
+    // The active turn's running bill and the last step's duration don't belong
+    // to the previous reply. Use its receipt until the new reply lands.
+    ui.lastRest.textContent = inFlight
+      ? Number.isFinite(reply.tokens) ? ` · ${compact(reply.tokens)} tok` : ''
+      : typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
   } else {
     ui.lastRate.textContent = '';
     ui.lastRest.textContent = lastStep
-      ? `last step ${seconds(lastStep.ms)}${tokensText}${Number.isFinite(lastStep.tps) && lastStep.tps > 0 ? '' : ' · too short to rate'}${lastSub}${lastCost}`
+      ? `last step ${seconds(lastStep.ms)}${Number.isFinite(lastStep.tps) && lastStep.tps > 0 ? '' : ' · too short to rate'}`
       : 'no finished step yet';
   }
 
@@ -2260,7 +2246,7 @@ host.onSession((session) => {
   ui.subsToggle.hidden = true;
   // The drawn chart belongs to the session that left: force the empty one, and
   // never let the idle skip compare against the previous session's drawing.
-  lastStepsSig = '';
+  lastDrawnKey = '';
   stepHover = null;
   liveHovering = stepHovering = false;
   zoomResetAt = stepResetAt = 0;
