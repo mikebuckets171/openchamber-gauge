@@ -1,6 +1,7 @@
 import { createCurveMotion, nextScale, seriesPoints, smoothSegments } from './chart.js';
 import { reducedMotion, replayEnd } from './readings.js';
 import { readPalette, rgba } from './instrument.js';
+import { mixOklch } from './motion.js';
 
 // The strip's trace: Gauge 3's Instrument drawing (area gradient, gradient
 // line, prompt bands) on a canvas, over the clock's own window, points and
@@ -30,6 +31,10 @@ export function mountClock(button, onWindow, root) {
   let wasMoving = false;
   // The line's colour eases between phases, and the first picture draws itself in.
   let hue = null, hueAt = 0, mixing = false, revealAt = null;
+  // Layout is measured once per answer, never per frame: reading it inside the
+  // sliding window's frame forced a synchronous layout every frame, right after
+  // an answer had dirtied the page.
+  let cssWidth = 1, gutter = 8;
   const shade = () => (hue ?? phaseColour()).map(Math.round);
   const revealed = stamp => revealAt === null ? 1 : Math.min(1, Math.max(0, (stamp - revealAt) / 1000));
 
@@ -39,13 +44,17 @@ export function mountClock(button, onWindow, root) {
     : phase === 'tool' ? palette.tool
       : phase === 'render' ? palette.render : palette.write;
 
+  function measure() {
+    cssWidth = Math.max(1, canvas.getBoundingClientRect().width);
+    gutter = label.offsetWidth;
+  }
+
   function fit() {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const width = Math.max(1, canvas.getBoundingClientRect().width);
-    const bw = Math.round(width * dpr), bh = Math.round(HEIGHT * dpr);
+    const bw = Math.round(cssWidth * dpr), bh = Math.round(HEIGHT * dpr);
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return width;
+    return cssWidth;
   }
 
   function strokeCurve(xy) {
@@ -196,8 +205,10 @@ export function mountClock(button, onWindow, root) {
     const goal = phaseColour();
     if (!hue || reducedMotion.matches) hue = [...goal];
     else {
-      const k = Math.min(1, Math.max(0, stamp - hueAt) / 1000 * 9);
-      for (let c = 0; c < 3; c++) hue[c] += (goal[c] - hue[c]) * Math.min(.3, k);
+      const k = Math.min(.3, Math.min(1, Math.max(0, stamp - hueAt) / 1000 * 9));
+      // Through OKLCH's shorter hue path: the trace keeps its chroma across a
+      // phase handoff instead of crossing grey.
+      hue = mixOklch(hue, goal, k);
     }
     hueAt = stamp;
     mixing = goal.some((value, c) => Math.abs(value - hue[c]) > 2);
@@ -218,7 +229,7 @@ export function mountClock(button, onWindow, root) {
         : latest && state.generatedAt - latest < span ? latest : state.generatedAt;
     const from = now - span;
     // The window's label keeps a gutter of its own, so the line never runs under it.
-    const width = Math.max(40, fit() - label.offsetWidth - 8);
+    const width = Math.max(40, fit() - gutter - 8);
     const visible = points.filter(point => point.t >= from && point.t <= now);
     const peak = Math.max(1, ...visible.map(point => point.v));
     ceiling = moving ? nextScale(ceiling, [peak], Math.min(200, stamp - drawn)) : peak;
@@ -248,6 +259,8 @@ export function mountClock(button, onWindow, root) {
     points = data ? seriesPoints(data, data[key]?.v?.length ? key : 'series') : [];
     const windowLabel = seconds === 30 ? copy.clock30 : seconds === 300 ? copy.clock5 : copy.clock60;
     label.textContent = end === null ? windowLabel : `${windowLabel} · ${copy.ended}`;
+    // Measure after the label changes so a longer replay label never overlaps.
+    if (!button.disabled) measure();
     button.setAttribute('aria-label', `${copy.clockAria}: ${label.textContent}`);
     button.title = end === null ? label.textContent : `${label.textContent} · ${new Date(end).toLocaleString()}`;
     paint(at, force);

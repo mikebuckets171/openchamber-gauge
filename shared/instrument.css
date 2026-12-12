@@ -6,22 +6,63 @@
    Error and warning stay the host's --oc-error / --oc-warning. */
 :root, :host {
   --g-write: #0a84c6;
+  --g-step: #076694;
+  --g-step-sub: #6041a8;
   --g-read: #b86e00;
   --g-tool: #7a4fe0;
   --g-land: #1f9d5a;
   --g-land-ink: #146942;
   --g-render: #c2397f;
-  --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
+  /* Light theme: the unlit ticks and the track are marks, not ghosts — but
+     marks, not competitors: 3.0-3.5:1 against the page (WCAG non-text), so
+     the lit arc keeps the hierarchy. Measured on sampled pixels: 50% ink
+     composites to ~3.2:1 on white; 55% overshot at 3.7:1. */
+  --g-tick: color-mix(in srgb, var(--oc-fg) 50%, transparent);
   --g-peak: #1d1f22;
   --g-hot: #0b4f7d;
+  /* On a light page the dial's lit arc is ink, not a wash of colour: the same
+     hues a shade darker, and drawn nearly opaque. A half-transparent mid-tone
+     laid over a 3.2:1 grey tick measures 1.2-1.3:1 against it — a difference
+     of hue only, invisible to a colour-blind reader. These are at least 2:1
+     darker than the unlit ticks they cross (measured 2.3-2.7:1 sampled), and
+     keep --g-write/--g-read above for the trace, the digits and the chart. */
+  --g-arc-write: #0a4f78;
+  --g-arc-read: #744500;
+  --g-arc-tool: #4a2f96;
+  --g-arc-land: #115a38;
+  --g-arc-render: #8a2459;
+  /* The lit arc's floor alpha, and the dim amber the reading arc rests at. */
+  --g-lit-floor: .9;
+  --g-band-tint: .45;
+  /* Reference lines (a chart's peak/average dashes) carry their meaning in
+     their position alone, so they need the 3:1 a mark needs. Muted ink at the
+     .55-.6 the charts draw it at composites to 2.4-2.7:1 on a light page;
+     near-ink ink composites to 3.2-3.7:1 — the same weight as the dial's
+     ticks, which is what a reference line should look like. */
+  --g-ref: color-mix(in srgb, var(--oc-fg) 92%, transparent);
 }
 :root[data-oc-theme="dark"], :host([data-oc-theme="dark"]) {
   --g-write: #62d0ff;
+  --g-step: var(--g-write);
+  --g-step-sub: #b8a3ff;
   --g-read: #ffb547;
   --g-tool: #b48cff;
   --g-land: #79e3a3;
   --g-land-ink: var(--g-land);
   --g-render: #ff8fc7;
+  /* Dark stays exactly as it was: a faint 12% ink on a dark page. */
+  --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
   --g-peak: #f2f2f3;
   --g-hot: #f2f2f3;
+  /* And the arc keeps its own phase colours, the .45 floor it has always had
+     and the 28% reading tint: nothing about the dark dial changes. */
+  --g-arc-write: var(--g-write);
+  --g-arc-read: var(--g-read);
+  --g-arc-tool: var(--g-tool);
+  --g-arc-land: var(--g-land);
+  --g-arc-render: var(--g-render);
+  --g-lit-floor: .45;
+  --g-band-tint: .28;
+  /* Dark keeps the muted ink the charts have always used for references. */
+  --g-ref: var(--oc-muted);
 }

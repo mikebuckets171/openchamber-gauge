@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.2.1
+
+- **Reading without a percentage** now lights the whole track in dim amber.
+  A brighter band travels across it and the needle lifts a few degrees. The
+  band fades where it is when real progress arrives. Reduce Motion keeps the
+  track still and the needle at zero.
+- **One reply average** in Work Status, the rail and Took. Tap a bar in Step
+  history to see that step's speed. Opening the facts moves the receipt into
+  Took instead of showing it twice.
+- The dial has one needle and a stop just past full scale. Phase colours ease
+  through the handoff. Writing speeds hold for half a second, with a short
+  roll for the digits that changed. The green finish light fades if another
+  prompt starts and stays off when a render takes over.
+- Stronger contrast on light backgrounds, quieter chart labels and fewer
+  redraws when the same steps arrive again.
+- Charts support keyboard inspection. Session totals fit the narrow column
+  on tablets. Long tool names keep the section arrow in view.
+- Closing sections and opening the budget form move smoothly in WebKit.
+  Switching on Reduce Motion stops an entrance already in progress.
+- Budget fields keep what you type and focus the first invalid amount.
+- Saved replies open at rest. Long durations keep whole minutes, and the
+  expanded subagent list shows complete names and costs.
+- New README animation and four uncropped examples.
+
 ## 3.2.0
 
 - **Reading has its own state.** From the moment you send until the first word,
@@ -10,8 +34,8 @@
 - **Prompt reading and speed match oMLX.** Gauge picked oMLX's per-request row
   by counting rows, so with a second local chat in flight it recorded nothing,
   or the other chat's prompt. Rows are now matched by `X-oMLX-Request-ID`. On
-  five live replies Gauge's speed equalled oMLX's own to the decimal and the
-  reading time came within 2%. The engine's own prefill time fills in reads
+  five live replies Gauge's speed equalled oMLX's own to the decimal. Reading
+  times varied with the polling interval. The engine's prefill time fills in reads
   shorter than one poll.
 - **A tool shows its running time**, in violet, instead of a bright "0 tok/s";
   compaction likewise.

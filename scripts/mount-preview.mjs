@@ -40,7 +40,7 @@ function finishedStep(member, model, at, n) {
     cost: model === cloud ? 0.011 : 0,
   });
   // A local engine's step takes its own figure from the engine, as the service does.
-  if (model !== cloud) noteEngineFigure(member, data.assistantMessageID, 40 + (n % 5) * 1.5);
+  if (model !== cloud) noteEngineFigure(member, data.assistantMessageID, n === 14 ? 47.8 : 40 + (n % 5) * 1.5);
 }
 
 export function example(phase, now = Date.now(), phaseAt = now, openedAt = phaseAt) {
@@ -57,8 +57,8 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   // A shell call that has been running for twelve seconds, as the service reads it.
   if (phase === 'tool') {
     const call = { sessionID: session, id: 'call_preview' };
-    applyEvent(root, { type: 'session.tool.input.started', created: now - 12_000, data: { ...call, name: 'shell' } });
-    applyEvent(root, { type: 'session.tool.called', created: now - 12_000, data: call });
+    applyEvent(root, { type: 'session.tool.input.started', created: phaseAt - 12_000, data: { ...call, name: 'shell' } });
+    applyEvent(root, { type: 'session.tool.called', created: phaseAt - 12_000, data: call });
   }
   root.historyAt = sub.historyAt = now;
   // Keep timestamps across polls, as a real recording does: only a working
@@ -81,8 +81,10 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   answer.gauge = {
     prompt: phase === 'prompt' ? { kind: 'primary', total: 20_000, processed: 12_400, timeMs: 3400 } : null,
     // The service's own reading window: every engine gets one, and only an
-    // engine that reports progress gets a share.
-    reading: phase === 'read' ? { since: now - 12_000, newTokens: null, share: null }
+    // engine that reports progress gets a share. A reading with no share counts
+    // its own seconds, so its window starts at the phase the page selected and
+    // keeps growing, the way a real one does.
+    reading: phase === 'read' ? { since: phaseAt - 4_000, newTokens: null, share: null }
       : phase === 'readpct' ? { since: now - 3_400, newTokens: 18_000, share: .62 }
         : null,
     engineTps: root.turnActive ? null : 47.8,

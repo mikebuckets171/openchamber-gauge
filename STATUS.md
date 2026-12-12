@@ -1,6 +1,6 @@
 # Gauge
 
-Release: **3.2.0 — Instrument**, built on Token Meter v2.1.1, with
+Version: **3.2.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
@@ -9,9 +9,9 @@ Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
 Billed and list prices are separate; the offline book covers 967 models.
 
 The dial rests with its needle at zero and the arc dark; the last reply's speed
-stays as a marker tick on the rim. The needle is a real spring (about 13%
-overshoot, settled in about half a second, fixed 1/240 s substeps), so a landing
-dips past zero and the power-on sweep overshoots the top before it settles.
+stays as a marker tick on the rim. The free spring overshoots by 12% and
+settles in 0.60 s. The power-on sweep stops at 3° past full. A prompt with
+no reported percentage gets a moving amber band and an elapsed clock.
 
 The live speed is the engine's own counter while a local reply streams. oMLX
 is read from its own rows — the active-models card on `/admin/api/stats`
@@ -25,15 +25,17 @@ engine behind llama-swap through `/running`, and oMLX through its own
 `/api/status`. The loaded model comes from Splash's serve records, with the
 launcher's lock when oMLX's engine answers 401.
 
-The dial updates the two existing views. The phone rail and full-screen page
-reuse the same bundle. The browser fixtures cover the display and gestures
-at 320–1120 px; the manifest and generated bundles are checked before release.
+Work Status, the rail and Took show one reply average. Step history keeps
+the individual speeds. Both charts support keyboard inspection. Chrome and
+WebKit fixtures cover 320–1440 px. No totals overlapped at any of 431 widths
+tested per browser. Saved replies opened at zero with no entrance motion.
+Writing speeds hold for at least half a second. In Chrome at normal speed
+and with 4× and 8× CPU slowdown, the digits were still for 61.3% of frames
+across complete readings. The dial and trace stop repainting at rest.
 
 ## Next
 
-- Merge the 3.2.0 PR, tag it, and pull the installed extension
-  (`~/.config/openchamber/extensions/gauge`).
-- On the physical iPhone, check Status during a prompt read, a tool run and a
-  compaction, the Gauge tab in the workspace drawer, and Gauge from the
-  sessions list's **More** menu. Browser checks do not settle the phone.
+- After the tagged update, check Work Status on the physical iPhone during
+  prompt reading, a tool and compaction. Check the Gauge tab in the workspace
+  drawer and the full-screen page under **More**.
 - The listing email remains on hold.

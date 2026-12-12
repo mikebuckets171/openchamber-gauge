@@ -1,12 +1,11 @@
 <p align="center">
-  <img src="docs/gauge-hero.webp" width="720" alt="Gauge in OpenChamber: the dial reads a prompt in amber, then writes at 48 tok/s in blue, runs a tool in violet, and lands with a receipt">
+  <img src="docs/gauge-hero.webp" width="720" alt="Gauge reads a prompt in amber, writes in blue, runs a tool in violet and lands at an average of 45.9 tok/s. The needle returns to zero.">
 </p>
 
 <h1 align="center">Gauge</h1>
 
 <p align="center"><b>A precision instrument for watching a chat think.</b><br>
-How fast the model is writing, where the reply spent its time, and what it cost —<br>
-read from the engine itself, never guessed.</p>
+How fast the model is writing, where the reply spent its time, and what it cost.</p>
 
 <p align="center">
   <a href="#install">Install</a> · <a href="#what-you-see">What you see</a> · <a href="#how-it-measures">How it measures</a> · <a href="CHANGELOG.md">Changelog</a>
@@ -29,8 +28,8 @@ setting.
 sweeps the arc while the clock counts; when the engine reports progress, the arc
 fills to a real percentage. Gauge never invents one.</td>
 <td width="50%" valign="top"><img src="docs/state-writing.png" alt="Writing"><br>
-<b>Writing.</b> The needle is the engine's own tokens per second, live. Digits
-roll like an odometer, and the trace underneath keeps an hour of history.</td>
+<b>Writing.</b> The needle follows the live speed. The number holds for half
+a second so you can read it. The trace underneath keeps an hour of history.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/state-tool.png" alt="Running a tool"><br>
@@ -39,19 +38,21 @@ tool's running time. The trace keeps the colour of what really happened at each
 moment.</td>
 <td valign="top"><img src="docs/state-landed.png" alt="Reply landed"><br>
 <b>Landed.</b> A green crest, then the needle parks at zero. A tick on the rim
-keeps the last reply's speed, and a receipt says how long it took and how many
+keeps the reply average, and a receipt says how long it took and how many
 tokens it wrote.</td>
 </tr>
 </table>
 
-**Glance first, tap for the rest.** At rest Gauge is one line. Tap it to open
+**Glance first, tap for the rest.** Tap the dial to open
 **Took** (the reply's time cut into reading, waiting, writing and tools),
 **Model** (billing and cache) and **Memory** (Mac pressure, which shows its own
-row when it turns amber or red).
+row when it turns amber or red). The receipt moves into **Took** while the
+details are open.
 
 **The rail** has the large dial, **Output history**, **Step history** and
-**Session details**. Zoom a chart with its range buttons or by scrolling, tap a
-step for its reading, and pick a subagent to filter its steps. **Cost** separates
+**Session details**. Zoom with the range buttons or by scrolling. Tap a chart
+or tab to it and use the arrow keys to inspect readings. Pick a subagent to
+filter its steps. **Cost** separates
 what you were billed from list price.
 
 **On the phone**, Gauge is a tab in the workspace drawer and a full-screen page
@@ -97,9 +98,14 @@ per-request rows (matched to this reply by its `X-oMLX-Request-ID`, so a second
 chat on the same engine never mixes in), Splash's decode batches in `/metrics`,
 or llama.cpp's `n_decoded` per slot in `/slots`. When the engine cannot be read,
 Gauge falls back to Token Meter's estimate from streamed output over the last
-three seconds, calibrated against completed steps, and marks it as estimated.
+three seconds, calibrated against completed steps.
 
-**A step's speed** (the last step, and the rail's step bars) has one rule
+**The reply average** is the same in Work Status, the rail and the receipt
+details. When every step has an engine reading, Gauge divides the total
+generated tokens by the sum of those steps' generation times. To check one
+step instead, tap its bar in **Step history**.
+
+**A step's speed** in Step history has one rule
 (`service/src/speed.js`). A local engine (Splash, llama-swap, llama-server or
 llama.cpp) gives its own tokens per second, from the engine's final `timings`:
 the figure Splash writes in its `Done` log. That figure is the step's speed
@@ -107,9 +113,7 @@ and its span. A local step whose figure never arrives has no speed, rather than
 a number counted from the stream's clock. Any other step is timed from its
 call's start to its end, less the tools it ran, and a span under 150 ms carries
 no rate. A cloud step therefore includes the wait for its first word, and a
-burst of text cannot spike it. While a local step is still writing, the headline
-shows an estimate from its streamed text, marked as estimated, until the
-engine's figure arrives.
+burst of text cannot spike it.
 
 **The prompt reading** comes from the engine's own `return_progress` frames:
 llama.cpp's server puts the prompt's progress on the stream when a request asks

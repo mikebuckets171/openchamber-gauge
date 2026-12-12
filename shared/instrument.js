@@ -1,5 +1,6 @@
 // Small and large versions of the same dial: only the geometry changes.
 import { reducedMotion } from './readings.js';
+import { mixOklch } from './motion.js';
 import { createSpring, springSettled, springSnap, springStep } from './spring.js';
 
 // Lengths marked × are fractions of the radius. `quarters` get the longer tick.
@@ -38,6 +39,12 @@ export function readPalette(root) {
     const scale = computed.startsWith('color(srgb ') ? 255 : 1;
     return [numbers[0] * scale, numbers[1] * scale, numbers[2] * scale, numbers[3] ?? 1];
   };
+  // A dial number lives in CSS next to the dial colours, so the light and dark
+  // dials can differ without the drawing code knowing which theme it is in.
+  const number = (token, fallback) => {
+    const value = parseFloat(getComputedStyle(probe).getPropertyValue(token));
+    return Number.isFinite(value) ? value : fallback;
+  };
   const palette = {
     write: resolve('--g-write', '#62d0ff'),
     read: resolve('--g-read', '#ffb547'),
@@ -50,6 +57,17 @@ export function readPalette(root) {
     muted: resolve('--oc-muted', '#888'),
     warning: resolve('--oc-warning', '#fb0'),
     error: resolve('--oc-error', '#f66'),
+    // What the lit arc is painted with. On a light page these are ink shades
+    // of the phase colours; on a dark page they are the phase colours.
+    arc: {
+      write: resolve('--g-arc-write', 'var(--g-write)'),
+      read: resolve('--g-arc-read', 'var(--g-read)'),
+      tool: resolve('--g-arc-tool', 'var(--g-tool)'),
+      land: resolve('--g-arc-land', 'var(--g-land)'),
+      render: resolve('--g-arc-render', 'var(--g-render)'),
+    },
+    litFloor: number('--g-lit-floor', .45),
+    bandTint: number('--g-band-tint', .28),
   };
   probe.remove();
   return palette;
@@ -63,6 +81,9 @@ const ease = x => 1 - (1 - x) ** 3;
 const glide = x => x < .5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2;
 // How long the power-on sweep takes up, then back to the reading.
 const SWEEP_UP = .6, SWEEP_BACK = .8;
+// The stop pin: the sweep may not pass 3° beyond full — a needle meeting its
+// stop, not floating past it — and settles from there.
+const BOOT_PIN = 1 + 3 / 180;
 
 /**
  * The dial on one canvas. Phases: writing, reading (a prompt, or compaction
@@ -100,7 +121,7 @@ export function mountDial(canvas, root, scaleLabel) {
   // What is drawn eases toward what is meant: colour, the lit arc, each tick's
   // light, the needle's brightness and the last-reply marker. So nothing
   // switches in a single frame.
-  let hue = [...palette.write], light = 0, sweep = 0, mark = 0;
+  let hue = [...palette.arc.write], light = 0, sweep = 0, mark = 0;
   const glow = new Float32Array(N), want = new Float32Array(N);
   let lastTs = 0;
   let drawnKey = '';
@@ -124,24 +145,51 @@ export function mountDial(canvas, root, scaleLabel) {
   // While the landing crest runs, the needle holds where the reply ended.
   function targetPos() {
     if (phase === 'writing') return speed / Math.max(1, ceiling);
-    if (phase === 'reading' || phase === 'render') return shown;
+    // An indeterminate reading's needle breathes with the travelling band; a
+    // percentage reading parks on its share.
+    if (phase === 'reading') return shown + (banding() ? breathe() : 0);
+    if (phase === 'render') return shown;
     if (phase === 'idle') return Number.isFinite(wave) ? landFrom : 0;
     return 0;
   }
   const markWant = () => (phase === 'idle' && !booting() && lastSpeed > 0 ? 1 : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
-  // The reading band: one pass every 1.6 s, eased in and out, fading at both ends.
-  const BAND_MS = 1600, BAND_SIGMA = .05;
+  // The reading band: one pass every 1.8 s over a dim amber arc — the whole
+  // arc rests tinted (--g-band-tint), one brighter gaussian band (~20% of it,
+  // peak at full plus a 35% glow) travels 0→100% eased in and out, holds at
+  // the end and fades out over 250 ms before it restarts. A short fade-in keeps
+  // the band from popping at the start of a pass.
+  const BAND_MS = 1800, BAND_FADE_MS = 250, BAND_IN_MS = 150;
+  const BAND_SIGMA = .05, BAND_GLOW = .35;
   const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
+  let bandStart = null;
+  const bandTime = ts => Math.max(0, ts - (bandStart ?? ts)) % (BAND_MS + BAND_FADE_MS);
   const bandAt = ts => {
-    const pass = (ts / BAND_MS) % 1;
-    return pass < .5 ? 2 * pass * pass : 1 - (-2 * pass + 2) ** 2 / 2;
+    const t = bandTime(ts);
+    if (t >= BAND_MS) return 1;
+    const p = t / BAND_MS;
+    return p < .5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2;
   };
-  const bandFade = ts => Math.sin(Math.PI * ((ts / BAND_MS) % 1)) ** .6;
+  const bandFade = ts => {
+    const t = bandTime(ts);
+    if (t < BAND_IN_MS) return t / BAND_IN_MS;
+    if (t <= BAND_MS) return 1;
+    return 1 - (t - BAND_MS) / BAND_FADE_MS;
+  };
+  // The needle breathes with the band: its target lifts at most 4° once per
+  // pass, peaked while the band is mid-arc. The spring drives it, so the lift
+  // has mass; the cap keeps it under 5° whatever the pass does.
+  const BREATHE_DEG = 4;
+  const breathe = () => Math.min(Math.sin(Math.PI * clamp01(bandAt(lastTs))) * (BREATHE_DEG / 180), 5 / 180);
+  // When the engine's progress arrives mid-band, the band dissolves where it
+  // stands over 250 ms instead of vanishing in a frame or lingering at the
+  // far end of the arc as a mark that reads like a value.
+  const DISSOLVE_MS = 250;
+  let dissolve = null;
   const booting = () => Number.isFinite(boot);
-  const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
-    : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
-      : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.write;
+  const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.arc.read
+    : phase === 'tool' ? palette.arc.tool : phase === 'render' ? palette.arc.render
+      : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.arc.write;
   const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
   /** How far round the arc is lit right now. It ends at the needle: a lit arc
    *  that ran past it read as a second, faster speed. */
@@ -153,6 +201,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** Work out what each tick should look like. */
   function aim(ts) {
+    if (dissolve && ts - dissolve.ts >= DISSOLVE_MS) dissolve = null;
     const lit = litNow();
     const tinted = phase === 'waiting' || phase === 'failed';
     // The comet: one lap of the dial every 1.5s, its head fading in so ticks
@@ -162,6 +211,11 @@ export function mountDial(canvas, root, scaleLabel) {
     const at = band ? bandAt(ts) : 0, fade = band ? bandFade(ts) : 0;
     const tail = LAST / 4;
     const head = reducedMotion.matches ? tail : (ts / 1500 % 1) * N;
+    // The lit arc's own shape: full strength at the needle, a floor out at the
+    // start, and the last tick filling in gradually so it glides between ticks.
+    const floor = palette.litFloor, tint = palette.bandTint;
+    const arcLevel = f => lit > 0
+      ? clamp01((lit - f) * LAST + 1) * (floor + (1 - floor) * Math.min(1, f / Math.max(lit, .01)) ** 2) : 0;
     for (let i = 0; i < N; i++) {
       const f = i / LAST;
       let a = 0;
@@ -170,12 +224,22 @@ export function mountDial(canvas, root, scaleLabel) {
         const d = (head - i + N) % N;
         a = reducedMotion.matches ? (d <= tail ? 1 : 0) : d < tail ? (1 - d / tail) ** 1.3 : d > N - 1 ? d - (N - 1) : 0;
       } else if (band) {
-        // A gaussian band, so the light has no hard edge to read as a value.
+        // The whole arc rests at a dim amber, and one brighter gaussian band
+        // travels over it: the light has no hard edge to read as a value.
         const d = (f - at) / BAND_SIGMA;
-        a = Math.exp(-d * d) * fade;
+        a = Math.max(tint, Math.exp(-d * d) * fade);
+      } else if (dissolve) {
+        // The finished band dissolves where it stood while the determinate
+        // reading takes over: no leftover mark at the far end of the arc, and
+        // the real arc is already drawn under the fading one.
+        const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
+        const d = (f - dissolve.at) / BAND_SIGMA;
+        a = Math.max(arcLevel(f), Math.max(tint, Math.exp(-d * d) * dissolve.fade) * (1 - p));
       } else if (lit > 0) {
-        // The last tick fills in gradually, so the arc glides between ticks.
-        a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
+        a = arcLevel(f);
+      } else if (indeterminate && phase === 'reading') {
+        // Reduce Motion holds the dim amber arc: no band, and the needle rests.
+        a = tint;
       }
       want[i] = a;
     }
@@ -193,14 +257,17 @@ export function mountDial(canvas, root, scaleLabel) {
   function relax(dt) {
     const to = targetHue();
     const k = Math.min(1, dt * 9);
-    for (let c = 0; c < 3; c++) hue[c] += (to[c] - hue[c]) * k;
+    // Through OKLCH's shorter hue path: an amber-to-blue handoff keeps its
+    // chroma on the way instead of crossing the grey mud an RGB lerp leaves.
+    hue = mixOklch(hue, to, k);
     light += (targetLight() - light) * Math.min(1, dt * 8);
     mark += (markWant() - mark) * Math.min(1, dt * 9);
     const lit = litNow();
     sweep += (lit - sweep) * Math.min(1, dt * (lit < sweep ? 11 : 28));
     // The band's trailing edge falls faster than a settled arc's, so a pass
-    // reads as one soft band rather than a smear.
-    const fall = banding() ? 8 : 2.8;
+    // reads as one soft band rather than a smear — and a dissolving band's
+    // falls with it, so nothing lingers past its 250 ms.
+    const fall = banding() || dissolve ? 8 : 2.8;
     for (let i = 0; i < N; i++) {
       glow[i] = want[i] >= glow[i] ? glow[i] + (want[i] - glow[i]) * Math.min(1, dt * 30)
         : Math.max(want[i], glow[i] - dt * fall);
@@ -222,7 +289,7 @@ export function mountDial(canvas, root, scaleLabel) {
   function busy() {
     return Math.abs(spring.vel) > .001 || Math.abs(targetPos() - spring.pos) > .001 || Math.abs(share - shown) > .001
       || Number.isFinite(ig) || Number.isFinite(wave) || booting() || Number.isFinite(ping) || fl > 0
-      || ceiling !== ceilingTarget || chasing() || banding() || unsettled();
+      || ceiling !== ceilingTarget || chasing() || banding() || Boolean(dissolve) || unsettled();
   }
 
   function arc(radius, from, to, colour, alpha, width) {
@@ -265,6 +332,26 @@ export function mountDial(canvas, root, scaleLabel) {
     ctx.lineCap = 'round';
   }
 
+  // Feather the travelling light along the tangent so its ends don't look
+  // like square brackets around a group of ticks.
+  function bandBloom(at, colour, fade) {
+    const angle = Math.PI * (1 + at);
+    const radius = R * (1 + G.inner) / 2;
+    const x = CX + radius * Math.cos(angle), y = CY + radius * Math.sin(angle);
+    const dx = -Math.sin(angle) * radius * .28, dy = Math.cos(angle) * radius * .28;
+    const ink = ctx.createLinearGradient(x - dx, y - dy, x + dx, y + dy);
+    for (const t of [0, .25, .5, .75, 1]) {
+      ink.addColorStop(t, rgba(colour, BAND_GLOW * fade * Math.sin(Math.PI * t) ** 2));
+    }
+    ctx.lineCap = 'butt';
+    ctx.lineWidth = R * (1 - G.inner) + (G.orbit ? 8 : 2);
+    ctx.strokeStyle = ink;
+    ctx.beginPath();
+    ctx.arc(CX, CY, radius, Math.PI * (1 + Math.max(0, at - .1)), Math.PI * (1 + Math.min(1, at + .1)));
+    ctx.stroke();
+    ctx.lineCap = 'round';
+  }
+
   function needle(at, colour, alpha) {
     const angle = Math.PI + Math.max(-.04, Math.min(1.03, at)) * Math.PI;
     const x = Math.cos(angle), y = Math.sin(angle);
@@ -284,10 +371,8 @@ export function mountDial(canvas, root, scaleLabel) {
   function drawNeedle(colour, hubColour) {
     // The landing dip is drawn no further than a few degrees past zero.
     const at = Math.max(-.04, spring.pos);
-    // A fast needle leaves one soft wedge behind it, never a stack of ghosts.
-    if (!reducedMotion.matches && Math.abs(spring.vel) > .5) {
-      needle(Math.max(-.04, spring.pos - spring.vel * .016), colour, .16);
-    }
+    // Exactly one needle every frame. A trail stamp behind a fast needle read
+    // as a second, third copy of it during the power-on sweep's frames.
     needle(at, colour, 1);
     ctx.fillStyle = rgba(palette.bg, 1);
     ctx.strokeStyle = rgba(colour, 1);
@@ -323,8 +408,10 @@ export function mountDial(canvas, root, scaleLabel) {
     if (G.orbit) arc(track, 0, 1, palette.tick, palette.tick[3], 2);
     if (sweep > .004) bloom(0, sweep, colour, 1);
     if (banding()) {
-      const at = bandAt(ts);
-      bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, bandFade(ts));
+      bandBloom(bandAt(ts), colour, bandFade(ts));
+    } else if (dissolve) {
+      const p = clamp01((ts - dissolve.ts) / DISSOLVE_MS);
+      bandBloom(dissolve.at, colour, dissolve.fade * (1 - p));
     }
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
@@ -352,13 +439,13 @@ export function mountDial(canvas, root, scaleLabel) {
     const top = Math.max(landFrom, ratio(lastSpeed));
     if (fl > 0) {
       const front = top * glide(Number.isFinite(wave) ? clamp01(wave) : 1);
-      bloom(0, front, palette.land, 1.5 * fl);
+      bloom(0, front, palette.arc.land, 1.5 * fl);
       for (const stop of stops) {
         if (stop.f > front + .001) break;
         const crest = Number.isFinite(wave) && front - stop.f < 2.5 / LAST;
-        tickLine(stop, rgba(crest ? mix(palette.land, palette.peak, .65) : palette.land, crest ? 1 : fl));
+        tickLine(stop, rgba(crest ? mix(palette.arc.land, palette.peak, .65) : palette.arc.land, fl));
       }
-      if (G.orbit) arc(track, 0, front, palette.land, fl, 2.5);
+      if (G.orbit) arc(track, 0, front, palette.arc.land, fl, 2.5);
     }
 
     // The last reply's speed stays on the rim as a small tick while the needle
@@ -371,7 +458,7 @@ export function mountDial(canvas, root, scaleLabel) {
         const x = Math.cos(angle), y = Math.sin(angle);
         const r0 = G.orbit ? track - 5.5 : R * G.inner - 1;
         const r1 = G.orbit ? track + 5.5 : R + 1;
-        ctx.strokeStyle = rgba(palette.write, .9 * mark);
+        ctx.strokeStyle = rgba(palette.arc.write, .9 * mark);
         ctx.lineWidth = G.stroke;
         ctx.beginPath();
         ctx.moveTo(CX + x * r0, CY + y * r0);
@@ -398,7 +485,7 @@ export function mountDial(canvas, root, scaleLabel) {
     if (Number.isFinite(ping)) {
       const angle = Math.PI * (1 + top), r = G.orbit ? track : R;
       const p = ease(ping);
-      ctx.strokeStyle = rgba(palette.land, .8 * (1 - p));
+      ctx.strokeStyle = rgba(palette.arc.land, .8 * (1 - p) * (phase === 'idle' ? 1 : fl));
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(CX + Math.cos(angle) * r, CY + Math.sin(angle) * r, 2 + p * (G.orbit ? 16 : 6), 0, 7);
@@ -407,7 +494,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
     const resting = mix(palette.peak, palette.bg, .38);
     drawNeedle(mix(resting, palette.peak, light),
-      light > .5 ? colour : phase === 'idle' && lastSpeed > 0 ? palette.write : palette.muted);
+      light > .5 ? colour : phase === 'idle' && lastSpeed > 0 ? palette.arc.write : palette.muted);
   }
 
   /** Take one answer's worth of state. Drawing happens only when the picture changes. */
@@ -421,8 +508,16 @@ export function mountDial(canvas, root, scaleLabel) {
     best = Number.isFinite(next.peak) ? Math.max(0, next.peak) : 0;
     const required = Math.max(50, best, lastSpeed, phase === 'writing' ? speed : 0);
     ceilingTarget = Math.ceil(required / 50) * 50;
+    // A band that loses its reason to travel because the engine reported
+    // progress dissolves where it stands; any other handoff simply ends it.
+    if (phase !== 'reading' || indeterminate || next.still || reducedMotion.matches) {
+      dissolve = null;
+    } else if (bandStart !== null) {
+      dissolve = { at: bandAt(lastTs), fade: bandFade(lastTs), ts: lastTs };
+    }
+    if (!banding()) bandStart = null;
     // A new prompt starts from empty; it doesn't slide down from the last one.
-    if (phase !== was && (phase === 'reading' || phase === 'render')) shown = 0;
+    if (indeterminate || (phase !== was && (phase === 'reading' || phase === 'render'))) shown = 0;
     if (next.still || reducedMotion.matches) {
       // Reopening a recording or first mounting the dial doesn't replay it.
       ceiling = ceilingTarget;
@@ -432,7 +527,6 @@ export function mountDial(canvas, root, scaleLabel) {
       // The power-on sweep keeps the needle until it ends.
       if (!booting()) springSnap(spring, targetPos());
     } else {
-      if (phase === 'writing' && was !== 'writing') { wave = ping = Infinity; fl = 0; }
       if (phase !== 'writing') ig = Infinity;
     }
     aim(lastTs);
@@ -444,7 +538,8 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** The turn landed: run the green crest up the arc, then let the needle fall. */
   function land() {
-    if (reducedMotion.matches) return;
+    // A render may already own the dial when the reply finishes.
+    if (phase !== 'idle' || reducedMotion.matches) return;
     wave = 0;
     ping = Infinity;
     fl = 1;
@@ -465,6 +560,7 @@ export function mountDial(canvas, root, scaleLabel) {
   /** Advance the springs; returns whether a frame was drawn. */
   function frame(dt, ts) {
     lastTs = ts;
+    if (banding() && bandStart === null) bandStart = ts;
     let moved = false;
     if (ceiling !== ceilingTarget) {
       // The ceiling eases over 400ms when it changes.
@@ -479,11 +575,17 @@ export function mountDial(canvas, root, scaleLabel) {
     }
     const target = targetPos();
     if (booting()) {
-      // Spring to full, then spring to the reading: the top of the sweep
-      // overshoots a little and the whole move takes about 1.1 s.
+      // Spring to full, then spring to the reading: the whole move takes about
+      // 1.1 s, and the top of the sweep meets a stop pin 3° past full.
       boot += dt;
       const to = boot < SWEEP_UP ? 1 : target;
       springStep(spring, to, dt);
+      if (spring.pos > BOOT_PIN) {
+        // The needle meeting its stop pin: it holds there, loses its outward
+        // speed, and settles from the pin instead of floating past the end.
+        spring.pos = BOOT_PIN;
+        if (spring.vel > 0) spring.vel = 0;
+      }
       if (boot >= SWEEP_UP + SWEEP_BACK || (boot >= SWEEP_UP && springSettled(spring, to))) {
         boot = Infinity;
         springSnap(spring, targetPos());
@@ -501,7 +603,13 @@ export function mountDial(canvas, root, scaleLabel) {
       if (ig >= 1) ig = Infinity;
       moved = true;
     }
-    if (Number.isFinite(wave)) {
+    // A new reading can interrupt the crest before it reaches the marker.
+    // Fade where it is, without completing the sweep over the new progress.
+    if (phase !== 'idle' && fl > 0) {
+      fl = Math.max(0, fl - dt / .15);
+      if (!fl) wave = ping = Infinity;
+      moved = true;
+    } else if (Number.isFinite(wave)) {
       wave += dt / .55;
       if (wave >= 1) { wave = Infinity; ping = 0; }
       moved = true;
@@ -512,8 +620,9 @@ export function mountDial(canvas, root, scaleLabel) {
       moved = true;
     }
     if (chasing()) moved = true;
-    // The reading band travels on its own clock, even through its faded ends.
-    if (banding()) moved = true;
+    // The reading band travels on its own clock, even through its faded ends;
+    // a dissolving band keeps redrawing until it is fully gone.
+    if (banding() || dissolve) moved = true;
     aim(ts);
     if (unsettled()) { relax(dt); moved = true; }
     if (moved) draw(ts);
@@ -524,6 +633,8 @@ export function mountDial(canvas, root, scaleLabel) {
     phase = 'idle';
     indeterminate = false;
     share = shown = speed = lastSpeed = best = 0;
+    dissolve = null;
+    bandStart = null;
     springSnap(spring, 0);
     ig = wave = boot = ping = Infinity;
     fl = 0;
@@ -546,6 +657,7 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** Reduce Motion switched on mid-flight: settle everything to its still frame. */
   function still() {
+    bandStart = dissolve = null;
     ig = wave = boot = ping = Infinity;
     fl = 0;
     ceiling = ceilingTarget;
@@ -562,10 +674,15 @@ export function mountDial(canvas, root, scaleLabel) {
   // the lit fraction drawn.
   canvas.__gaugeDial = () => ({
     phase, pos: spring.pos, vel: spring.vel, target: targetPos(), ceiling,
-    mark, markAt: ratio(lastSpeed),
+    mark, markAt: ratio(lastSpeed), landing: fl,
     ig: Number.isFinite(ig) ? ig : null,
     env: envelope(),
     lit: phase === 'writing' ? clamp01(spring.pos) : null,
+    colour: shade(),
+    // The travelling band's position, and the progress of its dissolve once
+    // the engine reports progress mid-band (null when neither is running).
+    bandAt: banding() ? bandAt(lastTs) : null,
+    dissolve: dissolve ? clamp01((lastTs - dissolve.ts) / DISSOLVE_MS) : null,
   });
 
   return { set, frame, busy, land, ignite, reset, retheme, still };

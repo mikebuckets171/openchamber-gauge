@@ -5,6 +5,7 @@
   color-scheme: light dark;
   --t: .2s;
   --e: cubic-bezier(.2, .7, .2, 1);
+  --fold: 320ms cubic-bezier(.35, 0, .2, 1);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -52,8 +53,8 @@
 /* Connection dropped: the whole face steps back to 40%. */
 .hero .dial.dim { opacity: .4; }
 .tx { flex: 1; min-width: 0; }
-.nm { display: flex; align-items: baseline; white-space: nowrap; }
-.value {
+.nm { display: flex; align-items: baseline; white-space: nowrap; position: relative; overflow: clip; }
+.value, .previous::before {
   /* The headline number: the dial's own scale lives beside it. */
   font-size: var(--speed-size, 30px);
   font-weight: 650;
@@ -83,8 +84,8 @@
 .d .g { display: inline-block; }
 /* The glyph that just left, drawn outside the node's text. */
 .d::after { content: attr(data-was); position: absolute; inset: 0; opacity: 0; pointer-events: none; }
-.d.roll .g { animation: roll-in 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
-.d.roll::after { animation: roll-out 220ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
+.d.roll .g { animation: roll-in 180ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
+.d.roll::after { animation: roll-out 180ms cubic-bezier(.2, .7, .2, 1) both; animation-delay: calc(var(--i, 0) * var(--stagger, 0ms)); }
 @keyframes roll-in {
   from { opacity: 0; transform: translateY(calc(var(--dir, 1) * 100%)); }
   to { opacity: 1; transform: none; }
@@ -93,7 +94,19 @@
   from { opacity: 1; transform: none; }
   to { opacity: 0; transform: translateY(calc(var(--dir, 1) * -100%)); }
 }
-.unit { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
+.unit, .previous::after { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
+/* Different formats roll as whole readings. A decimal point cannot share
+   a counter window with a digit, nor should 45.9 turn into a lone 9. */
+.previous {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: inherit;
+  pointer-events: none;
+}
+.previous::before { content: attr(data-number); color: inherit; }
+.previous::after { content: attr(data-unit); }
 .state {
   display: block;
   color: var(--oc-muted, #888);
@@ -207,18 +220,23 @@
 }
 .receipt[data-open] .receipt-in { opacity: 1; }
 .receipt b { color: var(--oc-fg, inherit); font-weight: 500; }
-/* The rows fold as one: the grid opens, each line enters a beat after the
-   last. A memory alarm keeps its row while the rest stay folded away. */
-.fold {
+/* Each row owns its height. A warning can stay while its neighbours close,
+   and a quick second tap reverses from the current position. The small
+   trace trades places with Output history on the same timing. */
+.slot {
   display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows .45s cubic-bezier(.2, .8, .2, 1);
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--fold), opacity 230ms ease, visibility 0s;
 }
-.fold-in { overflow: hidden; min-height: 0; }
-#root[data-fold="open"] .fold { grid-template-rows: 1fr; }
+.slot[inert] {
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  opacity: 0;
+  transition-delay: 0s, 0s, 320ms;
+}
+.slot > div { overflow: hidden; min-height: 0; }
 .rows { font-size: .9286rem; }
-.row[hidden] { display: none; }
-.row:not([hidden]) {
+.slot:not([inert]) > .row {
   animation: row-in .45s cubic-bezier(.2, .8, .2, 1) both;
   animation-delay: calc(var(--i, 0) * 60ms);
 }
@@ -261,10 +279,11 @@
 /* What is behind a line. It slides open; closed, it takes no room. A line
    that is put away keeps its place in the page, so what was open behind it
    must close with it instead of being left on show. */
-.det { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t) var(--e); }
-.row.open:not([hidden]) .det { grid-template-rows: 1fr; }
-.in { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s var(--t); }
-.row.open:not([hidden]) .in { visibility: visible; transition-delay: 0s; padding-bottom: .5rem; }
+.det { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--fold); }
+.row.open .det { grid-template-rows: 1fr; }
+.in { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s 320ms; }
+.in::after { content: ""; display: block; height: .5rem; }
+.row.open .in { visibility: visible; transition-delay: 0s; }
 .item { display: flex; align-items: baseline; gap: .75rem; line-height: 1.6; }
 /* The row can abbreviate; the detail the reader taps into must not. */
 .item .v { white-space: normal; overflow-wrap: anywhere; }

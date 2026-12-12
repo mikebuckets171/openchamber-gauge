@@ -23,7 +23,10 @@ try {
         return animate.apply(this, args);
       };
       window.addEventListener('message', event => {
-        if (event.data?.type === 'result' && event.data.payload?.body) probe.readings++;
+        if (event.data?.type === 'result' && event.data.payload?.body) {
+          probe.readings++;
+          probe.seriesLength = JSON.parse(event.data.payload.body).series?.v?.length;
+        }
       });
     });
     await page.goto(url);
@@ -111,7 +114,9 @@ try {
       assert.equal(await status.locator('[data-fact="memory"]').evaluate(el => getComputedStyle(el).animationDelay), '0.12s');
     }
     // D1: a reading with no engine progress counts its own seconds, never a
-    // made-up percentage, and never falls back to the last step's speed.
+    // made-up percentage, and never falls back to the last step's speed. Under
+    // motion the needle breathes with the reading band — at most 5° off zero —
+    // and Reduce Motion parks it at rest.
     await pick('Read (no %)');
     for (const view of [status, rail]) {
       await view.getByText('reading prompt', { exact: true }).waitFor();
@@ -119,16 +124,28 @@ try {
       assert.match(await view.locator('.value').innerText(), /^\d+$/);
       assert.equal(/last step/i.test(await view.locator('.state').innerText()), false);
       const dial = await view.locator('canvas.dial').evaluate(async el => {
-        const until = performance.now() + 4000;
+        // Let the answer land and the needle settle wherever this phase parks
+        // it (the poll, the share easing and the spring take about a second and
+        // a half), then watch one whole band pass: the breath lifts at most 4°
+        // and eases back, once every cycle.
+        await new Promise(done => setTimeout(done, 2200));
+        const until = performance.now() + 2400;
+        let min = Infinity, max = -Infinity, d = el.__gaugeDial();
         while (performance.now() < until) {
-          const d = el.__gaugeDial();
-          if (d.phase === 'reading' && Math.abs(d.pos) < .01) return d;
+          d = el.__gaugeDial();
+          if (d.phase === 'reading') { min = Math.min(min, d.pos); max = Math.max(max, d.pos); }
           await new Promise(done => requestAnimationFrame(done));
         }
-        return el.__gaugeDial();
+        return { ...d, min, max };
       });
       assert.equal(dial.phase, 'reading');
-      assert.ok(Math.abs(dial.pos) < .01, `needle parked at ${dial.pos}`);
+      if (phone) {
+        assert.ok(Math.abs(dial.pos) < .01, `needle parked at ${dial.pos}`);
+        assert.ok(dial.max - dial.min < .005, `needle moved ${(dial.max - dial.min) * 180}° under Reduce Motion`);
+      } else {
+        assert.ok(dial.max <= 5 / 180 + .004, `the breath peaked at ${dial.max * 180}°`);
+        assert.ok(dial.max - dial.min >= .01, `the needle never lifted (${(dial.max - dial.min) * 180}°)`);
+      }
     }
     // D2: a tool counts its own seconds, in its own colour, not "0 tok/s".
     await pick('Run tool');
@@ -151,7 +168,7 @@ try {
     for (const view of [status, rail]) {
       const cells = await view.locator('.value').evaluate(async el => {
         const read = () => ({
-          was: el.querySelectorAll('[data-was]').length,
+          was: el.parentElement.querySelectorAll('[data-was], .previous').length,
           rolling: el.querySelectorAll('.roll').length,
           glyphs: el.querySelectorAll('.d .g').length,
           text: el.textContent,
@@ -178,7 +195,11 @@ try {
       await new Promise(done => {
         const step = () => {
           frames += 1;
-          if (!value.textContent.trim()) blank += 1;
+          const old = value.parentElement.querySelector('.previous');
+          const incoming = Number(getComputedStyle(value).opacity);
+          const outgoing = old ? Number(getComputedStyle(old).opacity) : 0;
+          if (!value.textContent.trim() || incoming + outgoing < .9) blank += 1;
+          if (incoming > .5 && outgoing > .5) doubles += 1;
           // D3: no cell may show two glyphs above half opacity at once.
           for (const cell of value.querySelectorAll('.d')) {
             const glyph = cell.querySelector('.g');
@@ -202,6 +223,13 @@ try {
     // Each frame polls on its own cadence.
     await rail.locator('.status-label').filter({hasText:'writing'}).waitFor();
     assert.equal(await rail.locator('.sparkrow').isVisible(), false);
+    // One live speed while the turn is in flight: the numeric line names
+    // itself as the previous reply, and the subline keeps its words but
+    // carries no rate figure beside the hero's.
+    await rail.locator('.last-rate').filter({hasText:'Last reply 45.9 tok/s avg'}).waitFor();
+    assert.match(await rail.locator('.last-line').innerText(), /1\.3k tok$/);
+    assert.ok(!(await rail.locator('.tps-sub').innerText()).includes('tok/s'),
+      'the subline drops its number while writing');
     await statusFrame.waitForFunction(() => {
       const root = document.querySelector('#root').shadowRoot;
       // A prompt's percentage is also a number over ten, so wait for the unit too.
@@ -217,6 +245,47 @@ try {
       for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
       return false;
     }));
+    if (!phone) {
+      // S3: while writing, the headline's visible changes are held at least
+      // 450 ms apart and the settled figure rests for most of the writing —
+      // mid-roll digits are unreadable, and a figure that moves four times a
+      // second never settles. Reduce Motion keeps plain instant updates.
+      const cadence = await statusFrame.evaluate(async () => {
+        const value = document.querySelector('#root').shadowRoot.querySelector('.value');
+        const until = performance.now() + 3000;
+        // Measure both cadence and legibility over complete readings. A
+        // fixed window can include a final roll but none of its still time.
+        let last = value.textContent, prevChange = null;
+        const changes = [];
+        let frames = 0, rolling = 0, span = 0, moving = 0;
+        await new Promise(done => {
+          const step = now => {
+            if (value.textContent !== last) {
+              if (prevChange !== null) {
+                changes.push(now - prevChange);
+                frames += span;
+                rolling += moving;
+              }
+              span = moving = 0;
+              prevChange = now;
+              last = value.textContent;
+            }
+            span++;
+            if (value.parentElement.querySelector('.roll, .previous')) moving++;
+            if (performance.now() < until) requestAnimationFrame(step); else done();
+          };
+          requestAnimationFrame(step);
+        });
+        return { frames, rolling, changes };
+      });
+      assert.ok(cadence.frames > 60, `sampled ${cadence.frames} frames`);
+      assert.ok(cadence.changes.length >= 3, `the headline changed ${cadence.changes.length} times in 3 s`);
+      for (const gap of cadence.changes) {
+        assert.ok(gap >= 450, `the headline changed after ${Math.round(gap)} ms`);
+      }
+      assert.ok(cadence.rolling / cadence.frames <= .4,
+        `the figure rolled in ${cadence.rolling}/${cadence.frames} writing frames: ${JSON.stringify(cadence.changes)}`);
+    }
     for (const label of ['5m', '1h', '30s']) {
       await clock.click();
       assert.equal(await clock.innerText(), label);
@@ -251,6 +320,24 @@ try {
     assert.ok(segStops.includes('var(--g-tool)'), `tool stop: ${segStops}`);
     assert.ok(segStops.includes('var(--g-write)'), `write stop: ${segStops}`);
     // D8: the receipt opens its own row, so the counters glide instead of jumping.
+    // S6 first: the facts opened above would fold the receipt away, so they shut
+    // before the turn lands and the receipt is free to stamp in.
+    await status.locator('.hero').click();
+    await statusFrame.waitForFunction(() => document.querySelector('#root').shadowRoot
+      .querySelector('.hero').getAttribute('aria-expanded') === 'false');
+    // Wait for all the rows to finish closing so the glide measured below is
+    // the receipt's alone.
+    await statusFrame.evaluate(async () => {
+      const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
+      let prev = grid.getBoundingClientRect().top, stable = 0;
+      const until = performance.now() + 3000;
+      while (performance.now() < until && stable < 25) {
+        await new Promise(done => requestAnimationFrame(done));
+        const now = grid.getBoundingClientRect().top;
+        stable = Math.abs(now - prev) < .5 ? stable + 1 : 0;
+        prev = now;
+      }
+    });
     const receiptsBefore = await Promise.all(frames.map(frame => frame.evaluate(() => window.gaugeMotionProbe.receipts)));
     const gridSampling = statusFrame.evaluate(async () => {
       const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
@@ -275,7 +362,7 @@ try {
     if (!phone) assert.ok(gridMove.jump <= 8, `the counter grid jumped ${gridMove.jump}px in one frame`);
     assert.ok(gridMove.moved > 20, `the grid moved ${gridMove.moved}px`);
     await status.getByText('Last reply', {exact:true}).waitFor();
-    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
+    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
     for (const view of [status, rail]) {
       // The landed turn's digits freeze at its final average, muted, until the
       // next turn starts; the needle sweeps back to zero.
@@ -309,6 +396,14 @@ try {
       assert.equal(rest.drawn, true, 'the last-reply marker is drawn on the rim');
     }
     assert.equal(await bars.count(), 15);
+    if (!phone) {
+      // The chart owns pointer events, including the gap between lit segments.
+      const stepsChart = rail.locator('[data-chart="steps"]');
+      const { width, height } = await stepsChart.boundingBox();
+      await stepsChart.hover({ position: { x: width - 5, y: height / 2 } });
+      await rail.locator('.steps-hover').filter({hasText: /^Step 47\.8 tok\/s/}).waitFor();
+      await page.mouse.move(0, 0);
+    }
     // The landed turn raises its receipt under the trace; WebKit reads nothing
     // from it until it has opened.
     await statusFrame.waitForFunction(() => {
@@ -317,10 +412,21 @@ try {
     });
     assert.equal((await status.locator('.receipt').innerText()).replace(/\s+/g, ' '),
       'Took 48s · 1,331 tokens');
+    // S6: reopening the facts folds the receipt away with the same grid-rows
+    // motion, and the Took row carries its figures instead of repeating them.
+    await status.locator('.hero').click();
+    await statusFrame.waitForFunction(() => {
+      const receipt = document.querySelector('#root').shadowRoot.querySelector('.receipt');
+      return receipt.hidden || Math.round(receipt.getBoundingClientRect().height) === 0;
+    });
+    assert.equal((await fact(status, 'reply').locator('button').innerText()).replace(/\s+/g, ' '),
+      'Took 48s · 1,331 tokens');
     // A recording that began inside the window rests on the floor until its
-    // first sample: the line still reaches the left edge.
+    // first sample: the line still reaches the left edge. Wait for the short
+    // series itself: the previous trace can already have ink there. Drain
+    // both guests' outstanding polls before removing each interception.
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       // The feed's series is columnar: offsets `d` from `t0`, values `v`.
       const series = state.series, keep = 60;
       if (series.d) series.d = series.d.slice(-keep);
@@ -330,6 +436,7 @@ try {
       await route.fulfill({ json: state });
     });
     await statusFrame.waitForFunction(() => {
+      if (window.gaugeMotionProbe.seriesLength !== 60) return false;
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
       const x = Math.round(canvas.width * .12);
       const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
@@ -348,9 +455,10 @@ try {
       return { edge: peak(0), middle: peak(Math.round(canvas.width * .5)) };
     });
     assert.ok(fadeInk.middle > 0 && fadeInk.edge < fadeInk.middle, `left fade ${JSON.stringify(fadeInk)}`);
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     await fact(status, 'reply').getByRole('button').click();
-    await fact(status, 'reply').getByText('47.8 tok/s', {exact:true}).waitFor();
+    await fact(status, 'reply').getByText('45.9 tok/s · measured', {exact:true}).waitFor();
+    assert.equal(await fact(status, 'reply').getByText(/47\.8 tok\/s/).count(), 0);
     for (const [index, frame] of frames.entries()) {
       assert.equal(await frame.evaluate(() => window.gaugeMotionProbe.receipts), phone ? receiptsBefore[index] : receiptsBefore[index] + 1);
     }
@@ -361,7 +469,7 @@ try {
     await railFrame.waitForFunction(n => window.gaugeMotionProbe.readings > n, foldedAt);
     assert.equal(await rail.locator('.live').evaluate(el => el.open), false);
     await rail.locator('.live > summary').click();
-    await rail.getByText('engine 47.8 tok/s', { exact: true }).waitFor();
+    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
     await rail.locator('.live-range').focus();
     await page.keyboard.press('Enter');
     await rail.locator('.axis-from').getByText('5 min ago', { exact: true }).waitFor();
@@ -370,6 +478,39 @@ try {
     assert.ok((await rail.locator('.cost-total').innerText()).startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-billed').innerText()).startsWith('$'));
     assert.match(await rail.locator('.price-note').innerText(), /no published price/i);
+    // A field update used to restore the original value on every keystroke.
+    // Exercise the SDK storage round trip, not just a programmatic fill.
+    const limits = rail.locator('.budget-chip');
+    await limits.click();
+    const amount = rail.getByRole('textbox', { name: 'Session, $' });
+    await amount.pressSequentially('-5');
+    await rail.getByRole('button', { name: 'Save', exact: true }).click();
+    assert.equal(await amount.inputValue(), '-5');
+    assert.equal(await amount.evaluate(input => input.matches(':focus') &&
+      document.getElementById(input.getAttribute('aria-describedby'))?.textContent.includes('above 0')), true);
+    await amount.fill('');
+    await amount.pressSequentially('1.25');
+    await amount.press('Enter');
+    await rail.locator('.budget-chip[aria-expanded="false"]').waitFor();
+    await limits.click();
+    assert.equal(await amount.inputValue(), '1.25');
+    await rail.getByRole('button', { name: 'Clear', exact: true }).click();
+    await limits.filter({ hasText: 'Set budget' }).waitFor();
+    for (const [section, readout] of [['.live', '.axis-peak'], ['.steps', '.steps-hover']]) {
+      const cursor = rail.locator(section).getByRole('slider');
+      await cursor.press('Home');
+      const first = await cursor.getAttribute('aria-valuetext');
+      await cursor.press('End');
+      const last = await cursor.getAttribute('aria-valuetext');
+      assert.match(last, /tok\/s/);
+      assert.notEqual(first, last);
+      assert.equal(last, await rail.locator(readout).textContent());
+      const right = await cursor.evaluate(el => [el.valueAsNumber, el.max]);
+      await cursor.press('ArrowLeft');
+      const left = await cursor.evaluate(el => [el.valueAsNumber, el.max]);
+      assert.equal(left[0], right[0] - 1, `${section} cursor: ${right} → ${left}`);
+      await cursor.blur();
+    }
     await rail.locator('.steps > summary').click();
     await rail.getByRole('button', { name: '1 subagent', exact: true }).click();
     await rail.getByText('Check the totals', { exact: true }).click();
@@ -378,8 +519,18 @@ try {
     await railFrame.waitForFunction(() => document.querySelectorAll('.steps [data-bar="step"]').length === 5);
 
     await status.locator('.hero').click();
+    // The reply can finish just as a render takes the dial. Its green crest
+    // must not mask the render's own percentage.
+    await pick('Compact');
+    await status.getByText(/Compacting/).first().waitFor();
     await pick('Render');
     await status.getByText(/render 8 \/ 20/).first().waitFor();
+    for (const view of [status, rail]) {
+      await view.locator('.state').filter({ hasText: /render 8 \/ 20/i }).waitFor();
+      const dial = await view.locator('canvas.dial').evaluate(el => el.__gaugeDial());
+      assert.equal(dial.phase, 'render');
+      assert.equal(dial.landing, 0);
+    }
     await fact(status, 'memory').getByRole('button', { name: /warning/ }).waitFor();
     assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'false');
     await pick('Replay');
@@ -403,7 +554,7 @@ try {
     assert.equal(await sparkShot(), beforeSpark);
     // A short recording with nothing written still rests on a line across the whole clock.
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       const series = state.series, keep = 8;
       if (series.d) series.d = series.d.slice(-keep);
       else series.t0 += (series.v.length - keep) * series.step;
@@ -411,16 +562,17 @@ try {
       await route.fulfill({ json: state });
     });
     await statusFrame.waitForFunction(() => {
+      if (window.gaugeMotionProbe.seriesLength !== 8) return false;
       const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
       const x = Math.round(canvas.width * .12);
       const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
       return column.some((value, i) => i % 4 === 3 && value > 0);
     });
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       state.gauge.engineTps = null;
       state.live.lastStep.tps = null;
       if (!connected) {
@@ -445,7 +597,7 @@ try {
     assert.equal(await status.locator('.totals-grid').isVisible(), false);
     assert.equal(await status.locator('.receipt').isVisible(), false);
     assert.equal(await rail.locator('details[open]').count(), 0);
-    await page.unroute('**/sample?**');
+    await page.unrouteAll({ behavior: 'wait' });
     await selectSession({id:'ses_another', model:'splash/test'});
     await status.getByRole('group', { name: 'Session totals' }).waitFor();
     await rail.locator('.totals-grid .cell-value').first().filter({hasText:'18k'}).waitFor();
@@ -458,8 +610,155 @@ try {
     assert.equal(await rail.locator('html').getAttribute('data-oc-theme'), 'light');
     assert.equal(await rail.locator('.meter-layout').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), phone ? 1 : 2);
     assert.equal(await rail.locator('.meter[data-surface="page"]').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    if (!phone) {
+      await page.setViewportSize({width: 768, height: 850});
+      await rail.locator('.session-details .cell-share').first().waitFor();
+      assert.ok(await rail.locator('.session-details .cell').evaluateAll(cells =>
+        cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1)), 'the shares must fit the narrow ledger column');
+      // Interrupt the entrance, including delayed Web Animations inside the guest.
+      // The browser can expose .matches one frame before delivering change.
+      const fullPanel = await (await page.locator('#panel').elementHandle()).contentFrame();
+      await fullPanel.evaluate(() => {
+        matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', () => {
+          window.motionChanged = true;
+        }, { once: true });
+      });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await fullPanel.waitForFunction(() => window.motionChanged);
+      await rail.locator('.meter[data-surface="page"]').evaluate(async el => {
+        await new Promise(requestAnimationFrame);
+        const shadow = el.querySelector('.gauge-face').shadowRoot;
+        const active = [...document.getAnimations(), ...shadow.getAnimations()].filter(a => a.playState === 'running');
+        if (active.length || shadow.querySelector('.roll,.previous')) throw Error('Motion continued after Reduce Motion');
+      });
+      // Cold mount: a saved reply must not play the startup sweep or count in
+      // the bars, even when both guests are opening for the first time.
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.route('**/sample?**', route => {
+        const sample = new URL(route.request().url());
+        sample.searchParams.set('phase', 'replay');
+        return route.continue({ url: sample.href });
+      });
+      await page.goto(url);
+      await rail.locator('.axis-to').getByText('ended').waitFor();
+      await status.locator('.win').filter({ hasText: 'ended' }).waitFor();
+      for (const view of [rail, status]) {
+        await view.locator('canvas.dial').evaluate(async dial => {
+          const shadow = dial.getRootNode();
+          for (let i = 0; i < 6; i++) {
+            await new Promise(requestAnimationFrame);
+            const { pos, vel } = dial.__gaugeDial();
+            const active = [...document.getAnimations(), ...shadow.getAnimations()];
+            if (pos || vel || active.some(a => a.playState === 'running')) {
+              throw Error('Saved reply replayed the entrance');
+            }
+          }
+        });
+      }
+      await page.unrouteAll({ behavior: 'wait' });
+      // Work Status can stay mounted behind a closed drawer. A zero-width
+      // reading must not resize the host; reopening gets the current height.
+      const strip = page.locator('#status');
+      await strip.evaluate(el => { el.style.width = '0px'; });
+      await page.waitForFunction(() => document.querySelector('#status').contentWindow.innerWidth === 0);
+      const hiddenHeight = await strip.evaluate(el => el.style.height);
+      await pick('Render');
+      await status.locator('.state').filter({ hasText: /render 8 \/ 20/i }).waitFor({ state: 'attached' });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await strip.evaluate(el => el.style.height), hiddenHeight);
+      await strip.evaluate(el => el.style.removeProperty('width'));
+      await page.waitForFunction(() => {
+        const frame = document.querySelector('#status').contentWindow;
+        const box = frame.document.querySelector('#root').getBoundingClientRect();
+        return box.width > 0 && frame.innerHeight === Math.ceil(box.height) + 2;
+      });
+    }
     await page.close();
     console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);
+  }
+  // The light dial, sampled off its own canvas on the display it is designed
+  // for: a 2x screen, which is what every Mac and phone this panel runs on.
+  // The unlit ticks are marks (3.0-3.5:1 against the page); the lit arc is at
+  // least 2:1 darker than the ticks it crosses, so the arc reads as a
+  // difference of luminance a colour-blind reader can see, not of hue alone.
+  {
+    const inkPage = await browser.newPage({ viewport: { width: 900, height: 850 }, deviceScaleFactor: 2 });
+    inkPage.setDefaultTimeout(7000);
+    inkPage.on('pageerror', error => errors.push(`light dial: ${error.message}`));
+    await inkPage.goto(new URL('full?theme=light', url).href);
+    const dialAt = inkPage.frameLocator('#panel').locator('canvas.dial');
+    await dialAt.waitFor();
+    assert.equal(await inkPage.frameLocator('#panel').locator('html').getAttribute('data-oc-theme'), 'light');
+    await inkPage.click('[data-phase=readpct]');
+    await inkPage.waitForTimeout(1500); // the arc and each tick's light fully settled
+    // The surface the guest sits on: the guest chain is transparent, the host
+    // paints the page behind the iframe.
+    const pageBg = await inkPage.evaluate(() => {
+      let node = document.querySelector('#panel');
+      while (node) {
+        const c = getComputedStyle(node).backgroundColor;
+        if (c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent') return c;
+        node = node.parentElement;
+      }
+      return getComputedStyle(document.body).backgroundColor;
+    });
+    const dialInk = await dialAt.evaluate((cv, surface) => {
+      const dpr = cv.width / 270;
+      const flat = document.createElement('canvas');
+      flat.width = cv.width; flat.height = cv.height;
+      const ctx = flat.getContext('2d');
+      ctx.fillStyle = surface || '#ffffff';
+      ctx.fillRect(0, 0, flat.width, flat.height);
+      ctx.drawImage(cv, 0, 0);
+      const lum = ([r, g, b]) => {
+        const f = v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; };
+        return .2126 * f(r) + .7152 * f(g) + .0722 * f(b);
+      };
+      // A tick's core: the darkest opaque pixel near where the tick is drawn.
+      // A 2 px stroke can straddle a pixel boundary, and the half-covered grey
+      // would read as a weaker mark than the dial actually draws.
+      const core = (x, y) => {
+        const span = Math.max(2, Math.round(2 * dpr));
+        const px = Math.round(x * dpr), py = Math.round(y * dpr);
+        const x0 = Math.max(0, px - span), y0 = Math.max(0, py - span);
+        const x1 = Math.min(flat.width - 1, px + span), y1 = Math.min(flat.height - 1, py + span);
+        const box = ctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data;
+        let best = null, bestL = Infinity;
+        for (let i = 0; i < box.length; i += 4) {
+          if (box[i + 3] === 0) continue;
+          const rgb = [box[i], box[i + 1], box[i + 2]], l = lum(rgb);
+          if (l < bestL) { bestL = l; best = rgb; }
+        }
+        return best;
+      };
+      const CX = 135, CY = 138, R = 117, LAST = 60;
+      const tick = f => {
+        const i = Math.round(f * LAST), a = Math.PI + (i / LAST) * Math.PI;
+        const mid = (R * (i % 15 === 0 ? .79 : .86) + R) / 2;
+        return core(CX + Math.cos(a) * mid, CY + Math.sin(a) * mid);
+      };
+      const lit = [], unlit = [];
+      for (let i = 8; i <= 30; i++) lit.push(tick(i / LAST));
+      for (let i = 44; i <= 57; i++) unlit.push(tick(i / LAST));
+      const middle = rows => [0, 1, 2].map(c => rows.map(r => r[c]).sort((a, b) => a - b)[rows.length >> 1]);
+      return { lit: middle(lit), unlit: middle(unlit), phase: cv.__gaugeDial?.().phase ?? null };
+    }, pageBg);
+    const relativeLuminance = ([r, g, b]) => {
+      const f = v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; };
+      return .2126 * f(r) + .7152 * f(g) + .0722 * f(b);
+    };
+    const contrast = (a, b) => {
+      const [x, y] = [relativeLuminance(a), relativeLuminance(b)].sort((p, q) => q - p);
+      return (x + .05) / (y + .05);
+    };
+    const pageRgb = (pageBg ?? '#ffffff').match(/\d+/g)?.slice(0, 3).map(Number) ?? [255, 255, 255];
+    const againstPage = contrast(dialInk.unlit, pageRgb);
+    const arcAgainstTicks = contrast(dialInk.lit, dialInk.unlit);
+    assert.equal(dialInk.phase, 'reading', `the dial is ${dialInk.phase}, not reading`);
+    assert.ok(arcAgainstTicks >= 2, `the lit arc is only ${arcAgainstTicks.toFixed(2)}:1 against the unlit ticks (lit rgb(${dialInk.lit}) unlit rgb(${dialInk.unlit}))`);
+    assert.ok(againstPage >= 3 && againstPage <= 3.5, `unlit ticks read ${againstPage.toFixed(2)}:1 against the page, outside 3.0-3.5:1`);
+    console.log(`PASS light dial ink: unlit ticks ${againstPage.toFixed(2)}:1 against the page, lit arc ${arcAgainstTicks.toFixed(2)}:1 against them`);
+    await inkPage.close();
   }
   assert.deepEqual(errors, []);
 } finally {

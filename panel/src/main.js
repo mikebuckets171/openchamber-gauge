@@ -8,14 +8,12 @@ import { EASE_OUT, rise } from '../../shared/motion.js';
 import { mountFace } from '../../shared/face.js';
 import { streamNotice, FACE_COPY } from '../../shared/face-copy.js';
 import { doingWords } from '../../shared/live-line.js';
-import { drawPromptBands, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
+import { drawPromptBands, motionChanges, nextReadingDelay, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
 import instrument from '../../shared/instrument.css' with { type: 'text' };
 
 const host = connectHost();
 const root = document.querySelector('#root');
 if (!root) throw new Error('Missing #root');
-
-const POLL_MS = 250;
 
 let sessionId = null;
 let selectedModel = '';
@@ -76,7 +74,7 @@ let subsDetailOpen = false;
 let subsDetailUntil = 0;
 let subsDetailKey = '';
 let stepHover = null;
-let lastDrawnSteps = null;
+let lastDrawnAverage = null;
 let lastDrawnLimit = null;
 let lastDrawnKey = '';
 let lastDrawnW = 0;
@@ -112,9 +110,6 @@ const STATUS = {
   failed: 'last turn failed',
 };
 
-/** Characters are not tokens: the subline says the same unit as the headline. */
-const tokensOf = chars => Math.round((Number(chars) || 0) / 4);
-
 function build() {
   notice = el('div', 'notice');
   root.append(notice);
@@ -134,13 +129,14 @@ function build() {
           <div class="plot-notes"><span class="tps-sub"></span><span class="speed-last last-line"><span class="last-rate"></span><span class="last-rest"></span></span></div>
           <button type="button" class="chip live-range" title="Change the output history window">1 min</button>
         </div>
-        <div class="chart-wrap"><svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg></div>
+        <div class="chart-wrap">
+          <svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg>
+          <input class="chart-cursor" type="range" min="0" aria-label="Inspect output speed over time" disabled>
+        </div>
         <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
         <div class="live-refs" role="group" aria-label="Output reference rates" hidden>
-          <span class="ref peak" data-ref="peak" hidden></span>
-          <span class="ref average" data-ref="avg" hidden></span>
-          <span class="ref peak main-ref" data-ref="main-peak" hidden></span>
-          <span class="ref average main-ref" data-ref="main-avg" hidden></span>
+          <span class="ref" data-ref="session"></span>
+          <span class="ref main-ref" data-ref="main" hidden></span>
         </div>
       </div>
     </details>
@@ -148,8 +144,11 @@ function build() {
     <details class="rail-section steps" data-default-open>
       <summary>Step history<span class="block-meta steps-count"></span></summary>
       <div class="block">
-        <div class="plot-head"><span class="step-refs"><span class="steps-avg"></span><span class="steps-peak"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
-        <div class="chart-wrap"><svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg></div>
+        <div class="plot-head"><span class="step-refs"><span class="steps-summary"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
+        <div class="chart-wrap">
+          <svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg>
+          <input class="chart-cursor" type="range" min="0" aria-label="Inspect step history" disabled>
+        </div>
         <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
         <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
       </div>
@@ -163,21 +162,25 @@ function build() {
         <div class="totals-grid" role="group" aria-label="Session totals"></div>
         <div class="block-head" title="Every step since the session started, subagents included"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
       </div>
-      <div class="block subagents" hidden>
-        <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
-        <div class="subs-list"></div>
-      </div>
-      <section class="block subs-detail" hidden>
-        <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
-        <div class="subs-detail-list"></div>
-      </section>
+      <div class="drawer" inert><div>
+        <div class="block subagents" hidden>
+          <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
+          <div class="subs-list"></div>
+        </div>
+      </div></div>
+      <div class="drawer" inert><div>
+        <section class="block subs-detail" hidden>
+          <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
+          <div class="subs-detail-list"></div>
+        </section>
+      </div></div>
     </details>
 
     <details class="rail-section cost">
       <summary>Cost<span class="block-meta cost-summary"></span></summary>
       <div class="block">
         <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>Set budget</button></div>
-        <div class="budget-form" hidden></div>
+        <div class="drawer budget-drawer" inert><div><form class="budget-form" aria-label="Budget limits" hidden></form></div></div>
         <div class="grid cost-grid">
           <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
           <div class="cell"><span class="cell-label">Billed</span><span class="cell-value cost-billed">—</span></div>
@@ -221,6 +224,8 @@ function build() {
     lastRate: app.querySelector('.last-rate'),
     lastRest: app.querySelector('.last-rest'),
     live: app.querySelector('[data-chart="live"]'),
+    liveCursor: app.querySelector('.live .chart-cursor'),
+    stepCursor: app.querySelector('.steps .chart-cursor'),
     liveRange: app.querySelector('.live-range'),
     liveRefs: app.querySelector('.live-refs'),
     refLabels: Object.fromEntries([...app.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node])),
@@ -254,8 +259,7 @@ function build() {
     stepsChart: app.querySelector('[data-chart="steps"]'),
     stepRange: app.querySelector('.step-range'),
     stepsCount: app.querySelector('.steps-count'),
-    stepsAvg: app.querySelector('.steps-avg'),
-    stepsPeak: app.querySelector('.steps-peak'),
+    stepsSummary: app.querySelector('.steps-summary'),
     stepsAxis: app.querySelector('.steps-axis'),
     stepsStart: app.querySelector('.steps-start'),
     stepsNow: app.querySelector('.steps-now'),
@@ -701,6 +705,23 @@ function paintBudget(data) {
   budgetQuiet = false;
 }
 
+// Let the grid follow the content, including validation errors. A second tap
+// reverses the same transition; a stale close must not hide a reopened form.
+function drawer(node, button, open, onClosed) {
+  const slot = node.closest('.drawer');
+  if (!open && node.contains(document.activeElement)) button?.focus();
+  button?.setAttribute('aria-expanded', String(open));
+  if (slot.inert === !open) return;
+  node.hidden = false;
+  slot.inert = !open;
+  if (open) return;
+  Promise.allSettled(slot.getAnimations().map(a => a.finished)).then(() => {
+    if (!slot.inert) return;
+    node.hidden = true;
+    onClosed?.();
+  });
+}
+
 /** The two limits as fields, built fresh each time the form opens. */
 function openBudgetForm() {
   const form = ui.budgetForm;
@@ -711,24 +732,33 @@ function openBudgetForm() {
   const fields = el('div', 'budget-fields');
   const actions = el('div', 'budget-actions');
   form.replaceChildren(fields, actions);
-  const sessionField = mountTextField(fields, {
-    label: 'Session, $',
-    value: draft.session,
-    placeholder: 'no limit',
-    onChange: (value) => {
-      draft.session = value;
-      sessionField.update({ error: undefined });
-    },
-  });
-  const turnField = mountTextField(fields, {
-    label: 'Turn, $',
-    value: draft.turn,
-    placeholder: 'no limit',
-    onChange: (value) => {
-      draft.turn = value;
-      turnField.update({ error: undefined });
-    },
-  });
+  function limitField(key, label) {
+    const field = mountTextField(fields, {
+      label, value: draft[key], placeholder: 'no limit',
+      onChange: value => {
+        draft[key] = value;
+        showError();
+      },
+    });
+    const wrap = fields.lastElementChild;
+    const input = wrap.querySelector('input');
+    const note = wrap.querySelector('.oc-sdk-field-note');
+    const caption = wrap.querySelector('.oc-sdk-field-label');
+    input.name = key;
+    input.inputMode = 'decimal';
+    caption.id = `budget-${key}-label`;
+    note.id = `budget-${key}-error`;
+    input.setAttribute('aria-labelledby', caption.id);
+    function showError(error) {
+      // The SDK repaints the value too, even on an error-only update.
+      field.update({ value: draft[key], error });
+      if (error) input.setAttribute('aria-describedby', note.id);
+      else input.removeAttribute('aria-describedby');
+    }
+    return showError;
+  }
+  const sessionError = limitField('session', 'Session, $');
+  const turnError = limitField('turn', 'Turn, $');
   const store = (next) => {
     const write = next.session === null && next.turn === null ? host.storage.delete(BUDGET_KEY) : host.storage.set(BUDGET_KEY, next);
     return write.then(() => {
@@ -740,33 +770,33 @@ function openBudgetForm() {
       else paintBudget(null);
     });
   };
-  const fail = (error) => sessionField.update({ error: `not saved: ${error?.message ?? error}` });
-  mountButton(actions, {
-    label: 'Save',
-    size: 'xs',
-    onClick: () => {
-      const session = parseLimit(draft.session);
-      const turn = parseLimit(draft.turn);
-      sessionField.update({ error: session.error });
-      turnField.update({ error: turn.error });
-      if (session.error || turn.error) return;
-      store({ session: session.value, turn: turn.value }).catch(fail);
-    },
-  });
+  const focusError = () => fields.querySelector('[aria-invalid="true"]')?.focus();
+  const fail = (error) => {
+    sessionError(`not saved: ${error?.message ?? error}`);
+    focusError();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const session = parseLimit(draft.session);
+    const turn = parseLimit(draft.turn);
+    sessionError(session.error);
+    turnError(turn.error);
+    if (session.error || turn.error) return focusError();
+    store({ session: session.value, turn: turn.value }).catch(fail);
+  };
+  mountButton(actions, { label: 'Save', size: 'xs', onClick: () => {} });
+  actions.querySelector('button').type = 'submit';
   mountButton(actions, {
     label: 'Clear',
     size: 'xs',
     variant: 'ghost',
     onClick: () => store({ session: null, turn: null }).catch(fail),
   });
-  form.hidden = false;
-  ui.budgetChip.setAttribute('aria-expanded', 'true');
+  drawer(form, ui.budgetChip, true);
 }
 
 function closeBudgetForm() {
-  ui.budgetForm.hidden = true;
-  ui.budgetForm.replaceChildren();
-  ui.budgetChip.setAttribute('aria-expanded', 'false');
+  drawer(ui.budgetForm, ui.budgetChip, false);
 }
 
 // The live chart's SVG is built once per size; after that only attributes
@@ -805,9 +835,11 @@ function ensureLive(svg, width, height, pad) {
     `<circle data-n="halo" r="7" fill="var(--g-write)" opacity="0.22" />` +
     `<circle data-n="dot" r="2.6" fill="var(--g-write)" />` +
     // Main-session references use a dotted line, separate from the tree pair.
+    // Reference ink is the muted foreground: no red or green for a number
+    // that is not an alarm.
     ['main-avg', 'main-peak', 'avg', 'peak'].map((id) => {
-      const solo = id.startsWith('main'), peak = id.endsWith('peak');
-      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref-${peak ? 'peak' : 'avg'})" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
+      const solo = id.startsWith('main');
+      return `<line data-n="${id}" x1="${CHART_LEFT}" x2="${width}" stroke="var(--g-ref, var(--oc-muted))" stroke-dasharray="${solo ? '1 4' : '4 3'}" opacity="${solo ? 0.4 : 0.55}" data-role="live-${id}" />`;
     }).join('') +
     `<line data-n="cross" stroke="var(--oc-fg)" opacity="0.35" stroke-width="1" data-role="live-cross" />` +
     `<circle data-n="cross-dot" r="3" fill="var(--oc-fg)" data-role="live-cross-dot" />`;
@@ -835,23 +867,6 @@ const placeY = (node, y) => {
     node.setAttribute('y2', value);
   }
 };
-
-/**
- * Keep the exact line heights, but put the labels in a key under the plot.
- * A cluster of similar rates can't crowd the trace or hide another label.
- */
-function placeRefs(items) {
-  let any = false;
-  for (const item of items) {
-    const visible = item.y !== null;
-    showPart(item.line, visible);
-    if (visible) placeY(item.line, item.y);
-    if (item.label.hidden === visible) item.label.hidden = !visible;
-    if (visible && item.label.textContent !== item.text) item.label.textContent = item.text;
-    any ||= visible;
-  }
-  if (ui.liveRefs.hidden === any) ui.liveRefs.hidden = !any;
-}
 
 /** Paint the scale in its own gutter. References still sit at measured values. */
 function scaleGrid(maximum, width, height, pad) {
@@ -920,6 +935,17 @@ function statsMarkdown(data) {
   lines.push(`| At | ${localNow()} |`);
   if (typeof c.billed?.total === 'number') lines.push(`| Billed | $${c.billed.total.toFixed(4)} |`);
   return lines.join('\n');
+}
+
+// The browser handles arrows, Home, End and assistive adjustment. Only an
+// active cursor owns the readout; otherwise taps and hover keep their place.
+function cursorIndex(cursor, count) {
+  const max = Math.max(0, count - 1);
+  if (cursor.max !== String(max)) cursor.max = String(max);
+  if (cursor.disabled !== !count) cursor.disabled = !count;
+  if (count && document.activeElement === cursor) return cursor.valueAsNumber;
+  if (cursor.valueAsNumber !== max) cursor.valueAsNumber = max;
+  return null;
 }
 
 function drawLive(data) {
@@ -1054,44 +1080,43 @@ function drawLive(data) {
   }
 
   // Scope stays explicit, even when a main rate and a tree rate coincide.
-  const mainPeakY = mainPeak > 0 && mainPeak <= max ? lineY(mainPeak) : null;
+  // The main split draws only while a subagent filter is picked: then the view
+  // is about one member, and the main session's pair is its context. A turn-
+  // scale chart can sit below the session's best main step; drawing that line
+  // above the plot would put a number at a height it never reached.
+  const filtered = Boolean(stepFilter);
+  const mainAvgY = filtered && mainAvg > 0 && mainAvg <= max ? lineY(mainAvg) : null;
+  const mainPeakY = filtered && mainPeak > 0 && mainPeak <= max ? lineY(mainPeak) : null;
   const peakLineY = ceilingPeak > 0 ? lineY(ceilingPeak) : null;
-  const refs = [
-    {
-      line: nodes['main-avg'],
-      label: ui.refLabels['main-avg'],
-      y: mainAvg > 0 ? lineY(mainAvg) : null,
-      text: `Main avg ${Math.round(mainAvg)} tok/s`,
-    },
-    {
-      line: nodes['main-peak'],
-      label: ui.refLabels['main-peak'],
-      // A turn-scale chart can sit below the session's best main step; drawing
-      // the line above the plot would put a number at a height it never reached.
-      y: mainPeakY,
-      text: `Main peak ${Math.round(mainPeak)} tok/s`,
-    },
-    {
-      line: nodes.avg,
-      label: ui.refLabels.avg,
-      y: totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null,
-      text: `Total avg ${Math.round(totalAvg)} tok/s`,
-    },
-    {
-      line: nodes.peak,
-      label: ui.refLabels.peak,
-      y: peakLineY,
-      text: `${peakLabel[0].toUpperCase()}${peakLabel.slice(1)} ${Math.round(ceilingPeak)} tok/s`,
-    },
-  ];
-  placeRefs(refs);
+  const avgLineY = totalAvg > 0 && totalAvg <= max ? lineY(totalAvg) : null;
+  for (const [line, y] of [[nodes.avg, avgLineY], [nodes.peak, peakLineY],
+    [nodes['main-avg'], mainAvgY], [nodes['main-peak'], mainPeakY]]) {
+    showPart(line, y !== null);
+    if (y !== null) placeY(line, y);
+  }
+  // One quiet legend line per pair, in the muted foreground: the same words as
+  // the Step history header, and no red or green for a number that is not an
+  // alarm. The peak keeps its own word when the axis is scoped to the turn.
+  const peakWord = ceilingMode === 'turn' ? 'turn' : 'session';
+  const sessionParts = [];
+  if (ceilingPeak > 0) sessionParts.push(`${peakWord} peak ${Math.round(ceilingPeak)}`);
+  if (totalAvg > 0) sessionParts.push(`session avg ${Math.round(totalAvg)}`);
+  putText(ui.refLabels.session, sessionParts.join(' · '));
+  ui.refLabels.session.hidden = sessionParts.length === 0;
+  const mainParts = [];
+  if (mainPeak > 0) mainParts.push(`main peak ${Math.round(mainPeak)}`);
+  if (mainAvg > 0) mainParts.push(`main avg ${Math.round(mainAvg)}`);
+  putText(ui.refLabels.main, filtered ? mainParts.join(' · ') : '');
+  ui.refLabels.main.hidden = !filtered || mainParts.length === 0;
+  ui.liveRefs.hidden = ui.refLabels.session.hidden && ui.refLabels.main.hidden;
 
   // The sample nearest the pointer. Geometry follows the smoothed curve, but
   // the readout keeps the sample's raw rate, never a logarithmic coordinate.
   let hovered = null;
-  if (liveHoverX !== null && smooth.length > 1) {
-    let nearest = 0;
-    for (let index = 1; index < visible.length; index += 1) {
+  const selected = cursorIndex(ui.liveCursor, visible.length);
+  if (selected !== null || (liveHoverX !== null && smooth.length > 1)) {
+    let nearest = selected ?? 0;
+    for (let index = 1; selected === null && index < visible.length; index += 1) {
       if (Math.abs(xOf(visible[index]) - liveHoverX) < Math.abs(xOf(visible[nearest]) - liveHoverX)) nearest = index;
     }
     hovered = { x: xOf(visible[nearest]), y: plottedY(nearest), value: visible[nearest].v, at: visible[nearest].t };
@@ -1150,7 +1175,7 @@ function drawLive(data) {
   }
   showPart(nodes.halo, glowing);
 
-  const distance = (y) => liveHoverY === null || y === null ? Infinity : Math.abs(liveHoverY - y);
+  const distance = (y) => selected !== null || liveHoverY === null || y === null ? Infinity : Math.abs(liveHoverY - y);
   const mainDistance = distance(mainPeakY);
   const peakDistance = distance(peakLineY);
   if (Math.min(mainDistance, peakDistance) < 6) {
@@ -1168,6 +1193,9 @@ function drawLive(data) {
         ? `live peak ${compact(peakValue)} tok/s`
         : '');
   }
+  if (selected !== null && ui.liveCursor.getAttribute('aria-valuetext') !== ui.peak.textContent) {
+    ui.liveCursor.setAttribute('aria-valuetext', ui.peak.textContent);
+  }
 }
 
 const putText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -1180,7 +1208,7 @@ const putText = (node, value) => { if (node.textContent !== value) node.textCont
 function stepReadout(step) {
   // In and out apart, in the order the step spent them: a step that read 90k
   // and wrote 2k is a different animal from one that read 2k and wrote 90k.
-  let text = `${Math.round(step.tps)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
+  let text = `Step ${step.tps.toFixed(step.tps >= 100 ? 0 : 1)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
   const at = dateClock(step.at);
   if (at) text += ` · ${at}`;
   if (step.cost > 0) text += ` · ${money4(step.cost)}`;
@@ -1212,7 +1240,7 @@ function lightNewStep(step) {
 }
 
 function stepMeter(step, x, width, baseline, height, barHeight) {
-  const fill = step.sub ? 'var(--oc-info)' : 'var(--g-write)';
+  const fill = step.sub ? 'var(--g-step-sub)' : 'var(--g-step)';
   const box = `x="${x.toFixed(2)}" width="${width.toFixed(2)}"`;
   if (width < 3) {
     return `<rect class="thin-bar" ${box} y="${(baseline - barHeight).toFixed(1)}" height="${barHeight.toFixed(1)}" fill="${fill}" />`;
@@ -1223,21 +1251,22 @@ function stepMeter(step, x, width, baseline, height, barHeight) {
   for (let i = 0; i < count; i += 1) {
     const bottom = baseline - i * (block + gap);
     const lit = Math.min(block, barHeight - (baseline - bottom));
-    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" fill-opacity="0.65" />`);
+    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" fill-opacity="0.35" />`);
     if (lit > 0) {
       const ink = i >= 9 ? 'var(--g-hot)' : fill;
-      blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.45 + .55 * i / count).toFixed(2)}" />`);
+      blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.86 + .14 * i / count).toFixed(2)}" />`);
     }
   }
   return blocks.join('');
 }
 
-const stepOpacity = (index, count, hover) => (index === hover ? 1 : .68 + .32 * index / Math.max(1, count - 1)).toFixed(2);
+const stepOpacity = (index, count, hover) => (index === hover ? 1 : .90 + .10 * index / Math.max(1, count - 1)).toFixed(2);
 
 function drawSteps(data) {
   const all = Array.isArray(data.steps) ? data.steps : [];
   const known = data.stepsKnown ?? all.length;
-  ui.stepsCount.textContent = `${known} step${known === 1 ? '' : 's'}`;
+  const count = stepFilter ? all.filter(step => step.sub === stepFilter).length : known;
+  ui.stepsCount.textContent = `${count} step${count === 1 ? '' : 's'}${stepFilter ? ' · subagent' : ''}`;
   if (!ui.history.open) return;
   const svg = ui.stepsChart;
   const width = Math.max(140, svg.clientWidth || 300);
@@ -1268,7 +1297,7 @@ function drawSteps(data) {
   ui.stepRange.textContent = limit ? `${limit} shown` : 'All steps';
   // What the bars depend on besides the list itself: a filter or a pan picks a
   // different slice of the same list, and the cache below must see that.
-  const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}`;
+  const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}|${known}`;
   // The count is every step the session and its subagents ran, not only the
   // bars the meter can draw or rate.
   if (stepFilter) {
@@ -1285,10 +1314,12 @@ function drawSteps(data) {
           : 'every step the meter keeps';
   // A list that shrank under the pointer has no bar at that index any more.
   if (stepHover !== null && stepHover >= steps.length) stepHover = null;
-  const hover = stepHover;
+  const selected = cursorIndex(ui.stepCursor, steps.length);
+  const hover = selected ?? stepHover;
+  const sameWindow = limit === lastDrawnLimit && drawKey === lastDrawnKey &&
+    width === lastDrawnW && height === lastDrawnH;
   if (steps.length === 0) {
-    ui.stepsAvg.textContent = '';
-    ui.stepsPeak.textContent = '';
+    ui.stepsSummary.textContent = '';
     ui.stepsAxis.hidden = true;
     ui.stepsHover.hidden = true;
     ui.stepsHover.textContent = '';
@@ -1297,8 +1328,8 @@ function drawSteps(data) {
     drawnBars = [];
     drawnHoverCol = null;
     stepHover = null;
-    if (data.steps === lastDrawnSteps && limit === lastDrawnLimit && drawKey === lastDrawnKey && width === lastDrawnW && height === lastDrawnH) return;
-    lastDrawnSteps = data.steps;
+    if (sameWindow && lastDrawnAverage === null) return;
+    lastDrawnAverage = null;
     lastDrawnLimit = limit;
     lastDrawnKey = drawKey;
     lastDrawnW = width;
@@ -1321,7 +1352,7 @@ function drawSteps(data) {
   const ended = replayEnd(data.recording, data.generatedAt);
   ui.stepsNow.textContent = atRightEdge && !ended ? `now ${dateClock(Date.now())}` : `last ${dateClock(lastDrawnAt)}`;
   ui.stepsNow.title = atRightEdge && !ended ? 'the current time' : 'the newest step on the chart';
-  // Tokens over stream time across the bars on screen: the green line and the
+  // Tokens over stream time across the bars on screen: the dashed line and the
   // label describe the same steps the chart draws.
   const totalTokens = steps.reduce((sum, step) => sum + step.tokens, 0);
   const totalMs = steps.reduce((sum, step) => sum + step.ms, 0);
@@ -1333,8 +1364,13 @@ function drawSteps(data) {
   // Dense history still shows one positive-width mark per step. Zooming in
   // restores its segments without changing the time or the rate of that step.
   const barWidth = Math.min(24, Math.max(Math.min(1, slot), slot - gap));
-  ui.stepsAvg.textContent = average > 0 ? `Avg ${Math.round(average)} tok/s` : '';
-  ui.stepsPeak.textContent = peak > 0 ? `Peak ${Math.round(peak)} tok/s` : '';
+  // The same quiet words as the output chart's legend, over the bars drawn:
+  // peak first, avg after, in the muted foreground — no red or green for a
+  // number that is not an alarm.
+  const summary = [];
+  if (peak > 0) summary.push(`peak ${Math.round(peak)}`);
+  if (average > 0) summary.push(`avg ${Math.round(average)}`);
+  ui.stepsSummary.textContent = summary.join(' · ');
   // The readout takes the axis row while a bar is under the pointer: the two
   // time labels have nothing to say about one step.
   if (hover === null) {
@@ -1344,20 +1380,22 @@ function drawSteps(data) {
     ui.stepsNow.hidden = false;
   } else {
     ui.stepsHover.hidden = false;
-    ui.stepsHover.textContent = stepReadout(steps[hover]);
+    putText(ui.stepsHover, stepReadout(steps[hover]));
+    if (selected !== null && ui.stepCursor.getAttribute('aria-valuetext') !== ui.stepsHover.textContent) {
+      ui.stepCursor.setAttribute('aria-valuetext', ui.stepsHover.textContent);
+    }
     ui.stepsStart.hidden = true;
     ui.stepsNow.hidden = true;
   }
+  // Polls can return fresh objects for identical bars. Compare the actual
+  // heights, colours and average line, including duration-only corrections.
+  const sameGeometry = sameWindow && average === lastDrawnAverage &&
+    steps.length === drawnSteps.length && steps.every((step, i) =>
+      step.tps === drawnSteps[i].tps && step.sub === drawnSteps[i].sub);
   // The pointer handler maps a position to the bar under it with these, so they
   // always describe the list that was last drawn.
   drawnSteps = steps;
   drawnSlot = slot;
-  const sameGeometry =
-    data.steps === lastDrawnSteps &&
-    limit === lastDrawnLimit &&
-    drawKey === lastDrawnKey &&
-    width === lastDrawnW &&
-    height === lastDrawnH;
   // Nothing changed: keep the bars, and with them the column the pointer is
   // reading. This runs four times a second and rebuilding a thousand rects each
   // time was the most expensive thing on the page.
@@ -1394,7 +1432,7 @@ function drawSteps(data) {
     lastDrawnHover = hover;
     return;
   }
-  lastDrawnSteps = data.steps;
+  lastDrawnAverage = average;
   lastDrawnLimit = limit;
   lastDrawnKey = drawKey;
   lastDrawnW = width;
@@ -1416,17 +1454,17 @@ function drawSteps(data) {
     );
   });
   // The session's own average and best step, over the bars drawn: the same
-  // numbers the header shows, in the same colours.
+  // numbers the header shows, in the same quiet muted ink.
   if (average > 0) {
     const avgY = height - pad - symlogShare(average, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--g-ref-avg)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
+      `<line data-role="step-avg" x1="${CHART_LEFT}" y1="${avgY.toFixed(1)}" x2="${width}" y2="${avgY.toFixed(1)}" stroke="var(--g-ref, var(--oc-muted))" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   if (peak > 0) {
     const peakY = height - pad - symlogShare(peak, max) * (height - pad * 2);
     pieces.push(
-      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--g-ref-peak)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75" />`,
+      `<line data-role="step-peak" x1="${CHART_LEFT}" y1="${peakY.toFixed(1)}" x2="${width}" y2="${peakY.toFixed(1)}" stroke="var(--g-ref, var(--oc-muted))" stroke-width="1" stroke-dasharray="4 3" opacity="0.6" />`,
     );
   }
   svg.innerHTML = pieces.join('');
@@ -1448,49 +1486,7 @@ function subRateText(item) {
  */
 // One row per running subagent, keyed by id, so a new one can slide in and a
 // finished one can fade out instead of the list being rebuilt under the reader.
-let subRows = new Map();
-
-/**
- * Every subagent session in the tree, not only the running ones: name, what it
- * consumed, what it cost, its average and best rate, and when it last moved.
- * Opens from the `N subagents` chip and closes itself a minute later.
- */
-/**
- * The roster grows and shrinks instead of appearing: its own height is the only
- * honest size, so it is measured, transitioned, then released.
- */
-function openSubsDetail() {
-  const node = ui.subsDetail;
-  node.hidden = false;
-  node.style.maxHeight = '0px';
-  node.style.opacity = '0';
-  // Two frames: one for the browser to see the zero, one to start the move.
-  requestAnimationFrame(() => {
-    node.style.maxHeight = `${node.scrollHeight}px`;
-    node.style.opacity = '1';
-  });
-  setTimeout(() => {
-    if (!subsDetailOpen) return;
-    node.style.maxHeight = 'none';
-  }, 240);
-}
-
-function closeSubsDetail() {
-  const node = ui.subsDetail;
-  if (node.hidden) return;
-  node.style.maxHeight = `${node.scrollHeight}px`;
-  node.style.opacity = '1';
-  requestAnimationFrame(() => {
-    node.style.maxHeight = '0px';
-    node.style.opacity = '0';
-  });
-  setTimeout(() => {
-    if (subsDetailOpen) return;
-    node.hidden = true;
-    node.style.maxHeight = '';
-    node.style.opacity = '';
-  }, 220);
-}
+const subRows = new Map();
 
 /** Every model the tree ran, with what it contributed and what was billed. */
 function paintModels(cost) {
@@ -1550,6 +1546,7 @@ function paintSubsDetail(members, total = 0) {
     const toggle = () => {
       stepFilter = stepFilter === item.id ? null : item.id;
       if (stepFilter) ui.history.open = true;
+      ui.subsToggle.dataset.filtered = String(Boolean(stepFilter));
       subsDetailKey = '';
       if (current) {
         paintSubsDetail(current.subagents?.members ?? []);
@@ -1584,65 +1581,55 @@ function paintSubsDetail(members, total = 0) {
 
 function paintSubagents(active, running, total) {
   ui.legend.hidden = total === 0;
+  // Fold the entire group once, rather than shrinking each row and then
+  // dropping the heading. Keep the same rows if work resumes mid-close.
   if (active.length === 0) {
-    // Every row leaves at once. The block stays up until the last one has
-    // finished fading: hiding it first would cut the animation off.
-    const leaving = subRows.size;
-    for (const [id, row] of subRows) {
-      retireSubRow(id, row.node);
-      subRows.delete(id);
-    }
-    if (ui.subsMore?.parentNode) ui.subsMore.remove();
-    if (!leaving) ui.subsBlock.hidden = true;
-    else setTimeout(() => {
-      if (subRows.size === 0) ui.subsBlock.hidden = true;
-    }, 160);
+    drawer(ui.subsBlock, null, false, () => {
+      ui.subsList.replaceChildren();
+      subRows.clear();
+    });
     return;
   }
-  ui.subsBlock.hidden = false;
+  const opening = ui.subsBlock.hidden;
+  drawer(ui.subsBlock, null, true);
   ui.subsMeta.textContent = running < total ? `${running} running · ${total} total` : `${running} running`;
   const shown = active.slice(0, 6);
   const keep = new Set(shown.map((item) => item.id));
 
-  // A row that is gone fades out where it was; the block keeps its height until
-  // the animation ends, so the list does not jump under the pointer.
   for (const [id, row] of subRows) {
     if (keep.has(id)) continue;
-    retireSubRow(id, row.node);
-    subRows.delete(id);
+    drawer(row.node, null, false, () => {
+      row.slot.remove();
+      if (subRows.get(id) === row) subRows.delete(id);
+    });
   }
 
+  let previous = null;
   for (const item of shown) {
-    // A subagent that comes back while its row is still fading takes the row
-    // over instead of leaving a ghost behind.
-    const ghost = ui.subsList.querySelector(`[data-sub="${item.id}"]`);
     let row = subRows.get(item.id);
-    if (row && row.node !== ghost) {
-      row = undefined;
-      subRows.delete(item.id);
-    }
-    if (ghost && !row) ghost.remove();
     if (!row) {
+      const slot = el('div', 'drawer');
+      const clip = el('div');
       const node = el('div', 'sub-row');
       node.dataset.sub = item.id;
       const dot = el('i', 'dot');
       const title = el('span', 'sub-title');
       const rate = el('span', 'sub-rate');
       node.append(dot, title, rate);
-      row = { dot, node, rate, title };
+      clip.append(node);
+      slot.append(clip);
+      row = { dot, node, rate, title, slot };
       subRows.set(item.id, row);
-      // The enter animation lives in CSS, so a reduced-motion reader gets none.
-      node.classList.add('sub-in');
-      node.addEventListener('animationend', () => node.classList.remove('sub-in'), { once: true });
-      // No animation means no animationend: drop the class on the clock too.
-      setTimeout(() => node.classList.remove('sub-in'), 220);
-    }
+      if (opening) slot.classList.add('initial');
+    } else drawer(row.node, null, true);
     row.dot.dataset.state = dotState(item.status);
     row.title.textContent = item.title || 'subagent';
     row.title.title = item.title || item.id || '';
     row.rate.textContent = subRateText(item);
-    // appendChild moves an existing node, which is the whole reorder.
-    ui.subsList.append(row.node);
+    let next = previous ? previous.nextElementSibling : ui.subsList.firstElementChild;
+    while (next?.inert) next = next.nextElementSibling;
+    if (next !== row.slot) ui.subsList.insertBefore(row.slot, next);
+    previous = row.slot;
   }
 
   const more = running > shown.length ? `+${running - shown.length} more` : '';
@@ -1653,17 +1640,6 @@ function paintSubagents(active, running, total) {
   } else if (ui.subsMore?.parentNode) {
     ui.subsMore.remove();
   }
-}
-
-/** Fade a row out, then drop it. Removing it at once would make the list snap. */
-function retireSubRow(id, node) {
-  if (node.dataset.leaving === id) return;
-  node.dataset.leaving = id;
-  node.classList.add('sub-out');
-  const drop = () => node.remove();
-  node.addEventListener('animationend', drop, { once: true });
-  // A reader who asked for no motion gets no animationend: drop it on a timer.
-  setTimeout(drop, 200);
 }
 
 function clearNotice() {
@@ -1681,13 +1657,13 @@ function refreshChartWindows(now) {
   if (!liveHovering && now > zoomResetAt) liveTargetMs = ZOOM_MIN_MS;
   if (!stepHovering && !stepDrag && now > stepResetAt) {
     stepTarget = 0;
-    if (stepPan > 0) { stepPan = 0; lastDrawnSteps = null; }
+    if (stepPan > 0) { stepPan = 0; lastDrawnKey = ''; }
   }
   if (subsDetailOpen && now > subsDetailUntil
     && !ui.subsDetail.matches(':hover') && !ui.subsDetail.contains(document.activeElement)) {
     subsDetailOpen = false;
     subsDetailKey = '';
-    closeSubsDetail();
+    drawer(ui.subsDetail, ui.subsToggle, false);
   }
 }
 
@@ -1767,9 +1743,10 @@ function render(data) {
   const historyPartial = Boolean(data.historyPartial);
   const readingNow = data.gauge?.reading ?? null;
   const doing = data.doing ?? null;
+  const activity = data.status === 'streaming' && !(data.live?.tps > 0) ? FACE_COPY.en.thinking : STATUS[data.status];
   ui.statusLabel.textContent = unavailable
     || (doing ? doingWords(doing, FACE_COPY.en) : null)
-    || (readingNow ? 'reading' : data.gauge?.prompt && quiet ? 'reading' : STATUS[data.status] ?? STATUS.idle);
+    || (readingNow || (data.gauge?.prompt && quiet) ? 'reading' : activity ?? STATUS.idle);
   // How long the running turn has been going: the same clock the chart uses, so
   // the label and the curve never disagree about "now". A tool or a compaction
   // carries its own span in its words.
@@ -1777,6 +1754,7 @@ function render(data) {
     const elapsed = duration(projectedNow(data) - data.turn.startedAt);
     if (elapsed) ui.statusLabel.textContent += ` · ${elapsed}`;
   }
+  ui.statusLabel.classList.toggle('long-status', ui.statusLabel.textContent.length > 23);
   streamingNow = !unavailable && data.status === 'streaming' && !quiet;
   ui.tpsSub.textContent =
     data.status === 'streaming'
@@ -1784,9 +1762,11 @@ function render(data) {
         ? data.live?.subagent
           ? 'a subagent is thinking · nothing streamed in the last 3 s'
           : 'thinking · nothing streamed in the last 3 s'
-        : data.live?.subagent
-          ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
-          : `last 3 s · ≈ ${compact(tokensOf(data.live?.charsPerSecond))} tok/s`
+          // One live speed on screen: the subline keeps its words and drops
+          // the number while the hero counts the reply's own rate.
+          : data.live?.subagent
+            ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing`
+            : 'rate over the last 3 s'
       : data.status === 'tool'
         ? data.live?.subagent
           ? 'a subagent is running a tool · the model is not streaming'
@@ -1809,10 +1789,14 @@ function render(data) {
   schedulePlots();
   // The first measured frame has laid out the default sections. Animate only
   // subsequent disclosure changes, never the reset when switching chats.
-  ui.app.removeAttribute('data-still');
   paintSubagents(activeSubs, runningSubs, subagents.count ?? 0);
+  ui.app.removeAttribute('data-still');
   const roster = Math.max(members.length, subagents.count ?? 0);
   ui.subsToggle.hidden = roster === 0;
+  if (!members.length && subsDetailOpen) {
+    subsDetailOpen = false;
+    drawer(ui.subsDetail, ui.subsToggle, false);
+  }
   ui.subsToggle.textContent = `${roster} subagent${roster === 1 ? '' : 's'}`;
   ui.subsToggle.dataset.filtered = stepFilter ? 'true' : 'false';
   ui.subsToggle.title = stepFilter
@@ -1821,34 +1805,35 @@ function render(data) {
   paintSubsDetail(members, subagents.count ?? 0);
 
   const lastStep = data.live?.lastStep;
-  // The tokens the turn generated (output + reasoning), not its whole bill: the
-  // line answers "what did this turn produce", and the step answers a different
-  // one. Never fall back to consumed — that reads IN+CACHE+OUT and overstates it.
-  const turnTokens = Number.isFinite(data.turn?.tokens) ? data.turn.tokens : null;
-  const tokensText = turnTokens === null ? '' : ` · ${compact(turnTokens)} tok`;
-  // Only name the owner when there is somebody else in the tree to tell apart.
-  const lastSub = lastStep?.sub ? ' · subagent' : (data.subagents?.count ?? 0) > 0 ? ' · main' : '';
-  const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
-  const engine = data.gauge?.engineTps;
-  const heroAvg = data.gauge?.lastTurn?.tokensPerSecond;
-  const engineAvg = data.gauge?.lastTurn?.engineAverage && Number.isFinite(heroAvg) ? heroAvg : null;
-  if (engineAvg > 0) {
-    // The hero's figure is the engine's own mean, so the line under it leads
-    // with the same number instead of a second, different speed.
-    ui.lastRate.textContent = `avg ${engineAvg.toFixed(1)} tok/s`;
-    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
-  } else if (engine > 0 || Number.isFinite(lastStep?.tps)) {
-    ui.lastRate.textContent = engine > 0 ? `engine ${engine.toFixed(1)} tok/s` : `last ${Math.round(lastStep.tps)} tok/s`;
-    ui.lastRest.textContent = ` · ${seconds(lastStep?.ms)}${tokensText}${lastSub}${lastCost}`;
+  const reply = data.gauge?.lastTurn;
+  const heroAvg = reply?.tokensPerSecond;
+  // One resting speed: the header leads with the reply average — the hero's
+  // own figure and words — and nothing else beside it. While a turn is in
+  // flight the hero counts something else (a live rate, seconds of a reading
+  // or a tool), so the numeric line names itself as the previous reply
+  // instead of reading as a second, competing speed.
+  const inFlight = data.status !== 'idle' || Boolean(data.doing)
+    || Boolean(data.gauge?.reading) || Boolean(data.turn?.active);
+  if (Number.isFinite(heroAvg) && heroAvg > 0) {
+    const figure = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
+    ui.lastRate.textContent = inFlight ? `Last reply ${figure}` : figure;
+    // The active turn's running bill and the last step's duration don't belong
+    // to the previous reply. Use its receipt until the new reply lands.
+    ui.lastRest.textContent = inFlight
+      ? Number.isFinite(reply.tokens) ? ` · ${compact(reply.tokens)} tok` : ''
+      : typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
   } else {
     ui.lastRate.textContent = '';
     ui.lastRest.textContent = lastStep
-      ? `last step ${seconds(lastStep.ms)}${tokensText} · too short to rate${lastSub}${lastCost}`
+      ? `last step ${seconds(lastStep.ms)}${Number.isFinite(lastStep.tps) && lastStep.tps > 0 ? '' : ' · too short to rate'}`
       : 'no finished step yet';
   }
 
   paintCells(rowNodes, data, Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
-  if (!entered && !document.hidden) { entered = true; enterRail(); }
+  if (!entered && !document.hidden) {
+    entered = true;
+    if (!replayEnd(data.recording, data.generatedAt)) enterRail();
+  }
   if (landed && stableReadings && !reducedMotion.matches && !document.hidden) {
     cancelLandingMotion();
     if (ui.history.open) {
@@ -1955,11 +1940,7 @@ function startPolling() {
     if (generation !== pollGeneration || document.hidden) return;
     await poll();
     if (generation !== pollGeneration || !sessionId) return;
-    // A quarter second while a turn runs, a second when nothing does: the panel
-    // sits open all day, and an idle one has nothing new to read.
-    const busy = current && (current.status === 'streaming' || current.status === 'tool');
-    const base = busy ? POLL_MS : 1_000;
-    const delay = failures > 0 ? Math.min(5_000, POLL_MS * 2 ** Math.min(4, failures)) : base;
+    const delay = failures > 0 ? Math.min(5_000, 250 * 2 ** Math.min(4, failures)) : nextReadingDelay(current);
     timer = setTimeout(() => void loop(), delay);
   };
   void loop();
@@ -2017,6 +1998,15 @@ host.onReady((ctx) => {
     document.head.append(el('style', '', instrument));
     ui = build();
     rowNodes = mountCells(ui.grid);
+    for (const [cursor, draw] of [[ui.liveCursor, drawLive], [ui.stepCursor, drawSteps]]) {
+      const inspect = () => { if (current) draw(current); };
+      cursor.addEventListener('focus', inspect);
+      cursor.addEventListener('input', inspect);
+      cursor.addEventListener('blur', () => {
+        cursor.removeAttribute('aria-valuetext');
+        inspect();
+      });
+    }
     ui.output.addEventListener('toggle', () => {
       if (current) drawLive(current);
       schedulePlots();
@@ -2119,8 +2109,7 @@ host.onReady((ctx) => {
       subsDetailKey = '';
       subsDetailUntil = performance.now() + zoomResetMs();
       if (current) paintSubsDetail(current.subagents?.members ?? []);
-      if (subsDetailOpen) openSubsDetail();
-      else closeSubsDetail();
+      drawer(ui.subsDetail, ui.subsToggle, subsDetailOpen);
     });
     ui.footCopy.addEventListener('click', async () => {
       if (!current) return;
@@ -2155,7 +2144,7 @@ host.onReady((ctx) => {
         console.warn('gauge: could not read the budget', error);
       });
     ui.budgetChip.addEventListener('click', () => {
-      if (ui.budgetForm.hidden) openBudgetForm();
+      if (ui.budgetChip.getAttribute('aria-expanded') !== 'true') openBudgetForm();
       else closeBudgetForm();
     });
     ui.footCeiling.addEventListener('click', () => {
@@ -2232,6 +2221,7 @@ host.onSession((session) => {
   // reader's disclosures alone.
   ui.face.reset();
   cancelLandingMotion();
+  for (const animation of ui.app.getAnimations({ subtree: true })) animation.cancel();
   stableReadings = null;
   ui.app.setAttribute('data-still', '');
   for (const section of ui.app.querySelectorAll('.rail-section')) {
@@ -2257,14 +2247,18 @@ host.onSession((session) => {
   subsDetailOpen = false;
   subsDetailKey = '';
   ui.subsDetail.hidden = true;
-  ui.subsDetail.style.maxHeight = '';
-  ui.subsDetail.style.opacity = '';
+  ui.subsDetail.closest('.drawer').inert = true;
+  ui.subsToggle.setAttribute('aria-expanded', 'false');
   ui.subsDetailList.replaceChildren();
   ui.subsDetailMeta.textContent = '';
   ui.subsToggle.hidden = true;
+  subRows.clear();
+  ui.subsList.replaceChildren();
+  ui.subsBlock.hidden = true;
+  ui.subsBlock.closest('.drawer').inert = true;
   // The drawn chart belongs to the session that left: force the empty one, and
   // never let the idle skip compare against the previous session's drawing.
-  lastDrawnSteps = null;
+  lastDrawnKey = '';
   stepHover = null;
   liveHovering = stepHovering = false;
   zoomResetAt = stepResetAt = 0;
@@ -2314,7 +2308,10 @@ document.addEventListener('visibilitychange', () => {
   } else void poll();
 });
 
-reducedMotion.addEventListener('change', () => {
-  if (reducedMotion.matches) cancelLandingMotion();
+motionChanges.addEventListener('change', event => {
+  if (event.matches && ui) {
+    cancelLandingMotion();
+    for (const animation of ui.app.getAnimations({ subtree: true })) animation.cancel();
+  }
   if (current) render(current);
 });
