@@ -11,7 +11,9 @@
   --g-land: #1f9d5a;
   --g-land-ink: #146942;
   --g-render: #c2397f;
-  --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
+  /* Light theme: the unlit ticks and the track are marks, not ghosts — at
+     least 3:1 against the page (WCAG non-text), measured on sampled pixels. */
+  --g-tick: color-mix(in srgb, var(--oc-fg) 55%, transparent);
   --g-peak: #1d1f22;
   --g-hot: #0b4f7d;
 }
@@ -22,6 +24,8 @@
   --g-land: #79e3a3;
   --g-land-ink: var(--g-land);
   --g-render: #ff8fc7;
+  /* Dark stays exactly as it was: a faint 12% ink on a dark page. */
+  --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
   --g-peak: #f2f2f3;
   --g-hot: #f2f2f3;
 }

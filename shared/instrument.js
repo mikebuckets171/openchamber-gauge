@@ -63,6 +63,9 @@ const ease = x => 1 - (1 - x) ** 3;
 const glide = x => x < .5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2;
 // How long the power-on sweep takes up, then back to the reading.
 const SWEEP_UP = .6, SWEEP_BACK = .8;
+// The stop pin: the sweep may not pass 3° beyond full — a needle meeting its
+// stop, not floating past it — and settles from there.
+const BOOT_PIN = 1 + 3 / 180;
 
 /**
  * The dial on one canvas. Phases: writing, reading (a prompt, or compaction
@@ -124,20 +127,40 @@ export function mountDial(canvas, root, scaleLabel) {
   // While the landing crest runs, the needle holds where the reply ended.
   function targetPos() {
     if (phase === 'writing') return speed / Math.max(1, ceiling);
-    if (phase === 'reading' || phase === 'render') return shown;
+    // An indeterminate reading's needle breathes with the travelling band; a
+    // percentage reading parks on its share.
+    if (phase === 'reading') return shown + (banding() ? breathe() : 0);
+    if (phase === 'render') return shown;
     if (phase === 'idle') return Number.isFinite(wave) ? landFrom : 0;
     return 0;
   }
   const markWant = () => (phase === 'idle' && !booting() && lastSpeed > 0 ? 1 : 0);
   const chasing = () => (phase === 'tool' || phase === 'chase-read') && !reducedMotion.matches;
-  // The reading band: one pass every 1.6 s, eased in and out, fading at both ends.
-  const BAND_MS = 1600, BAND_SIGMA = .05;
+  // The reading band: one pass every 1.8 s over a dim amber arc — the whole
+  // arc rests tinted at 28%, one brighter gaussian band (~20% of it, peak at
+  // full plus a 35% glow) travels 0→100% eased in and out, holds at the end
+  // and fades out over 250 ms before it restarts. A short fade-in keeps the
+  // band from popping at the start of a pass.
+  const BAND_MS = 1800, BAND_FADE_MS = 250, BAND_IN_MS = 150;
+  const BAND_SIGMA = .05, BAND_TINT = .28, BAND_GLOW = .35;
   const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
   const bandAt = ts => {
-    const pass = (ts / BAND_MS) % 1;
-    return pass < .5 ? 2 * pass * pass : 1 - (-2 * pass + 2) ** 2 / 2;
+    const t = ts % (BAND_MS + BAND_FADE_MS);
+    if (t >= BAND_MS) return 1;
+    const p = t / BAND_MS;
+    return p < .5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2;
   };
-  const bandFade = ts => Math.sin(Math.PI * ((ts / BAND_MS) % 1)) ** .6;
+  const bandFade = ts => {
+    const t = ts % (BAND_MS + BAND_FADE_MS);
+    if (t < BAND_IN_MS) return t / BAND_IN_MS;
+    if (t <= BAND_MS) return 1;
+    return 1 - (t - BAND_MS) / BAND_FADE_MS;
+  };
+  // The needle breathes with the band: its target lifts at most 4° once per
+  // pass, peaked while the band is mid-arc. The spring drives it, so the lift
+  // has mass; the cap keeps it under 5° whatever the pass does.
+  const BREATHE_DEG = 4;
+  const breathe = () => Math.min(Math.sin(Math.PI * clamp01(bandAt(lastTs))) * (BREATHE_DEG / 180), 5 / 180);
   const booting = () => Number.isFinite(boot);
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.read
     : phase === 'tool' ? palette.tool : phase === 'render' ? palette.render
@@ -170,12 +193,16 @@ export function mountDial(canvas, root, scaleLabel) {
         const d = (head - i + N) % N;
         a = reducedMotion.matches ? (d <= tail ? 1 : 0) : d < tail ? (1 - d / tail) ** 1.3 : d > N - 1 ? d - (N - 1) : 0;
       } else if (band) {
-        // A gaussian band, so the light has no hard edge to read as a value.
+        // The whole arc rests at a dim amber, and one brighter gaussian band
+        // travels over it: the light has no hard edge to read as a value.
         const d = (f - at) / BAND_SIGMA;
-        a = Math.exp(-d * d) * fade;
+        a = Math.max(BAND_TINT, Math.exp(-d * d) * fade);
       } else if (lit > 0) {
         // The last tick fills in gradually, so the arc glides between ticks.
         a = clamp01((lit - f) * LAST + 1) * (.45 + .55 * Math.min(1, f / Math.max(lit, .01)) ** 2);
+      } else if (indeterminate && phase === 'reading') {
+        // Reduce Motion holds the dim amber arc: no band, and the needle rests.
+        a = BAND_TINT;
       }
       want[i] = a;
     }
@@ -284,10 +311,8 @@ export function mountDial(canvas, root, scaleLabel) {
   function drawNeedle(colour, hubColour) {
     // The landing dip is drawn no further than a few degrees past zero.
     const at = Math.max(-.04, spring.pos);
-    // A fast needle leaves one soft wedge behind it, never a stack of ghosts.
-    if (!reducedMotion.matches && Math.abs(spring.vel) > .5) {
-      needle(Math.max(-.04, spring.pos - spring.vel * .016), colour, .16);
-    }
+    // Exactly one needle every frame. A trail stamp behind a fast needle read
+    // as a second, third copy of it during the power-on sweep's frames.
     needle(at, colour, 1);
     ctx.fillStyle = rgba(palette.bg, 1);
     ctx.strokeStyle = rgba(colour, 1);
@@ -324,7 +349,9 @@ export function mountDial(canvas, root, scaleLabel) {
     if (sweep > .004) bloom(0, sweep, colour, 1);
     if (banding()) {
       const at = bandAt(ts);
-      bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, bandFade(ts));
+      // The band's own glow peaks at 35% under it; bloom()'s strength scales
+      // its two soft arcs.
+      bloom(Math.max(0, at - .09), Math.min(1, at + .09), colour, (BAND_GLOW / .11) * bandFade(ts));
     }
     if (chase && !reducedMotion.matches) {
       const front = Math.min(1, (ts / 1500 % 1) * N / LAST);
@@ -479,11 +506,17 @@ export function mountDial(canvas, root, scaleLabel) {
     }
     const target = targetPos();
     if (booting()) {
-      // Spring to full, then spring to the reading: the top of the sweep
-      // overshoots a little and the whole move takes about 1.1 s.
+      // Spring to full, then spring to the reading: the whole move takes about
+      // 1.1 s, and the top of the sweep meets a stop pin 3° past full.
       boot += dt;
       const to = boot < SWEEP_UP ? 1 : target;
       springStep(spring, to, dt);
+      if (spring.pos > BOOT_PIN) {
+        // The needle meeting its stop pin: it holds there, loses its outward
+        // speed, and settles from the pin instead of floating past the end.
+        spring.pos = BOOT_PIN;
+        if (spring.vel > 0) spring.vel = 0;
+      }
       if (boot >= SWEEP_UP + SWEEP_BACK || (boot >= SWEEP_UP && springSettled(spring, to))) {
         boot = Infinity;
         springSnap(spring, targetPos());
