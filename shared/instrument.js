@@ -443,7 +443,7 @@ export function mountDial(canvas, root, scaleLabel) {
       for (const stop of stops) {
         if (stop.f > front + .001) break;
         const crest = Number.isFinite(wave) && front - stop.f < 2.5 / LAST;
-        tickLine(stop, rgba(crest ? mix(palette.arc.land, palette.peak, .65) : palette.arc.land, crest ? 1 : fl));
+        tickLine(stop, rgba(crest ? mix(palette.arc.land, palette.peak, .65) : palette.arc.land, fl));
       }
       if (G.orbit) arc(track, 0, front, palette.arc.land, fl, 2.5);
     }
@@ -485,7 +485,7 @@ export function mountDial(canvas, root, scaleLabel) {
     if (Number.isFinite(ping)) {
       const angle = Math.PI * (1 + top), r = G.orbit ? track : R;
       const p = ease(ping);
-      ctx.strokeStyle = rgba(palette.arc.land, .8 * (1 - p));
+      ctx.strokeStyle = rgba(palette.arc.land, .8 * (1 - p) * (phase === 'idle' ? 1 : fl));
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(CX + Math.cos(angle) * r, CY + Math.sin(angle) * r, 2 + p * (G.orbit ? 16 : 6), 0, 7);
@@ -527,7 +527,6 @@ export function mountDial(canvas, root, scaleLabel) {
       // The power-on sweep keeps the needle until it ends.
       if (!booting()) springSnap(spring, targetPos());
     } else {
-      if (phase === 'writing' && was !== 'writing') { wave = ping = Infinity; fl = 0; }
       if (phase !== 'writing') ig = Infinity;
     }
     aim(lastTs);
@@ -539,7 +538,8 @@ export function mountDial(canvas, root, scaleLabel) {
 
   /** The turn landed: run the green crest up the arc, then let the needle fall. */
   function land() {
-    if (reducedMotion.matches) return;
+    // A render may already own the dial when the reply finishes.
+    if (phase !== 'idle' || reducedMotion.matches) return;
     wave = 0;
     ping = Infinity;
     fl = 1;
@@ -603,7 +603,13 @@ export function mountDial(canvas, root, scaleLabel) {
       if (ig >= 1) ig = Infinity;
       moved = true;
     }
-    if (Number.isFinite(wave)) {
+    // A new reading can interrupt the crest before it reaches the marker.
+    // Fade where it is, without completing the sweep over the new progress.
+    if (phase !== 'idle' && fl > 0) {
+      fl = Math.max(0, fl - dt / .15);
+      if (!fl) wave = ping = Infinity;
+      moved = true;
+    } else if (Number.isFinite(wave)) {
       wave += dt / .55;
       if (wave >= 1) { wave = Infinity; ping = 0; }
       moved = true;
@@ -668,7 +674,7 @@ export function mountDial(canvas, root, scaleLabel) {
   // the lit fraction drawn.
   canvas.__gaugeDial = () => ({
     phase, pos: spring.pos, vel: spring.vel, target: targetPos(), ceiling,
-    mark, markAt: ratio(lastSpeed),
+    mark, markAt: ratio(lastSpeed), landing: fl,
     ig: Number.isFinite(ig) ? ig : null,
     env: envelope(),
     lit: phase === 'writing' ? clamp01(spring.pos) : null,

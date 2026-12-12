@@ -515,8 +515,18 @@ try {
     await railFrame.waitForFunction(() => document.querySelectorAll('.steps [data-bar="step"]').length === 5);
 
     await status.locator('.hero').click();
+    // The reply can finish just as a render takes the dial. Its green crest
+    // must not mask the render's own percentage.
+    await pick('Compact');
+    await status.getByText(/Compacting/).first().waitFor();
     await pick('Render');
     await status.getByText(/render 8 \/ 20/).first().waitFor();
+    for (const view of [status, rail]) {
+      await view.locator('.state').filter({ hasText: /render 8 \/ 20/i }).waitFor();
+      const dial = await view.locator('canvas.dial').evaluate(el => el.__gaugeDial());
+      assert.equal(dial.phase, 'render');
+      assert.equal(dial.landing, 0);
+    }
     await fact(status, 'memory').getByRole('button', { name: /warning/ }).waitFor();
     assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'false');
     await pick('Replay');

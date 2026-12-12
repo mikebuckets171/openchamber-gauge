@@ -11,7 +11,8 @@
   Took instead of showing it twice.
 - The dial has one needle and a stop just past full scale. Phase colours ease
   through the handoff. Writing speeds hold for half a second, with a short
-  roll for the digits that changed.
+  roll for the digits that changed. The green finish light fades if another
+  prompt starts and stays off when a render takes over.
 - Stronger contrast on light backgrounds, quieter chart labels and fewer
   redraws when the same steps arrive again.
 - Charts support keyboard inspection. Session totals fit the narrow column
