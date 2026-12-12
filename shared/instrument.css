@@ -6,6 +6,8 @@
    Error and warning stay the host's --oc-error / --oc-warning. */
 :root, :host {
   --g-write: #0a84c6;
+  --g-step: #076694;
+  --g-step-sub: #6041a8;
   --g-read: #b86e00;
   --g-tool: #7a4fe0;
   --g-land: #1f9d5a;
@@ -41,6 +43,8 @@
 }
 :root[data-oc-theme="dark"], :host([data-oc-theme="dark"]) {
   --g-write: #62d0ff;
+  --g-step: var(--g-write);
+  --g-step-sub: #b8a3ff;
   --g-read: #ffb547;
   --g-tool: #b48cff;
   --g-land: #79e3a3;

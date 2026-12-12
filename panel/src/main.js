@@ -8,14 +8,12 @@ import { EASE_OUT, rise } from '../../shared/motion.js';
 import { mountFace } from '../../shared/face.js';
 import { streamNotice, FACE_COPY } from '../../shared/face-copy.js';
 import { doingWords } from '../../shared/live-line.js';
-import { drawPromptBands, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
+import { drawPromptBands, motionChanges, nextReadingDelay, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
 import instrument from '../../shared/instrument.css' with { type: 'text' };
 
 const host = connectHost();
 const root = document.querySelector('#root');
 if (!root) throw new Error('Missing #root');
-
-const POLL_MS = 250;
 
 let sessionId = null;
 let selectedModel = '';
@@ -131,7 +129,10 @@ function build() {
           <div class="plot-notes"><span class="tps-sub"></span><span class="speed-last last-line"><span class="last-rate"></span><span class="last-rest"></span></span></div>
           <button type="button" class="chip live-range" title="Change the output history window">1 min</button>
         </div>
-        <div class="chart-wrap"><svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg></div>
+        <div class="chart-wrap">
+          <svg class="chart" data-chart="live" role="img" aria-label="Output speed over time"></svg>
+          <input class="chart-cursor" type="range" min="0" aria-label="Inspect output speed over time" disabled>
+        </div>
         <div class="axis"><span class="axis-from">60 s ago</span><span class="axis-peak"></span><span class="axis-to">now</span></div>
         <div class="live-refs" role="group" aria-label="Output reference rates" hidden>
           <span class="ref" data-ref="session"></span>
@@ -144,7 +145,10 @@ function build() {
       <summary>Step history<span class="block-meta steps-count"></span></summary>
       <div class="block">
         <div class="plot-head"><span class="step-refs"><span class="steps-summary"></span></span><button type="button" class="chip step-range" title="Change how many steps are shown">All steps</button></div>
-        <div class="chart-wrap"><svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg></div>
+        <div class="chart-wrap">
+          <svg class="chart" data-chart="steps" role="img" aria-label="Output speed per step, linear and logarithmic scale"></svg>
+          <input class="chart-cursor" type="range" min="0" aria-label="Inspect step history" disabled>
+        </div>
         <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
         <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
       </div>
@@ -158,21 +162,25 @@ function build() {
         <div class="totals-grid" role="group" aria-label="Session totals"></div>
         <div class="block-head" title="Every step since the session started, subagents included"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
       </div>
-      <div class="block subagents" hidden>
-        <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
-        <div class="subs-list"></div>
-      </div>
-      <section class="block subs-detail" hidden>
-        <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
-        <div class="subs-detail-list"></div>
-      </section>
+      <div class="drawer" inert><div>
+        <div class="block subagents" hidden>
+          <div class="block-head" title="Each subagent still working, with its own rate; the headline adds them up"><span>Subagents</span><span class="block-meta subs-meta"></span></div>
+          <div class="subs-list"></div>
+        </div>
+      </div></div>
+      <div class="drawer" inert><div>
+        <section class="block subs-detail" hidden>
+          <div class="block-head" title="Every subagent session in this tree"><span>Subagent sessions</span><span class="block-meta subs-detail-meta"></span></div>
+          <div class="subs-detail-list"></div>
+        </section>
+      </div></div>
     </details>
 
     <details class="rail-section cost">
       <summary>Cost<span class="block-meta cost-summary"></span></summary>
       <div class="block">
         <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>Set budget</button></div>
-        <div class="budget-form" hidden></div>
+        <div class="drawer budget-drawer" inert><div><form class="budget-form" aria-label="Budget limits" hidden></form></div></div>
         <div class="grid cost-grid">
           <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
           <div class="cell"><span class="cell-label">Billed</span><span class="cell-value cost-billed">—</span></div>
@@ -216,6 +224,8 @@ function build() {
     lastRate: app.querySelector('.last-rate'),
     lastRest: app.querySelector('.last-rest'),
     live: app.querySelector('[data-chart="live"]'),
+    liveCursor: app.querySelector('.live .chart-cursor'),
+    stepCursor: app.querySelector('.steps .chart-cursor'),
     liveRange: app.querySelector('.live-range'),
     liveRefs: app.querySelector('.live-refs'),
     refLabels: Object.fromEntries([...app.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node])),
@@ -695,6 +705,23 @@ function paintBudget(data) {
   budgetQuiet = false;
 }
 
+// Let the grid follow the content, including validation errors. A second tap
+// reverses the same transition; a stale close must not hide a reopened form.
+function drawer(node, button, open, onClosed) {
+  const slot = node.closest('.drawer');
+  if (!open && node.contains(document.activeElement)) button?.focus();
+  button?.setAttribute('aria-expanded', String(open));
+  if (slot.inert === !open) return;
+  node.hidden = false;
+  slot.inert = !open;
+  if (open) return;
+  Promise.allSettled(slot.getAnimations().map(a => a.finished)).then(() => {
+    if (!slot.inert) return;
+    node.hidden = true;
+    onClosed?.();
+  });
+}
+
 /** The two limits as fields, built fresh each time the form opens. */
 function openBudgetForm() {
   const form = ui.budgetForm;
@@ -705,24 +732,33 @@ function openBudgetForm() {
   const fields = el('div', 'budget-fields');
   const actions = el('div', 'budget-actions');
   form.replaceChildren(fields, actions);
-  const sessionField = mountTextField(fields, {
-    label: 'Session, $',
-    value: draft.session,
-    placeholder: 'no limit',
-    onChange: (value) => {
-      draft.session = value;
-      sessionField.update({ error: undefined });
-    },
-  });
-  const turnField = mountTextField(fields, {
-    label: 'Turn, $',
-    value: draft.turn,
-    placeholder: 'no limit',
-    onChange: (value) => {
-      draft.turn = value;
-      turnField.update({ error: undefined });
-    },
-  });
+  function limitField(key, label) {
+    const field = mountTextField(fields, {
+      label, value: draft[key], placeholder: 'no limit',
+      onChange: value => {
+        draft[key] = value;
+        showError();
+      },
+    });
+    const wrap = fields.lastElementChild;
+    const input = wrap.querySelector('input');
+    const note = wrap.querySelector('.oc-sdk-field-note');
+    const caption = wrap.querySelector('.oc-sdk-field-label');
+    input.name = key;
+    input.inputMode = 'decimal';
+    caption.id = `budget-${key}-label`;
+    note.id = `budget-${key}-error`;
+    input.setAttribute('aria-labelledby', caption.id);
+    function showError(error) {
+      // The SDK repaints the value too, even on an error-only update.
+      field.update({ value: draft[key], error });
+      if (error) input.setAttribute('aria-describedby', note.id);
+      else input.removeAttribute('aria-describedby');
+    }
+    return showError;
+  }
+  const sessionError = limitField('session', 'Session, $');
+  const turnError = limitField('turn', 'Turn, $');
   const store = (next) => {
     const write = next.session === null && next.turn === null ? host.storage.delete(BUDGET_KEY) : host.storage.set(BUDGET_KEY, next);
     return write.then(() => {
@@ -734,33 +770,33 @@ function openBudgetForm() {
       else paintBudget(null);
     });
   };
-  const fail = (error) => sessionField.update({ error: `not saved: ${error?.message ?? error}` });
-  mountButton(actions, {
-    label: 'Save',
-    size: 'xs',
-    onClick: () => {
-      const session = parseLimit(draft.session);
-      const turn = parseLimit(draft.turn);
-      sessionField.update({ error: session.error });
-      turnField.update({ error: turn.error });
-      if (session.error || turn.error) return;
-      store({ session: session.value, turn: turn.value }).catch(fail);
-    },
-  });
+  const focusError = () => fields.querySelector('[aria-invalid="true"]')?.focus();
+  const fail = (error) => {
+    sessionError(`not saved: ${error?.message ?? error}`);
+    focusError();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const session = parseLimit(draft.session);
+    const turn = parseLimit(draft.turn);
+    sessionError(session.error);
+    turnError(turn.error);
+    if (session.error || turn.error) return focusError();
+    store({ session: session.value, turn: turn.value }).catch(fail);
+  };
+  mountButton(actions, { label: 'Save', size: 'xs', onClick: () => {} });
+  actions.querySelector('button').type = 'submit';
   mountButton(actions, {
     label: 'Clear',
     size: 'xs',
     variant: 'ghost',
     onClick: () => store({ session: null, turn: null }).catch(fail),
   });
-  form.hidden = false;
-  ui.budgetChip.setAttribute('aria-expanded', 'true');
+  drawer(form, ui.budgetChip, true);
 }
 
 function closeBudgetForm() {
-  ui.budgetForm.hidden = true;
-  ui.budgetForm.replaceChildren();
-  ui.budgetChip.setAttribute('aria-expanded', 'false');
+  drawer(ui.budgetForm, ui.budgetChip, false);
 }
 
 // The live chart's SVG is built once per size; after that only attributes
@@ -899,6 +935,17 @@ function statsMarkdown(data) {
   lines.push(`| At | ${localNow()} |`);
   if (typeof c.billed?.total === 'number') lines.push(`| Billed | $${c.billed.total.toFixed(4)} |`);
   return lines.join('\n');
+}
+
+// The browser handles arrows, Home, End and assistive adjustment. Only an
+// active cursor owns the readout; otherwise taps and hover keep their place.
+function cursorIndex(cursor, count) {
+  const max = Math.max(0, count - 1);
+  if (cursor.max !== String(max)) cursor.max = String(max);
+  if (cursor.disabled !== !count) cursor.disabled = !count;
+  if (count && document.activeElement === cursor) return cursor.valueAsNumber;
+  if (cursor.valueAsNumber !== max) cursor.valueAsNumber = max;
+  return null;
 }
 
 function drawLive(data) {
@@ -1066,9 +1113,10 @@ function drawLive(data) {
   // The sample nearest the pointer. Geometry follows the smoothed curve, but
   // the readout keeps the sample's raw rate, never a logarithmic coordinate.
   let hovered = null;
-  if (liveHoverX !== null && smooth.length > 1) {
-    let nearest = 0;
-    for (let index = 1; index < visible.length; index += 1) {
+  const selected = cursorIndex(ui.liveCursor, visible.length);
+  if (selected !== null || (liveHoverX !== null && smooth.length > 1)) {
+    let nearest = selected ?? 0;
+    for (let index = 1; selected === null && index < visible.length; index += 1) {
       if (Math.abs(xOf(visible[index]) - liveHoverX) < Math.abs(xOf(visible[nearest]) - liveHoverX)) nearest = index;
     }
     hovered = { x: xOf(visible[nearest]), y: plottedY(nearest), value: visible[nearest].v, at: visible[nearest].t };
@@ -1127,7 +1175,7 @@ function drawLive(data) {
   }
   showPart(nodes.halo, glowing);
 
-  const distance = (y) => liveHoverY === null || y === null ? Infinity : Math.abs(liveHoverY - y);
+  const distance = (y) => selected !== null || liveHoverY === null || y === null ? Infinity : Math.abs(liveHoverY - y);
   const mainDistance = distance(mainPeakY);
   const peakDistance = distance(peakLineY);
   if (Math.min(mainDistance, peakDistance) < 6) {
@@ -1144,6 +1192,9 @@ function drawLive(data) {
       : peakValue > 0
         ? `live peak ${compact(peakValue)} tok/s`
         : '');
+  }
+  if (selected !== null && ui.liveCursor.getAttribute('aria-valuetext') !== ui.peak.textContent) {
+    ui.liveCursor.setAttribute('aria-valuetext', ui.peak.textContent);
   }
 }
 
@@ -1189,7 +1240,7 @@ function lightNewStep(step) {
 }
 
 function stepMeter(step, x, width, baseline, height, barHeight) {
-  const fill = step.sub ? 'var(--oc-info)' : 'var(--g-write)';
+  const fill = step.sub ? 'var(--g-step-sub)' : 'var(--g-step)';
   const box = `x="${x.toFixed(2)}" width="${width.toFixed(2)}"`;
   if (width < 3) {
     return `<rect class="thin-bar" ${box} y="${(baseline - barHeight).toFixed(1)}" height="${barHeight.toFixed(1)}" fill="${fill}" />`;
@@ -1200,21 +1251,22 @@ function stepMeter(step, x, width, baseline, height, barHeight) {
   for (let i = 0; i < count; i += 1) {
     const bottom = baseline - i * (block + gap);
     const lit = Math.min(block, barHeight - (baseline - bottom));
-    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" fill-opacity="0.65" />`);
+    blocks.push(`<rect ${box} y="${(bottom - block).toFixed(2)}" height="${block.toFixed(2)}" rx="1.5" fill="var(--g-tick)" fill-opacity="0.35" />`);
     if (lit > 0) {
       const ink = i >= 9 ? 'var(--g-hot)' : fill;
-      blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.45 + .55 * i / count).toFixed(2)}" />`);
+      blocks.push(`<rect data-segment ${box} y="${(bottom - lit).toFixed(2)}" height="${lit.toFixed(2)}" rx="1.5" fill="${ink}" fill-opacity="${(.86 + .14 * i / count).toFixed(2)}" />`);
     }
   }
   return blocks.join('');
 }
 
-const stepOpacity = (index, count, hover) => (index === hover ? 1 : .68 + .32 * index / Math.max(1, count - 1)).toFixed(2);
+const stepOpacity = (index, count, hover) => (index === hover ? 1 : .90 + .10 * index / Math.max(1, count - 1)).toFixed(2);
 
 function drawSteps(data) {
   const all = Array.isArray(data.steps) ? data.steps : [];
   const known = data.stepsKnown ?? all.length;
-  ui.stepsCount.textContent = `${known} step${known === 1 ? '' : 's'}`;
+  const count = stepFilter ? all.filter(step => step.sub === stepFilter).length : known;
+  ui.stepsCount.textContent = `${count} step${count === 1 ? '' : 's'}${stepFilter ? ' · subagent' : ''}`;
   if (!ui.history.open) return;
   const svg = ui.stepsChart;
   const width = Math.max(140, svg.clientWidth || 300);
@@ -1262,7 +1314,8 @@ function drawSteps(data) {
           : 'every step the meter keeps';
   // A list that shrank under the pointer has no bar at that index any more.
   if (stepHover !== null && stepHover >= steps.length) stepHover = null;
-  const hover = stepHover;
+  const selected = cursorIndex(ui.stepCursor, steps.length);
+  const hover = selected ?? stepHover;
   const sameWindow = limit === lastDrawnLimit && drawKey === lastDrawnKey &&
     width === lastDrawnW && height === lastDrawnH;
   if (steps.length === 0) {
@@ -1327,7 +1380,10 @@ function drawSteps(data) {
     ui.stepsNow.hidden = false;
   } else {
     ui.stepsHover.hidden = false;
-    ui.stepsHover.textContent = stepReadout(steps[hover]);
+    putText(ui.stepsHover, stepReadout(steps[hover]));
+    if (selected !== null && ui.stepCursor.getAttribute('aria-valuetext') !== ui.stepsHover.textContent) {
+      ui.stepCursor.setAttribute('aria-valuetext', ui.stepsHover.textContent);
+    }
     ui.stepsStart.hidden = true;
     ui.stepsNow.hidden = true;
   }
@@ -1430,49 +1486,7 @@ function subRateText(item) {
  */
 // One row per running subagent, keyed by id, so a new one can slide in and a
 // finished one can fade out instead of the list being rebuilt under the reader.
-let subRows = new Map();
-
-/**
- * Every subagent session in the tree, not only the running ones: name, what it
- * consumed, what it cost, its average and best rate, and when it last moved.
- * Opens from the `N subagents` chip and closes itself a minute later.
- */
-/**
- * The roster grows and shrinks instead of appearing: its own height is the only
- * honest size, so it is measured, transitioned, then released.
- */
-function openSubsDetail() {
-  const node = ui.subsDetail;
-  node.hidden = false;
-  node.style.maxHeight = '0px';
-  node.style.opacity = '0';
-  // Two frames: one for the browser to see the zero, one to start the move.
-  requestAnimationFrame(() => {
-    node.style.maxHeight = `${node.scrollHeight}px`;
-    node.style.opacity = '1';
-  });
-  setTimeout(() => {
-    if (!subsDetailOpen) return;
-    node.style.maxHeight = 'none';
-  }, 240);
-}
-
-function closeSubsDetail() {
-  const node = ui.subsDetail;
-  if (node.hidden) return;
-  node.style.maxHeight = `${node.scrollHeight}px`;
-  node.style.opacity = '1';
-  requestAnimationFrame(() => {
-    node.style.maxHeight = '0px';
-    node.style.opacity = '0';
-  });
-  setTimeout(() => {
-    if (subsDetailOpen) return;
-    node.hidden = true;
-    node.style.maxHeight = '';
-    node.style.opacity = '';
-  }, 220);
-}
+const subRows = new Map();
 
 /** Every model the tree ran, with what it contributed and what was billed. */
 function paintModels(cost) {
@@ -1532,6 +1546,7 @@ function paintSubsDetail(members, total = 0) {
     const toggle = () => {
       stepFilter = stepFilter === item.id ? null : item.id;
       if (stepFilter) ui.history.open = true;
+      ui.subsToggle.dataset.filtered = String(Boolean(stepFilter));
       subsDetailKey = '';
       if (current) {
         paintSubsDetail(current.subagents?.members ?? []);
@@ -1566,65 +1581,55 @@ function paintSubsDetail(members, total = 0) {
 
 function paintSubagents(active, running, total) {
   ui.legend.hidden = total === 0;
+  // Fold the entire group once, rather than shrinking each row and then
+  // dropping the heading. Keep the same rows if work resumes mid-close.
   if (active.length === 0) {
-    // Every row leaves at once. The block stays up until the last one has
-    // finished fading: hiding it first would cut the animation off.
-    const leaving = subRows.size;
-    for (const [id, row] of subRows) {
-      retireSubRow(id, row.node);
-      subRows.delete(id);
-    }
-    if (ui.subsMore?.parentNode) ui.subsMore.remove();
-    if (!leaving) ui.subsBlock.hidden = true;
-    else setTimeout(() => {
-      if (subRows.size === 0) ui.subsBlock.hidden = true;
-    }, 160);
+    drawer(ui.subsBlock, null, false, () => {
+      ui.subsList.replaceChildren();
+      subRows.clear();
+    });
     return;
   }
-  ui.subsBlock.hidden = false;
+  const opening = ui.subsBlock.hidden;
+  drawer(ui.subsBlock, null, true);
   ui.subsMeta.textContent = running < total ? `${running} running · ${total} total` : `${running} running`;
   const shown = active.slice(0, 6);
   const keep = new Set(shown.map((item) => item.id));
 
-  // A row that is gone fades out where it was; the block keeps its height until
-  // the animation ends, so the list does not jump under the pointer.
   for (const [id, row] of subRows) {
     if (keep.has(id)) continue;
-    retireSubRow(id, row.node);
-    subRows.delete(id);
+    drawer(row.node, null, false, () => {
+      row.slot.remove();
+      if (subRows.get(id) === row) subRows.delete(id);
+    });
   }
 
+  let previous = null;
   for (const item of shown) {
-    // A subagent that comes back while its row is still fading takes the row
-    // over instead of leaving a ghost behind.
-    const ghost = ui.subsList.querySelector(`[data-sub="${item.id}"]`);
     let row = subRows.get(item.id);
-    if (row && row.node !== ghost) {
-      row = undefined;
-      subRows.delete(item.id);
-    }
-    if (ghost && !row) ghost.remove();
     if (!row) {
+      const slot = el('div', 'drawer');
+      const clip = el('div');
       const node = el('div', 'sub-row');
       node.dataset.sub = item.id;
       const dot = el('i', 'dot');
       const title = el('span', 'sub-title');
       const rate = el('span', 'sub-rate');
       node.append(dot, title, rate);
-      row = { dot, node, rate, title };
+      clip.append(node);
+      slot.append(clip);
+      row = { dot, node, rate, title, slot };
       subRows.set(item.id, row);
-      // The enter animation lives in CSS, so a reduced-motion reader gets none.
-      node.classList.add('sub-in');
-      node.addEventListener('animationend', () => node.classList.remove('sub-in'), { once: true });
-      // No animation means no animationend: drop the class on the clock too.
-      setTimeout(() => node.classList.remove('sub-in'), 220);
-    }
+      if (opening) slot.classList.add('initial');
+    } else drawer(row.node, null, true);
     row.dot.dataset.state = dotState(item.status);
     row.title.textContent = item.title || 'subagent';
     row.title.title = item.title || item.id || '';
     row.rate.textContent = subRateText(item);
-    // appendChild moves an existing node, which is the whole reorder.
-    ui.subsList.append(row.node);
+    let next = previous ? previous.nextElementSibling : ui.subsList.firstElementChild;
+    while (next?.inert) next = next.nextElementSibling;
+    if (next !== row.slot) ui.subsList.insertBefore(row.slot, next);
+    previous = row.slot;
   }
 
   const more = running > shown.length ? `+${running - shown.length} more` : '';
@@ -1635,17 +1640,6 @@ function paintSubagents(active, running, total) {
   } else if (ui.subsMore?.parentNode) {
     ui.subsMore.remove();
   }
-}
-
-/** Fade a row out, then drop it. Removing it at once would make the list snap. */
-function retireSubRow(id, node) {
-  if (node.dataset.leaving === id) return;
-  node.dataset.leaving = id;
-  node.classList.add('sub-out');
-  const drop = () => node.remove();
-  node.addEventListener('animationend', drop, { once: true });
-  // A reader who asked for no motion gets no animationend: drop it on a timer.
-  setTimeout(drop, 200);
 }
 
 function clearNotice() {
@@ -1669,7 +1663,7 @@ function refreshChartWindows(now) {
     && !ui.subsDetail.matches(':hover') && !ui.subsDetail.contains(document.activeElement)) {
     subsDetailOpen = false;
     subsDetailKey = '';
-    closeSubsDetail();
+    drawer(ui.subsDetail, ui.subsToggle, false);
   }
 }
 
@@ -1749,9 +1743,10 @@ function render(data) {
   const historyPartial = Boolean(data.historyPartial);
   const readingNow = data.gauge?.reading ?? null;
   const doing = data.doing ?? null;
+  const activity = data.status === 'streaming' && !(data.live?.tps > 0) ? FACE_COPY.en.thinking : STATUS[data.status];
   ui.statusLabel.textContent = unavailable
     || (doing ? doingWords(doing, FACE_COPY.en) : null)
-    || (readingNow ? 'reading' : data.gauge?.prompt && quiet ? 'reading' : STATUS[data.status] ?? STATUS.idle);
+    || (readingNow || (data.gauge?.prompt && quiet) ? 'reading' : activity ?? STATUS.idle);
   // How long the running turn has been going: the same clock the chart uses, so
   // the label and the curve never disagree about "now". A tool or a compaction
   // carries its own span in its words.
@@ -1759,6 +1754,7 @@ function render(data) {
     const elapsed = duration(projectedNow(data) - data.turn.startedAt);
     if (elapsed) ui.statusLabel.textContent += ` · ${elapsed}`;
   }
+  ui.statusLabel.classList.toggle('long-status', ui.statusLabel.textContent.length > 23);
   streamingNow = !unavailable && data.status === 'streaming' && !quiet;
   ui.tpsSub.textContent =
     data.status === 'streaming'
@@ -1793,10 +1789,14 @@ function render(data) {
   schedulePlots();
   // The first measured frame has laid out the default sections. Animate only
   // subsequent disclosure changes, never the reset when switching chats.
-  ui.app.removeAttribute('data-still');
   paintSubagents(activeSubs, runningSubs, subagents.count ?? 0);
+  ui.app.removeAttribute('data-still');
   const roster = Math.max(members.length, subagents.count ?? 0);
   ui.subsToggle.hidden = roster === 0;
+  if (!members.length && subsDetailOpen) {
+    subsDetailOpen = false;
+    drawer(ui.subsDetail, ui.subsToggle, false);
+  }
   ui.subsToggle.textContent = `${roster} subagent${roster === 1 ? '' : 's'}`;
   ui.subsToggle.dataset.filtered = stepFilter ? 'true' : 'false';
   ui.subsToggle.title = stepFilter
@@ -1830,7 +1830,10 @@ function render(data) {
   }
 
   paintCells(rowNodes, data, Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
-  if (!entered && !document.hidden) { entered = true; enterRail(); }
+  if (!entered && !document.hidden) {
+    entered = true;
+    if (!replayEnd(data.recording, data.generatedAt)) enterRail();
+  }
   if (landed && stableReadings && !reducedMotion.matches && !document.hidden) {
     cancelLandingMotion();
     if (ui.history.open) {
@@ -1937,11 +1940,7 @@ function startPolling() {
     if (generation !== pollGeneration || document.hidden) return;
     await poll();
     if (generation !== pollGeneration || !sessionId) return;
-    // A quarter second while a turn runs, a second when nothing does: the panel
-    // sits open all day, and an idle one has nothing new to read.
-    const busy = current && (current.status === 'streaming' || current.status === 'tool');
-    const base = busy ? POLL_MS : 1_000;
-    const delay = failures > 0 ? Math.min(5_000, POLL_MS * 2 ** Math.min(4, failures)) : base;
+    const delay = failures > 0 ? Math.min(5_000, 250 * 2 ** Math.min(4, failures)) : nextReadingDelay(current);
     timer = setTimeout(() => void loop(), delay);
   };
   void loop();
@@ -1999,6 +1998,15 @@ host.onReady((ctx) => {
     document.head.append(el('style', '', instrument));
     ui = build();
     rowNodes = mountCells(ui.grid);
+    for (const [cursor, draw] of [[ui.liveCursor, drawLive], [ui.stepCursor, drawSteps]]) {
+      const inspect = () => { if (current) draw(current); };
+      cursor.addEventListener('focus', inspect);
+      cursor.addEventListener('input', inspect);
+      cursor.addEventListener('blur', () => {
+        cursor.removeAttribute('aria-valuetext');
+        inspect();
+      });
+    }
     ui.output.addEventListener('toggle', () => {
       if (current) drawLive(current);
       schedulePlots();
@@ -2101,8 +2109,7 @@ host.onReady((ctx) => {
       subsDetailKey = '';
       subsDetailUntil = performance.now() + zoomResetMs();
       if (current) paintSubsDetail(current.subagents?.members ?? []);
-      if (subsDetailOpen) openSubsDetail();
-      else closeSubsDetail();
+      drawer(ui.subsDetail, ui.subsToggle, subsDetailOpen);
     });
     ui.footCopy.addEventListener('click', async () => {
       if (!current) return;
@@ -2137,7 +2144,7 @@ host.onReady((ctx) => {
         console.warn('gauge: could not read the budget', error);
       });
     ui.budgetChip.addEventListener('click', () => {
-      if (ui.budgetForm.hidden) openBudgetForm();
+      if (ui.budgetChip.getAttribute('aria-expanded') !== 'true') openBudgetForm();
       else closeBudgetForm();
     });
     ui.footCeiling.addEventListener('click', () => {
@@ -2214,6 +2221,7 @@ host.onSession((session) => {
   // reader's disclosures alone.
   ui.face.reset();
   cancelLandingMotion();
+  for (const animation of ui.app.getAnimations({ subtree: true })) animation.cancel();
   stableReadings = null;
   ui.app.setAttribute('data-still', '');
   for (const section of ui.app.querySelectorAll('.rail-section')) {
@@ -2239,11 +2247,15 @@ host.onSession((session) => {
   subsDetailOpen = false;
   subsDetailKey = '';
   ui.subsDetail.hidden = true;
-  ui.subsDetail.style.maxHeight = '';
-  ui.subsDetail.style.opacity = '';
+  ui.subsDetail.closest('.drawer').inert = true;
+  ui.subsToggle.setAttribute('aria-expanded', 'false');
   ui.subsDetailList.replaceChildren();
   ui.subsDetailMeta.textContent = '';
   ui.subsToggle.hidden = true;
+  subRows.clear();
+  ui.subsList.replaceChildren();
+  ui.subsBlock.hidden = true;
+  ui.subsBlock.closest('.drawer').inert = true;
   // The drawn chart belongs to the session that left: force the empty one, and
   // never let the idle skip compare against the previous session's drawing.
   lastDrawnKey = '';
@@ -2296,7 +2308,10 @@ document.addEventListener('visibilitychange', () => {
   } else void poll();
 });
 
-reducedMotion.addEventListener('change', () => {
-  if (reducedMotion.matches) cancelLandingMotion();
+motionChanges.addEventListener('change', event => {
+  if (event.matches && ui) {
+    cancelLandingMotion();
+    for (const animation of ui.app.getAnimations({ subtree: true })) animation.cancel();
+  }
   if (current) render(current);
 });

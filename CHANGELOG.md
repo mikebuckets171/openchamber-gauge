@@ -14,6 +14,13 @@
   roll for the digits that changed.
 - Stronger contrast on light backgrounds, quieter chart labels and fewer
   redraws when the same steps arrive again.
+- Charts support keyboard inspection. Session totals fit the narrow column
+  on tablets. Long tool names keep the section arrow in view.
+- Closing sections and opening the budget form move smoothly in WebKit.
+  Switching on Reduce Motion stops an entrance already in progress.
+- Budget fields keep what you type and focus the first invalid amount.
+- Saved replies open at rest. Long durations keep whole minutes, and the
+  expanded subagent list shows complete names and costs.
 - New README animation and four uncropped examples.
 
 ## 3.2.0

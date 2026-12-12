@@ -1,6 +1,7 @@
 import { connectHost, HostRequestError } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { mountFace } from '../../shared/face.js';
+import { nextReadingDelay } from '../../shared/readings.js';
 
 const host = connectHost();
 const root = document.querySelector('#root');
@@ -25,6 +26,7 @@ new ResizeObserver(() => {
 
 async function poll(version) {
   if (version !== generation || !session || document.hidden) return;
+  let delay;
   try {
     const result = await host.serviceRequest({ method: 'GET', path: '/state',
       query: { session, model, surface: 'status', window: String(face.seconds) } });
@@ -33,13 +35,15 @@ async function poll(version) {
     if (!state.ok) throw new Error(state.error || 'Gauge cannot read this session.');
     face.render(state);
     failures = 0;
+    delay = nextReadingDelay(state);
   } catch (error) {
     if (version !== generation) return;
     failures++;
+    delay = Math.min(5000, 500 * 2 ** failures);
     const permission = error instanceof HostRequestError && ['NO_SERVICE', 'NOT_GRANTED', 'DISABLED'].includes(error.code);
     face.render(null, permission ? 'Allow the local service in Settings → Extensions.' : error.message || 'Gauge could not read this session.');
   }
-  if (version === generation) timer = setTimeout(() => void poll(version), failures ? Math.min(5000, 500 * 2 ** failures) : 500);
+  if (version === generation) timer = setTimeout(() => void poll(version), delay);
 }
 
 function refresh() {

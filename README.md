@@ -50,8 +50,9 @@ row when it turns amber or red). The receipt moves into **Took** while the
 details are open.
 
 **The rail** has the large dial, **Output history**, **Step history** and
-**Session details**. Zoom a chart with its range buttons or by scrolling, tap a
-step for its reading, and pick a subagent to filter its steps. **Cost** separates
+**Session details**. Zoom with the range buttons or by scrolling. Tap a chart
+or tab to it and use the arrow keys to inspect readings. Pick a subagent to
+filter its steps. **Cost** separates
 what you were billed from list price.
 
 **On the phone**, Gauge is a tab in the workspace drawer and a full-screen page

@@ -12,9 +12,9 @@ import { doingWords, promptProgress } from './live-line.js';
 import { el } from './dom.js';
 import { EASE_IN, EASE_ROLL, ROLL_MS, rise, rollText } from './motion.js';
 import { sameModelId } from './models.ts';
-import { reducedMotion, replayEnd, turnInProgress } from './readings.js';
+import { motionChanges, reducedMotion, replayEnd, turnInProgress } from './readings.js';
 import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
-import { compact, moneyValue, percent } from './summary.js';
+import { compact, duration, moneyValue, percent } from './summary.js';
 
 const dash = '—';
 const rate = value => Number.isFinite(value) ? (value === 0 ? '0' : value.toFixed(value >= 100 ? 0 : 1)) : dash;
@@ -25,7 +25,7 @@ const time = ms => {
   const secs = Math.round(ms / 1000);
   if (secs < 60) return `${ms < 10000 ? (ms / 1000).toFixed(1) : secs}s`;
   if (secs < 3600) return `${Math.floor(secs / 60)}m${secs % 60 ? ` ${secs % 60}s` : ''}`;
-  return `${Math.floor(secs / 3600)}h ${secs % 3600 / 60}m`;
+  return duration(secs * 1000);
 };
 const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
 
@@ -48,19 +48,21 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       </span>
       <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>
     </button>
-    <button type="button" class="sparkrow" hidden disabled>
-      <canvas class="trace" aria-hidden="true"></canvas>
-      <span class="win" aria-hidden="true"></span>
-    </button>
+    <div class="slot clock-slot" inert><div>
+      <button type="button" class="sparkrow" disabled>
+        <canvas class="trace" aria-hidden="true"></canvas>
+        <span class="win" aria-hidden="true"></span>
+      </button>
+    </div></div>
     <div class="receipt" hidden><div class="receipt-in"></div></div>
-    <div class="fold"><div class="fold-in"><div class="rows" id="facts" role="group"></div></div></div>`;
+    <div class="fold"><div class="rows" id="facts" role="group"></div></div>`;
   // The tokens live in their own file; the text loader cannot resolve a CSS
   // @import, so face.js injects the two files as the one stylesheet.
   shadow.append(el('style', '', `${instrument}\n${css}`), root);
   const find = selector => root.querySelector(selector);
   const hero = find('.hero'), digits = find('.value'), unit = find('.unit');
   const state = find('.state');
-  const spark = find('.sparkrow'), receipt = find('.receipt'), foldBox = find('.fold');
+  const spark = find('.sparkrow'), clockSlot = find('.clock-slot'), receipt = find('.receipt'), foldBox = find('.fold');
   const dial = mountDial(find('.dial'), root, find('.dial-limit'));
   const clock = mountClock(spark, onWindow, root);
   const rows = find('.rows');
@@ -97,42 +99,20 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const mac = current?.gauge?.mac;
     const alarm = mac?.pressure === 'warning' || mac?.pressure === 'critical';
     let order = 0;
-    let open = unfolded;
     hero.setAttribute('aria-expanded', String(unfolded));
     for (const [key, fact] of facts) {
       let visible = unfolded;
       if (key === 'memory') {
         visible = current?.gauge?.macSupported !== false && (unfolded || alarm);
-        // A memory alarm shows its row even while the rest stay folded.
-        if (visible && !unfolded) open = true;
       }
       if (key === 'tree') visible = unfolded && current?.subagents?.running > 0;
       if (!visible && openKey === key) openKey = null;
       const opened = visible && openKey === key;
-      showRow(fact, visible);
-      fact.row.inert = !visible;
+      fact.slot.inert = !visible;
       if (visible) fact.row.style.setProperty('--i', String(order++));
       fact.row.classList.toggle('open', opened);
       fact.button.setAttribute('aria-expanded', String(opened));
       fact.detail.inert = !opened;
-    }
-    root.dataset.fold = open ? 'open' : 'closed';
-  }
-  function showRow(fact, visible) {
-    if (visible) {
-      fact.leaving?.cancel();
-      fact.leaving = null;
-      fact.row.hidden = false;
-    } else if (!fact.row.hidden && !fact.leaving) {
-      if (!canMove()) { fact.row.hidden = true; return; }
-      fact.leaving = fact.row.animate(
-        [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-5px)' }],
-        { duration: 260, easing: EASE_IN, fill: 'forwards' });
-      fact.leaving.onfinish = () => {
-        fact.row.hidden = true;
-        fact.leaving?.cancel();
-        fact.leaving = null;
-      };
     }
   }
   hero.addEventListener('click', () => {
@@ -143,15 +123,18 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     if (current) paintFacts(current, Boolean(replayEnd(current.recording, current.generatedAt)));
   });
   function fact(key) {
+    const slot = el('div', 'slot');
+    slot.inert = true;
     const row = el('div', 'row');
     row.dataset.fact = key;
     row.innerHTML = `<button type="button" class="line" aria-expanded="false" aria-controls="detail-${key}">
       <span class="k"></span><span class="v"></span></button><div class="det"><div class="in" id="detail-${key}"></div></div>`;
     const button = row.querySelector('button');
-    const view = { row, button, label: row.querySelector('.k'), value: row.querySelector('.v'), detail: row.querySelector('.in') };
+    const view = { slot, row, button, label: row.querySelector('.k'), value: row.querySelector('.v'), detail: row.querySelector('.in') };
     button.addEventListener('click', () => { openKey = openKey === key ? null : key; fold(); });
     facts.set(key, view);
-    rows.append(row);
+    slot.append(row);
+    rows.append(slot);
     return view;
   }
   function item(parent) {
@@ -306,10 +289,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
         receiptIn.innerHTML = body;
       }
       const returning = Boolean(receiptExit);
+      if (!receipt.hidden && !returning) return;
       clearTimeout(receiptTimer);
       receiptTimer = 0;
       receiptExit = null;
-      if (!receipt.hidden && !returning) return;
       receipt.hidden = false;
       // The row has to be laid out shut before it can open.
       receipt.removeAttribute('data-open');
@@ -367,7 +350,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       digitPending = null;
     }
     clock.paint(now);
-    if (canMove() && (moved || digitPending !== null || (!spark.hidden && !spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
+    if (canMove() && (moved || digitPending !== null || (!spark.disabled && clockRunning()))) frame = requestAnimationFrame(tick);
   }
   let scrollUntil = 0;
   const clockRunning = () => performance.now() < scrollUntil;
@@ -466,8 +449,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
         job.queued > 0 && `${job.queued} ${copy.queued}`].filter(Boolean).join(' · ');
     } else if (idle && showingAverage) {
       words = last && !Number.isFinite(prior) ? copy.tooShort : copy.lastReply;
-    } else if (status === 'streaming' && Number.isFinite(data?.live?.tps) && data.live.tps > 0) {
-      words = copy.write;
+    } else if (status === 'streaming') {
+      words = data.live?.tps > 0 ? copy.write : copy.thinking;
     } else if (idle) {
       if (last && !Number.isFinite(prior)) words = copy.tooShort;
       else words = local?.lastTurn || data.totals?.steps ? copy.lastReply : copy.noReplyYet;
@@ -527,7 +510,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // Opening Output history in the rail enlarges the clock there; the strip
     // never draws a second output graph above the one being inspected.
     const showTrace = Boolean(history) && !expandedClock?.open;
-    spark.hidden = !showTrace;
+    clockSlot.inert = !showTrace;
     spark.disabled = !showTrace;
     clock.update(data, copy, dialPhase);
     const landed = paintFacts(data, replaying);
@@ -546,7 +529,10 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       if (canMove()) rise(unit, { distance: 4, duration: 360 });
     }
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
-    if (data && !ignited && !document.hidden) { ignited = true; enter(); }
+    if (data && !ignited && !document.hidden) {
+      ignited = true;
+      if (!replaying) enter();
+    }
     // Keep the loop alive for the trace's own cadence only while it slides; a
     // frozen frame is drawn once by update() and needs no frames after it.
     scrollUntil = data?.series?.v?.length && clock.animating()
@@ -565,7 +551,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   // chase, a flash, the ceiling, or the streaming clock's cadence.
   function kick() {
     if (frame !== null || !canMove()) return;
-    if (!dial.busy() && digitPending === null && (spark.hidden || spark.disabled || !clockRunning())) return;
+    if (!dial.busy() && digitPending === null && (spark.disabled || !clockRunning())) return;
     stamp = performance.now();
     frame = requestAnimationFrame(tick);
   }
@@ -584,7 +570,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     clearHandoff();
     digitPending = null;
     clearReceipt();
-    for (const fact of facts.values()) { fact.leaving?.cancel(); fact.leaving = null; }
+    for (const animation of root.getAnimations({ subtree: true })) animation.cancel();
     dial.reset();
     clock.reset();
     render(null);
@@ -599,11 +585,22 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     syncTheme(true);
     render(current, message);
   }
-  reducedMotion.addEventListener('change', () => {
-    if (reducedMotion.matches) {
+  motionChanges.addEventListener('change', event => {
+    if (event.matches) {
       clearHandoff();
-      for (const motion of [labelMotion, receiptMotion]) motion?.cancel();
-      labelMotion = null;
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+      for (const animation of root.getAnimations({ subtree: true })) animation.cancel();
+      for (const cell of digits.querySelectorAll('.roll')) {
+        cell.classList.remove('roll');
+        delete cell.dataset.was;
+      }
+      labelMotion = receiptMotion = null;
+      if (receiptExit) clearReceipt();
+      else if (!receipt.hidden) {
+        clearTimeout(receiptTimer);
+        receipt.setAttribute('data-open', '');
+      }
       state.hidden = activityNode !== state;
       dial.still();
     }

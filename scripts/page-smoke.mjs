@@ -321,9 +321,8 @@ try {
     await status.locator('.hero').click();
     await statusFrame.waitForFunction(() => document.querySelector('#root').shadowRoot
       .querySelector('.hero').getAttribute('aria-expanded') === 'false');
-    // The folded facts collapse their rows — and they keep their layout for a
-    // 260 ms exit animation before the collapse, so require a long stable
-    // stretch: the glide measured below is the receipt's alone.
+    // Wait for all the rows to finish closing so the glide measured below is
+    // the receipt's alone.
     await statusFrame.evaluate(async () => {
       const grid = document.querySelector('#root').shadowRoot.querySelector('.totals-grid');
       let prev = grid.getBoundingClientRect().top, stable = 0;
@@ -423,7 +422,7 @@ try {
     // series itself: the previous trace can already have ink there. Drain
     // both guests' outstanding polls before removing each interception.
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       // The feed's series is columnar: offsets `d` from `t0`, values `v`.
       const series = state.series, keep = 60;
       if (series.d) series.d = series.d.slice(-keep);
@@ -475,6 +474,39 @@ try {
     assert.ok((await rail.locator('.cost-total').innerText()).startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-billed').innerText()).startsWith('$'));
     assert.match(await rail.locator('.price-note').innerText(), /no published price/i);
+    // A field update used to restore the original value on every keystroke.
+    // Exercise the SDK storage round trip, not just a programmatic fill.
+    const limits = rail.locator('.budget-chip');
+    await limits.click();
+    const amount = rail.getByRole('textbox', { name: 'Session, $' });
+    await amount.pressSequentially('-5');
+    await rail.getByRole('button', { name: 'Save', exact: true }).click();
+    assert.equal(await amount.inputValue(), '-5');
+    assert.equal(await amount.evaluate(input => input.matches(':focus') &&
+      document.getElementById(input.getAttribute('aria-describedby'))?.textContent.includes('above 0')), true);
+    await amount.fill('');
+    await amount.pressSequentially('1.25');
+    await amount.press('Enter');
+    await rail.locator('.budget-chip[aria-expanded="false"]').waitFor();
+    await limits.click();
+    assert.equal(await amount.inputValue(), '1.25');
+    await rail.getByRole('button', { name: 'Clear', exact: true }).click();
+    await limits.filter({ hasText: 'Set budget' }).waitFor();
+    for (const [section, readout] of [['.live', '.axis-peak'], ['.steps', '.steps-hover']]) {
+      const cursor = rail.locator(section).getByRole('slider');
+      await cursor.press('Home');
+      const first = await cursor.getAttribute('aria-valuetext');
+      await cursor.press('End');
+      const last = await cursor.getAttribute('aria-valuetext');
+      assert.match(last, /tok\/s/);
+      assert.notEqual(first, last);
+      assert.equal(last, await rail.locator(readout).textContent());
+      const right = await cursor.evaluate(el => [el.valueAsNumber, el.max]);
+      await cursor.press('ArrowLeft');
+      const left = await cursor.evaluate(el => [el.valueAsNumber, el.max]);
+      assert.equal(left[0], right[0] - 1, `${section} cursor: ${right} → ${left}`);
+      await cursor.blur();
+    }
     await rail.locator('.steps > summary').click();
     await rail.getByRole('button', { name: '1 subagent', exact: true }).click();
     await rail.getByText('Check the totals', { exact: true }).click();
@@ -508,7 +540,7 @@ try {
     assert.equal(await sparkShot(), beforeSpark);
     // A short recording with nothing written still rests on a line across the whole clock.
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       const series = state.series, keep = 8;
       if (series.d) series.d = series.d.slice(-keep);
       else series.t0 += (series.v.length - keep) * series.step;
@@ -526,7 +558,7 @@ try {
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
     await page.route('**/sample?**', async route => {
-      const reply = await route.fetch(), state = await reply.json();
+      const reply = await route.fetch({ maxRetries: 1 }), state = await reply.json();
       state.gauge.engineTps = null;
       state.live.lastStep.tps = null;
       if (!connected) {
@@ -564,6 +596,53 @@ try {
     assert.equal(await rail.locator('html').getAttribute('data-oc-theme'), 'light');
     assert.equal(await rail.locator('.meter-layout').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), phone ? 1 : 2);
     assert.equal(await rail.locator('.meter[data-surface="page"]').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    if (!phone) {
+      await page.setViewportSize({width: 768, height: 850});
+      await rail.locator('.session-details .cell-share').first().waitFor();
+      assert.ok(await rail.locator('.session-details .cell').evaluateAll(cells =>
+        cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1)), 'the shares must fit the narrow ledger column');
+      // Interrupt the entrance, including delayed Web Animations inside the guest.
+      // The browser can expose .matches one frame before delivering change.
+      const fullPanel = await (await page.locator('#panel').elementHandle()).contentFrame();
+      await fullPanel.evaluate(() => {
+        matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', () => {
+          window.motionChanged = true;
+        }, { once: true });
+      });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await fullPanel.waitForFunction(() => window.motionChanged);
+      await rail.locator('.meter[data-surface="page"]').evaluate(async el => {
+        await new Promise(requestAnimationFrame);
+        const shadow = el.querySelector('.gauge-face').shadowRoot;
+        const active = [...document.getAnimations(), ...shadow.getAnimations()].filter(a => a.playState === 'running');
+        if (active.length || shadow.querySelector('.roll,.previous')) throw Error('Motion continued after Reduce Motion');
+      });
+      // Cold mount: a saved reply must not play the startup sweep or count in
+      // the bars, even when both guests are opening for the first time.
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.route('**/sample?**', route => {
+        const sample = new URL(route.request().url());
+        sample.searchParams.set('phase', 'replay');
+        return route.continue({ url: sample.href });
+      });
+      await page.goto(url);
+      await rail.locator('.axis-to').getByText('ended').waitFor();
+      await status.locator('.win').filter({ hasText: 'ended' }).waitFor();
+      for (const view of [rail, status]) {
+        await view.locator('canvas.dial').evaluate(async dial => {
+          const shadow = dial.getRootNode();
+          for (let i = 0; i < 6; i++) {
+            await new Promise(requestAnimationFrame);
+            const { pos, vel } = dial.__gaugeDial();
+            const active = [...document.getAnimations(), ...shadow.getAnimations()];
+            if (pos || vel || active.some(a => a.playState === 'running')) {
+              throw Error('Saved reply replayed the entrance');
+            }
+          }
+        });
+      }
+      await page.unrouteAll({ behavior: 'wait' });
+    }
     await page.close();
     console.log(`PASS ${phone ? '320px touch / Reduce Motion' : '900px desktop / motion'}: counters, charts, Gauge motion, subagent filter, replay, session switch and full-screen page`);
   }
