@@ -1,6 +1,6 @@
 # Gauge
 
-Release: **3.2.0 — Instrument**, built on Token Meter v2.1.1, with
+Candidate: **3.2.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
 Work Status and the rail share one feed. Prompt reading has its own progress
@@ -9,9 +9,9 @@ Engine speed, the reply receipt, Mac pressure and ComfyUI use Gauge's readings.
 Billed and list prices are separate; the offline book covers 967 models.
 
 The dial rests with its needle at zero and the arc dark; the last reply's speed
-stays as a marker tick on the rim. The needle is a real spring (about 13%
-overshoot, settled in about half a second, fixed 1/240 s substeps), so a landing
-dips past zero and the power-on sweep overshoots the top before it settles.
+stays as a marker tick on the rim. The free spring overshoots by 12% and
+settles in 0.60 s. The power-on sweep stops at 3° past full. A prompt with
+no reported percentage gets a moving amber band and an elapsed clock.
 
 The live speed is the engine's own counter while a local reply streams. oMLX
 is read from its own rows — the active-models card on `/admin/api/stats`
@@ -27,22 +27,14 @@ launcher's lock when oMLX's engine answers 401.
 
 The dial updates the two existing views. The phone rail and full-screen page
 reuse the same bundle. The browser fixtures cover the display and gestures
-at 320–1120 px; the manifest and generated bundles are checked before release.
+at 320–1120 px. In dark and light at 390 and 1120 px, the longest guest
+frame was 16.8 ms. The digits were still for 63–67% of writing frames.
+Both dial and trace stopped repainting after landing.
 
 ## Next
 
-- The 3.2.1 strict-motion pass: S1–S7 and review corrections C1–C5 are implemented and
-  committed on `design/gauge-3-2-1`; the full suite is green (59/59) and every correction
-  has measured proof (OKLCH chroma midpoint 100% of the weakest endpoint, light ticks
-  3.21:1 sampled, one live speed asserted in the smoke test, band dissolve 231 ms,
-  in-page rAF p99 16.8 ms with zero gaps over 20 ms).
-- What remains, for the worker who takes this branch over: S8 README assets — refit the
-  state stills (rail dial plus Output history only, cropped at the section boundary, 720 px,
-  identical framing per state) and the hero (30 fps animated WebP, 8–10 s seamless loop,
-  ≤6 MB; `docs/` still holds the 3.2.0 images), then the clip and contact-sheet battery at
-  1120 and 390, dark and light, including entrance, the full send-to-landing sequence,
-  facts open/close and a write:9000 gap run. Proof scripts live in the gitignored `work/`
-  (`cap.mjs`, `contrast.mjs`, `smooth.mjs`, `c4.mjs`, `readme-cap.mjs`).
-- After that: merge, tag 3.2.1, pull the installed extension. The phone checks stand —
-  browser proofs do not settle the status line on the physical iPhone.
+- Merge the reviewed PR, tag 3.2.1 and update the installed extension.
+- On the physical iPhone, check Work Status during prompt reading, a tool and
+  compaction, the Gauge tab in the workspace drawer and the full-screen page
+  under **More**. Browser checks do not settle the phone.
 - The listing email remains on hold.
