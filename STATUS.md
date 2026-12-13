@@ -1,5 +1,7 @@
 # Gauge
 
+**State:** active, 3.2.1 shipped. **Done means:** the iPhone Work Status check passes and the listing email is sent or dropped.
+
 Version: **3.2.1 — Instrument**, built on Token Meter v2.1.1, with
 OpenChamber SDK 2.9.1.
 The public update path is `mikebuckets171/openchamber-gauge` on `main`.
