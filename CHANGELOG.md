@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.4.0 (unreleased)
+
+- Work Status and the rail keep the large dial and eight readings visible
+  after the reply ends. Tap for the graph and reply details. The needle
+  returns to zero and a small rim marker shows the reply average.
+- The scale follows recent speeds for the active provider and model. Cloud
+  estimates learn separately from thinking and text. **Still writing** shows
+  elapsed time while the model generates out of sight.
+- Cloud steps use OpenCode's first-token and stream-end timestamps, with a
+  whole-call fallback for short bursts. A late local engine reading updates
+  the last step and the reply average together.
+
 ## 3.3.0
 
 - Work Status rests on one line. The dial and trace expand for the turn and

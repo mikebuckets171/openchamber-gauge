@@ -3,7 +3,7 @@
 import { ratesOf } from '../../shared/chart.js';
 import { isPeakAt, tariffTiers, timeTariff } from '../../shared/pricing.js';
 import { computeApiValue, resolvePrice } from '../../shared/price-resolve.js';
-import { isLocalStep, tokenWindowRate } from './speed.js';
+import { BURST_WINDOW_MS, generationMs, isLocalStep, tokenWindowRate } from './speed.js';
 import { usualStart } from './reading.js';
 
 const HISTORY_PAGES = 20;
@@ -19,6 +19,15 @@ const LONG_MIN_POINTS = 61;
 const SERIES_INTERVAL_MS = 250;
 const LONG_BUCKET_MS = 1000;
 const LIVE_WINDOW_MS = 3_000;
+// A cloud model sends its thinking in short bursts. Once its pace is known the
+// live speed is read over a little longer, so the needle doesn't drop between them.
+const PACE_WINDOW_MS = 5_000;
+// How far the flow of visible text may pull it from the speed the model was
+// last measured at. Unbounded, it read 66-381% of the finished step's speed.
+const PACE_SWAY = 0.25;
+// Between two parts of a step there is a short gap. Longer than this, with the
+// stream still open, the model is writing something it isn't showing yet.
+const SILENT_AFTER_MS = 700;
 const DEFAULT_CHARS_PER_TOKEN = 0.28;
 // A tool's argument JSON follows a schema, not a thought: past this many
 // characters per call it stops saying anything about generation speed.
@@ -42,6 +51,7 @@ export const LIVE_TYPES = new Set([
   'session.execution.failed',
   'session.execution.interrupted',
   'session.step.started',
+  'session.step.first-token',
   'session.step.streamed',
   'session.step.ended',
   'session.step.failed',
@@ -69,6 +79,25 @@ export const LIVE_TYPES = new Set([
   'form.cancelled',
 ]);
 
+/**
+ * The speed nine in ten of a model's recent steps stay under. The dial takes
+ * its scale from this: one freak step, or a faster model earlier in the chat,
+ * must not leave the needle lying flat.
+ */
+function usualTop(derived, key, provider, model) {
+  derived.topByModel ??= new Map();
+  if (derived.topByModel.has(key)) return derived.topByModel.get(key);
+  const rates = [];
+  for (let i = derived.steps.length - 1; i >= 0 && rates.length < 60; i -= 1) {
+    const step = derived.steps[i];
+    if (step.tps > 0 && !step.aborted && step.model === model && step.provider === provider) rates.push(step.tps);
+  }
+  rates.sort((a, b) => a - b);
+  const top = rates.length ? rates[Math.floor((rates.length - 1) * 0.9)] : null;
+  derived.topByModel.set(key, top);
+  return top;
+}
+
 const emptyTotals = () => ({
   input: 0,
   output: 0,
@@ -79,9 +108,11 @@ const emptyTotals = () => ({
   steps: 0,
 });
 
-export function createCollector(id) {
+/** `pace` is shared by a service's collectors: what one chat learns of a model, the next one knows. */
+export function createCollector(id, pace = new Map()) {
   return {
     id,
+    pace,
     // A subagent's session names its parent; the service fills this in when it
     // learns the lineage. A watched parent's numbers are the sum of its tree.
     parentId: null,
@@ -130,7 +161,7 @@ export function createCollector(id) {
     seriesWide: [],
     chars: [],
     charsPerToken: DEFAULT_CHARS_PER_TOKEN,
-    stream: null, // { started, streamed, messageID, chars, firstOutputAt, startedAt, toolChars, toolCharsRaw, reasoningChars, hadTool, deltaParts }
+    stream: null, // { started, streamed, messageID, chars, firstOutputAt, startedAt, toolChars, toolCharsRaw, reasoningChars, hadTool, deltaParts, openParts, shown }
     // Fallback dedup set for parts that streamed before a collector opened
     // mid-step (stream is null), so an `.ended` never double-counts a `.delta`.
     deltaParts: new Set(),
@@ -261,6 +292,58 @@ function partKey(type, data) {
   return `${kind}:${data.assistantMessageID ?? ''}:${data.ordinal ?? data.id ?? ''}`;
 }
 
+const kindOf = (type) => type.includes('reasoning') ? 'thought' : type.includes('tool.input') ? 'tool' : 'text';
+const routeKey = (route) => `${route?.provider ?? ''}/${route?.model ?? ''}`;
+
+/**
+ * Follow which parts of the step are arriving. A part that opens starts a
+ * visible stretch; when the last one closes and the stream goes on, the model
+ * is writing out of sight and `silentSince` says from when.
+ */
+function notePart(stream, type, data, at) {
+  if (!stream || !/^session\.(text|reasoning|tool\.input)\./.test(type)) return;
+  const key = partKey(type, data), shown = stream.shown[kindOf(type)];
+  if (type.endsWith('.ended')) {
+    if (stream.openParts.delete(key) && shown?.from) {
+      shown.ms += Math.max(0, at - shown.from);
+      shown.from = null;
+    }
+    if (stream.openParts.size === 0) stream.silentSince ??= at;
+    return;
+  }
+  if (stream.openParts.has(key)) return;
+  stream.openParts.add(key);
+  if (shown) shown.from ??= at;
+  if (stream.silentSince || !stream.shownSince) stream.shownSince = at;
+  stream.silentSince = null;
+}
+
+const silentFor = (stream, now) =>
+  stream?.silentSince && !stream.streamedAt && now - stream.silentSince >= SILENT_AFTER_MS ? stream.silentSince : null;
+
+/**
+ * What a finished step teaches about its model: how fast it runs, and what one
+ * visible character stands for in tokens. A provider that only summarises its
+ * thinking shows few characters for the tokens it spends (about four each on
+ * one model, under one on another), so thinking and text keep separate figures.
+ */
+function learnPace(collector, step, shown) {
+  if (!(step.tps > 0) || !(step.ms >= BURST_WINDOW_MS)) return;
+  const key = routeKey(step), known = collector.pace.get(key) ?? { tps: step.tps };
+  // A history refresh, including one in another chat, must not retrain the
+  // model on old steps. A single burst can pull the baseline up by at most 40%.
+  if (step.at <= known.at) return;
+  known.at = step.at;
+  known.tps = known.tps * 0.6 + Math.min(known.tps * 2, step.tps) * 0.4;
+  for (const kind in shown) {
+    const { chars, ms } = shown[kind];
+    if (!(chars >= 20) || !(ms >= 400)) continue;
+    const worth = Math.min(30, Math.max(0.02, (step.tps * ms) / 1000 / chars));
+    known[kind] = known[kind] === undefined ? worth : known[kind] * 0.7 + worth * 0.3;
+  }
+  collector.pace.set(key, known);
+}
+
 function addChars(collector, type, data, at) {
   const delta = type.endsWith('.delta');
   // `session.tool.input.ended` may carry the whole argument in `data.input`
@@ -295,6 +378,8 @@ function addChars(collector, type, data, at) {
   ) {
     collector.stream.reasoningChars += n;
   }
+  const shown = collector.stream?.shown[kindOf(type)];
+  if (shown) shown.chars += n;
   const isTool = type === 'session.tool.input.delta' || type === 'session.tool.input.ended';
   if (isTool) {
     if (!collector.stream) return;
@@ -308,13 +393,13 @@ function addChars(collector, type, data, at) {
     collector.stream.toolChars.set(toolKey, used + capped);
     // Even a fully-capped call (capped === 0) still feeds the uncapped
     // calibration total, but adds no zero-char bucket to the window.
-    addWindowChars(collector, data, capped, at, n);
+    addWindowChars(collector, data, capped, at, n, 'tool');
     return;
   }
-  addWindowChars(collector, data, n, at);
+  addWindowChars(collector, data, n, at, n, kindOf(type));
 }
 
-function addWindowChars(collector, data, windowN, at, rawN = windowN) {
+function addWindowChars(collector, data, windowN, at, rawN = windowN, kind = 'text') {
   // `stream.chars` is the calibration total and stays uncapped; the rolling
   // `chars` window is the rate source and stays capped (windowN). A part that
   // arrived with no message id still belongs to the open stream.
@@ -333,7 +418,7 @@ function addWindowChars(collector, data, windowN, at, rawN = windowN) {
     // sorted even if a re-delivered event carries an earlier timestamp.
     const previous = collector.chars[collector.chars.length - 1];
     const t = previous && previous.t > at ? previous.t : at;
-    collector.chars.push({ t, n: windowN });
+    collector.chars.push({ t, n: windowN, kind });
     const floor = t - LIVE_WINDOW_MS * 2;
     while (collector.chars.length && collector.chars[0].t < floor) collector.chars.shift();
   }
@@ -342,6 +427,7 @@ function addWindowChars(collector, data, windowN, at, rawN = windowN) {
 function noteFirstOutput(collector, type, at) {
   if (!collector.stream) return;
   const isOutput =
+    type === 'session.step.first-token' ||
     type === 'session.text.started' ||
     type === 'session.text.delta' ||
     type === 'session.reasoning.started' ||
@@ -349,7 +435,8 @@ function noteFirstOutput(collector, type, at) {
     type === 'session.tool.input.started' ||
     type === 'session.tool.input.delta';
   if (!isOutput) return;
-  if (collector.stream.firstOutputAt) return;
+  if (collector.stream.firstOutputAt && type !== 'session.step.first-token') return;
+  if (type === 'session.step.first-token') at = collector.stream.firstTokenAt;
   collector.stream.firstOutputAt = at;
   const startedAt = collector.stream.started;
   collector.ttftMs = startedAt ? Math.max(0, at - startedAt) : null;
@@ -361,6 +448,17 @@ function charsInWindow(collector, now) {
     const bucket = collector.chars[i];
     if (now - bucket.t > LIVE_WINDOW_MS) break;
     sum += bucket.n;
+  }
+  return sum;
+}
+
+/** The tokens the visible text of the last few seconds stands for, at this model's own pace. */
+function tokensInWindow(collector, now, pace) {
+  let sum = 0;
+  for (let i = collector.chars.length - 1; i >= 0; i -= 1) {
+    const bucket = collector.chars[i];
+    if (now - bucket.t > PACE_WINDOW_MS || bucket.t < collector.stream.shownSince) break;
+    sum += bucket.n * (pace[bucket.kind] ?? collector.charsPerToken);
   }
   return sum;
 }
@@ -466,13 +564,9 @@ function pushStep(collector, step) {
 }
 
 /**
- * The span a step actually generated in: its text and reasoning parts, from the
- * first one's start to the last one's end.
- *
- * `time.streamed - time.created` looks like the same thing and is not: created
- * is when the request went out, so the difference swallows the wait for the
- * first token (17 s in one measured step here) and, on a tool call, the tool's
- * own run. Using it reported 25 tok/s for a turn the app measured at 155.
+ * The span of a step's visible parts, for a record from an OpenCode that did
+ * not note the first token. It misses a tool call written out of sight, so it
+ * only stands in when there is nothing better.
  */
 function partSpan(message) {
   const parts = Array.isArray(message?.content) ? message.content : [];
@@ -504,7 +598,9 @@ function stepFromMessage(message, estReasoning = 0) {
   if (!tokens || typeof created !== 'number') return null;
   const output = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
   const span = partSpan(message);
-  const ms = span ? span.end - span.start : typeof streamed === 'number' ? Math.max(0, streamed - created) : 0;
+  const firstToken = message.time.firstToken ?? span?.start ?? null;
+  const endAt = typeof streamed === 'number' ? streamed : span?.end ?? created;
+  const ms = generationMs(created, firstToken, endAt);
   const model = typeof message.model?.id === 'string' ? message.model.id : null;
   const provider = typeof message.model?.providerID === 'string' ? message.model.providerID : null;
   const rate = tokenWindowRate(output, ms, isLocalStep(provider, model));
@@ -520,7 +616,7 @@ function stepFromMessage(message, estReasoning = 0) {
     cacheWrite: tokens.cache?.write ?? 0,
     ms,
     tps: rate === null ? null : Math.round(rate * 10) / 10,
-    ttftMs: span ? Math.max(0, span.start - created) : null,
+    ttftMs: firstToken ? Math.max(0, firstToken - created) : null,
     // A step the user stopped keeps its tokens in the totals, but its span
     // includes the time after the stop, so it cannot say anything about speed.
     aborted: Boolean(message.error),
@@ -604,7 +700,16 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
       }
       histEstReasoning += estReasoning;
       const step = stepFromMessage(message, estReasoning);
-      if (step) steps.push(step);
+      if (step) {
+        // History has the token counts, but only the engine knows a local
+        // step's speed. Keep its reading through a background reconciliation.
+        const engine = collector.engineFigures.get(step.id);
+        if (engine && step.tokens > 0) {
+          step.tps = Math.round(engine * 10) / 10;
+          step.ms = Math.round(step.tokens * 1000 / engine);
+        } else if (step.tps && !step.aborted) learnFromMessage(collector, step, message);
+        steps.push(step);
+      }
       if (split.total > 0) {
         calibChars += split.total;
         calibTokens += shape.output + shape.reasoning;
@@ -636,8 +741,8 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
     }
     steps.sort((a, b) => a.at - b.at);
     collector.steps = steps.slice(-MAX_STEPS);
-    collector.model = steps.at(-1)?.model ?? collector.model;
-    collector.provider = steps.at(-1)?.provider ?? collector.provider;
+    collector.model = collector.stream?.model ?? steps.at(-1)?.model ?? collector.model;
+    collector.provider = collector.stream?.provider ?? steps.at(-1)?.provider ?? collector.provider;
     collector.stepsSeq += 1;
     collector.lastStep = collector.steps.at(-1) ?? null;
     collector.lastTtftMs = [...collector.steps].reverse().find((step) => step.ttftMs > 0)?.ttftMs ?? null;
@@ -663,6 +768,19 @@ export async function loadHistory(collector, apiGet, deadline = 0, { stepsOnly =
     });
   collector.loading = run;
   return run;
+}
+
+/** The same lesson the live path takes from a finished step, read from its record. */
+function learnFromMessage(collector, step, message) {
+  const shown = { thought: { chars: 0, ms: 0 }, text: { chars: 0, ms: 0 } };
+  for (const part of Array.isArray(message.content) ? message.content : []) {
+    const kind = part?.type === 'reasoning' ? 'thought' : part?.type === 'text' ? 'text' : null;
+    const { created, completed } = part?.time ?? {};
+    if (!kind || typeof part.text !== 'string' || !(completed > created)) continue;
+    shown[kind].chars += part.text.length;
+    shown[kind].ms += completed - created;
+  }
+  learnPace(collector, step, shown);
 }
 
 /**
@@ -706,7 +824,7 @@ export function applyEvent(collector, event) {
   const stream = collector.stream;
   if (stream?.messageID && data.assistantMessageID && stream.messageID !== data.assistantMessageID &&
       (type.startsWith('session.text.') || type.startsWith('session.reasoning.') || type.startsWith('session.tool.') ||
-       type === 'session.step.streamed' || type === 'session.step.ended' || type === 'session.step.failed')) return;
+       type === 'session.step.first-token' || type === 'session.step.streamed' || type === 'session.step.ended' || type === 'session.step.failed')) return;
 
   // A reasoning part can be silent. Use the provider's boundary, including
   // a start with no deltas, rather than inferring thought from a low rate.
@@ -714,10 +832,12 @@ export function applyEvent(collector, event) {
     if (type === 'session.reasoning.started' || type === 'session.reasoning.delta') stream.thinkingSince ??= at;
     else if (type === 'session.reasoning.ended' || type.startsWith('session.text.') ||
              type.startsWith('session.tool.') || type === 'session.step.streamed') stream.thinkingSince = null;
+    notePart(stream, type, data, at);
   }
 
   switch (type) {
     case 'session.execution.started':
+      collector.chars.length = 0;
       collector.turnActive = true;
       collector.status = 'streaming';
       collector.error = null;
@@ -732,6 +852,7 @@ export function applyEvent(collector, event) {
       addChars(collector, type, data, at);
       return;
     case 'session.tool.called':
+      if (stream && !collector.pendingTools) stream.toolSince = at;
       collector.pendingTools += 1;
       collector.status = 'tool';
       // A tool that ran without streaming any input still generated its
@@ -751,6 +872,12 @@ export function applyEvent(collector, event) {
     case 'session.tool.failed':
       collector.pendingTools = Math.max(0, collector.pendingTools - 1);
       finishTool(collector, data);
+      if (stream?.toolSince && !collector.pendingTools) {
+        stream.toolMs += Math.max(0, at - stream.toolSince);
+        stream.toolSince = null;
+      }
+      // The tool's own time is not the model writing out of sight.
+      if (stream?.silentSince) stream.silentSince = at;
       // The turn goes on after a tool: a second tool may still run, and even the
       // last one hands back to the step that kept streaming behind it.
       if (collector.pendingTools === 0 && collector.status === 'tool') {
@@ -789,6 +916,7 @@ export function applyEvent(collector, event) {
       return;
     case 'session.step.started':
       clearTools(collector);
+      collector.chars.length = 0;
       if (typeof data.model?.id === 'string') collector.model = data.model.id;
       if (typeof data.model?.providerID === 'string') collector.provider = data.model.providerID;
       collector.stream = {
@@ -804,13 +932,22 @@ export function applyEvent(collector, event) {
         toolCharsRaw: 0,
         reasoningChars: 0,
         hadTool: false,
+        toolMs: 0,
         deltaParts: new Set(),
+        openParts: new Set(),
+        shown: { thought: { chars: 0, ms: 0, from: null }, text: { chars: 0, ms: 0, from: null } },
       };
       collector.ttftMs = null;
       collector.status = 'streaming';
       return;
+    case 'session.step.first-token':
+      if (!stream) return;
+      stream.firstTokenAt ??= at;
+      if (stream.openParts.size === 0) stream.silentSince ??= at;
+      noteFirstOutput(collector, type, at);
+      return;
     case 'session.step.streamed':
-      if (stream) stream.streamedAt = at;
+      if (stream) stream.streamedAt ??= at;
       return;
     case 'session.step.ended':
     case 'session.step.failed': {
@@ -836,14 +973,16 @@ export function applyEvent(collector, event) {
             estReasoning = Math.min(tokens.output, Math.round(stream.reasoningChars * collector.charsPerToken));
           }
         }
-        // From the first streamed token to the end of the stream: the wait for
-        // the first token and any tool run stay out of the rate.
-        // The call's own start to the end of its stream, as the headline times a
-        // step (service/main.ts): a burst of text after the first word gives a
-        // short first-word-to-end span and a spiked rate.
+        // The first token to the end of the stream, as the headline times a step
+        // (service/main.ts) and as history does: one clock for all three.
         const startedAt = stream?.started ?? stream?.firstOutputAt ?? at;
         const endAt = stream?.streamedAt ?? at;
-        const ms = Math.max(0, endAt - startedAt);
+        const tools = stream && !stream.streamedAt
+          ? stream.toolMs + (stream.toolSince ? Math.max(0, at - stream.toolSince) : 0) : 0;
+        // If both marks are missing, time the call. The first visible part is
+        // a useful fallback only with an independent stream-end timestamp.
+        const first = stream?.firstTokenAt ?? (stream?.streamedAt ? stream.firstOutputAt : null);
+        const ms = Math.max(0, generationMs(startedAt, first, endAt) - tools);
         const model = stream?.model ?? collector.model;
         const provider = stream?.provider ?? collector.provider;
         // A local step's engine figure, when it came before this end, is the rate.
@@ -891,6 +1030,10 @@ export function applyEvent(collector, event) {
           }
           collector.estimatedReasoning += estReasoning;
         }
+        if (stream && !engineTps && !step.aborted) {
+          for (const part of Object.values(stream.shown)) if (part.from) part.ms += Math.max(0, endAt - part.from);
+          learnPace(collector, step, stream.shown);
+        }
         // Calibrate only on chars that were really counted: a step whose tool
         // input never streamed is missing output tokens, and a capped tool call
         // would otherwise drive the ratio through the roof.
@@ -922,14 +1065,23 @@ export function applyEvent(collector, event) {
 }
 
 /**
- * One session's share of the live rate: the characters it streamed in the last
- * three seconds, times its own learned ratio. Each collector keeps its own
- * line, because a subagent may run a different model from its parent.
+ * One session's share of the live rate. A parent's headline adds its
+ * subagents' shares to its own.
  */
 function memberRate(collector, now) {
   if (collector.status !== 'streaming') return 0;
-  if (collector.stream?.engineRate > 0) return collector.stream.engineRate;
-  return (charsInWindow(collector, now) / (LIVE_WINDOW_MS / 1000)) * collector.charsPerToken;
+  const { stream } = collector;
+  if (stream?.streamedAt) return 0;
+  if (stream?.engineRate > 0) return stream.engineRate;
+  if (silentFor(stream, now)) return 0;
+  const pace = stream && !isLocalStep(stream.provider, stream.model) ? collector.pace.get(routeKey(stream)) : null;
+  if (!pace) return (charsInWindow(collector, now) / (LIVE_WINDOW_MS / 1000)) * collector.charsPerToken;
+  // Early in a stretch the window is only as long as the text has been showing.
+  const span = Math.min(PACE_WINDOW_MS, Math.max(1_000, now - (stream.shownSince ?? stream.started)));
+  const flow = (tokensInWindow(collector, now, pace) / span) * 1000;
+  // Visible text comes in clumps, but a model's real speed hardly moves from
+  // step to step. So the flow moves the needle around the measured speed.
+  return flow > 0 ? pace.tps * Math.min(1 + PACE_SWAY, Math.max(1 - PACE_SWAY, flow / pace.tps)) : 0;
 }
 
 /**
@@ -1559,6 +1711,10 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
       tps: live,
       thinkingSince: cloud && status.status === 'streaming' ? activeStream?.thinkingSince ?? null : null,
       writing: Boolean(activeStream?.firstOutputAt && !activeStream.thinkingSince && status.status === 'streaming'),
+      // The stream is open and nothing is arriving: a tool call or hidden
+      // thinking is being written. The page counts these seconds instead of
+      // calling a working model "0 tok/s".
+      silentSince: status.status === 'streaming' && !(live > 0) ? silentFor(activeStream, now) : null,
       ...(comparing && derived.start ? { start: derived.start } : {}),
       // What each member that is still generating streamed in the last three
       // seconds: an idle parent's final burst must not colour its subagent's
@@ -1630,6 +1786,8 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
     rates: {
       avg: Math.round(rates.avg * 10) / 10,
       peak: Math.round(rates.peak * 10) / 10,
+      // What the dial is scaled to: this model's own fast steps.
+      top: usualTop(derived, startKey, provider ?? null, routeModel),
       // When the best step ran. The chart pins its scale to that number, so the
       // frame can say how old it is.
       ...(rates.peakAt ? { peakAt: rates.peakAt } : {}),

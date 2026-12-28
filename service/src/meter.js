@@ -60,6 +60,8 @@ export function createMeter({base, token, dataDir, graphKey, liveRateFor}) {
   const priceOverrides = loadPriceOverrides({dataDir, log});
   const recordings = createRecordingStore({dataDir, log, maxSessions: MAX_RECORDINGS});
   const collectors = new Map();
+  // What a character of each model is worth, shared by every chat here.
+  const pace = new Map();
   let stopping = false;
   const saveGraph = (collector, now) => recordings.capture({...collector, id: graphKey(collector.id)}, now);
   // A session-lifetime base for `stepsSeq`: a recreated collector must not
@@ -72,7 +74,7 @@ export function createMeter({base, token, dataDir, graphKey, liveRateFor}) {
   const WORKING_STATES = new Set(['streaming', 'tool', 'waiting-permission', 'waiting-question']);
   const working = (member) => Boolean(member.turnActive || WORKING_STATES.has(member.status));
   const makeCollector = (id) => {
-    const collector = createCollector(id);
+    const collector = createCollector(id, pace);
     collector.seqEpoch = (++seqEpoch) * SEQ_STRIDE;
     const saved = recordings.get(graphKey(id));
     collector.captureStartedAt = saved?.startedAt ?? null;
@@ -626,7 +628,7 @@ export function createMeter({base, token, dataDir, graphKey, liveRateFor}) {
       const { mode, total, billed, coverage, lowerBound } = answer.cost;
       answer.cost = { mode, total, billed: { total: billed.total }, coverage, lowerBound };
       answer.turn = { active: answer.turn.active };
-      delete answer.rates;
+      answer.rates = { top: answer.rates.top };
     } else if (sequence === String(answer.stepsSeq)) delete answer.steps;
     return {
       ...answer,

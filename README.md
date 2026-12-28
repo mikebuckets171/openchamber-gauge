@@ -24,12 +24,12 @@ setting.
 <table>
 <tr>
 <td width="50%" valign="top"><img src="docs/state-reading.png" alt="Reading the prompt"><br>
-<b>Reading.</b> From the moment you send until the first word. An amber light
+<b>Reading.</b> From the moment you send until the first token. An amber light
 sweeps the arc while the clock counts; when the engine reports progress, the arc
 fills to a real percentage. Gauge never invents one.</td>
 <td width="50%" valign="top"><img src="docs/state-writing.png" alt="Writing"><br>
 <b>Writing.</b> The needle follows the live speed. The number holds for half
-a second so you can read it. The trace underneath keeps an hour of history.</td>
+a second so you can read it. An estimate is marked <code>tok/s est.</code></td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/state-tool.png" alt="Running a tool"><br>
@@ -43,24 +43,29 @@ tokens it wrote.</td>
 </tr>
 </table>
 
-**Work Status** rests on one line. Leave the Gauge section expanded in
-OpenChamber: the dial and trace grow when a turn starts, stay up through tool
-calls, then shrink eight seconds after the reply finishes. Collapsing the
-host section stops live updates.
+**Work Status and the rail** keep the dial and eight readings in view after
+the reply finishes. **In** is fresh input. **Out** and **Think** add up to
+**Total out**. **Cache** counts reused input and **Cache hit** gives its
+share of the prompt. **TTFT** is the latest step's time to first token.
+**Consumed** counts all input and output, including subagents.
 
-Tap the dial to see **Took** (reading, waiting, writing and tools), **Model**,
-the price and eight session totals. The details stay open until you tap again
-or switch chats. **Memory** appears in local chats on Mac. Amber or red
+Tap the dial in **Work Status** for the speed graph, **Took** (reading,
+waiting, writing and tools), **Model** and the price. Expand **Model** for
+the token percentages and cache writes. The details stay open until you tap
+again or switch chats. **Memory** appears in local chats on Mac. Amber or red
 pressure gets a row even with details closed, including in cloud chats.
+Collapsing the host section stops live updates.
 
 **Cloud starts** show the usual wait once this chat has five timed steps on
 the same provider and model. Gauge uses the median of the last 50 qualifying
 steps. **Slower than usual** appears at or above the 90th percentile and at least a
-second above the median. There is no alert. A reasoning event switches the
-dial to **Thinking**, with elapsed seconds, until text or a tool takes over.
+second above the median. A reasoning event switches the dial to **Thinking**,
+with elapsed seconds or an estimated speed. If a stream stays open for 700 ms
+without a visible part or an engine reading, **Still writing** counts the time
+since the gap began. A tool gets its own clock once it starts running.
 
 **The rail** opens **Output history**, **Step history** and **Cost**.
-**Session details** starts closed with a token and cache summary. Zoom with
+**Session details** opens to token percentages, cache writes and subagents. Zoom with
 the range buttons or by scrolling. Pick a subagent to filter its steps.
 Tap a bar or use the arrow keys to inspect its speed and time. Clear the
 selection with **Clear** or Escape. **Open in chat** goes to the message in
@@ -106,7 +111,7 @@ Then turn **Gauge** on under **Work Status → Choose sections**, or select
 
 ## How it measures
 
-**Live speed** is the local engine's own counter while a reply streams: oMLX's
+**Local live speed** comes from the engine's own counter while a reply streams: oMLX's
 per-request rows (matched to this reply by its `X-oMLX-Request-ID`, so a second
 chat on the same engine never mixes in), Splash's `splash_decode_output_tokens_total`
 in `/metrics`, or llama.cpp's `n_decoded` per slot in `/slots`. Splash can
@@ -115,20 +120,28 @@ samples with a single request decoding. If the counter is missing or shared,
 Gauge falls back to Token Meter's estimate from streamed output over the last
 three seconds, calibrated against completed steps.
 
-**The reply average** is the same in Work Status, the rail and the receipt
-details. When every step has an engine reading, Gauge divides the total
-generated tokens by the sum of those steps' generation times. To check one
-step instead, tap its bar in **Step history**.
+**Cloud live speed** starts with a three-second estimate. Gauge learns how many
+tokens a visible character represents separately for thinking and answer text
+on each provider and model. It then uses up to five seconds of output and
+keeps the estimate within 25% of the recent moving average. That limit applies
+only to live estimates. The dial scales to the 90th percentile of up to 60
+recent speeds on the same route, with room above it for faster steps.
 
-**A step's speed** in Step history has one rule
-(`service/src/speed.js`). A local engine (Splash, llama-swap, llama-server or
-llama.cpp) gives its own tokens per second, from the engine's final `timings`:
-the figure Splash writes in its `Done` log. That figure is the step's speed
-and its span. A local step whose figure never arrives has no speed, rather than
-a number counted from the stream's clock. Any other step is timed from its
-call's start to its end, less the tools it ran, and a span under 150 ms carries
-no rate. A cloud step therefore includes the wait for its first word, and a
-burst of text cannot spike it.
+**The reply average** is the same in Work Status, the rail and the receipt
+details. Gauge divides the tokens from rated steps by the sum of those steps'
+generation times. The receipt also includes tokens from unrated steps. To
+check one step, tap its bar in **Step history**.
+
+**Local steps** use the engine's closing rate, such as the `timings` Splash
+writes to its `Done` log. A step with no engine reading stays unrated. A late
+reading for the final step updates both the step and the reply average.
+
+**Cloud steps** use OpenCode's time from first token to stream end. That
+includes time spent generating a tool's arguments before the tool runs.
+If the first-token timestamp is missing, Gauge can use the first visible part.
+A burst shorter than one second uses the whole call to avoid a spike. Without
+a stream-end event, Gauge excludes time spent running tools. A window under
+150 ms carries no rate. The timing rules live in `service/src/speed.js`.
 
 **The prompt reading** comes from the engine's own `return_progress` frames:
 llama.cpp's server puts the prompt's progress on the stream when a request asks
@@ -241,8 +254,8 @@ License; the snapshot ships in `shared/meter-book.js`, and nothing is fetched at
 runtime).
 
 `bun run preview` serves the built pages at `http://127.0.0.1:4176` with a
-sample session. Choose **Play reply** to go from prompt reading through writing
-and a tool pause to completion, or pick a single state. The pages stay mounted
+sample session. Choose **Play reply** to see prompt reading, writing, a tool,
+thinking, a quiet stretch and completion, or pick a single state. The pages stay mounted
 and use the phone's `srcdoc` bridge. Use **Full-screen preview** and **Light
 preview** for the other layouts. The preview does not install Gauge or connect
 to your chats.

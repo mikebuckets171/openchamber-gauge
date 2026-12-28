@@ -16,7 +16,9 @@ export const FACE_COPY = {
     estimated: '估计',
     noReasoning: '无推理数据',
     lastReply: '上轮',
+    lastStep: '最后一步',
     tooShort: '时长不足，无法测速',
+    noEngineRate: '引擎未报告速度',
     ended: '已结束',
     failed: '上轮失败',
     sessionTotals: '会话用量',
@@ -29,6 +31,9 @@ export const FACE_COPY = {
     wait: '等待',
     write: '生成',
     thinking: '思考中',
+    stillWriting: '仍在生成',
+    seconds: '秒',
+    est: '估算',
     working: '处理中',
     usually: '通常',
     slowStart: '比平时慢',
@@ -87,7 +92,9 @@ export const FACE_COPY = {
     estimated: 'estimated',
     noReasoning: 'no reasoning data',
     lastReply: 'Last reply',
+    lastStep: 'Last step',
     tooShort: 'too short to rate',
+    noEngineRate: 'no engine reading',
     ended: 'ended',
     failed: 'last turn failed',
     sessionTotals: 'Session totals',
@@ -100,6 +107,9 @@ export const FACE_COPY = {
     wait: 'waiting',
     write: 'writing',
     thinking: 'thinking',
+    stillWriting: 'still writing',
+    seconds: 'seconds',
+    est: 'est.',
     working: 'working',
     usually: 'usually',
     slowStart: 'Slower than usual',
@@ -147,4 +157,10 @@ export function streamNotice(stream, copy = FACE_COPY.en) {
   if (!stream || stream.state === 'open') return '';
   if (stream.state === 'retrying') return copy.reconnecting;
   return stream.state === 'off' ? copy.unreachable : copy.connecting;
+}
+
+export function stepRateNote(data, copy = FACE_COPY.en) {
+  const step = data?.live?.lastStep;
+  if (!step || (data.gauge?.engineTps ?? step.tps) > 0) return '';
+  return data.gauge?.lastStepLocal ? copy.noEngineRate : copy.tooShort;
 }

@@ -65,7 +65,8 @@ const EVENT_TYPES = [
   'session.shell.started', 'session.shell.ended',
   // A compaction shows as "Compacting · 40s" from its start to its end.
   'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed',
-  'session.step.started', 'session.step.streamed', 'session.step.ended', 'session.step.failed',
+  'session.step.started', 'session.step.first-token', 'session.step.streamed',
+  'session.step.ended', 'session.step.failed',
   // `recorded` is accepted on older, unfiltered feeds; current OpenCode
   // rejects it in a subscription filter and would send the entire stream.
   'session.usage.updated',
@@ -181,14 +182,14 @@ type WatchConfig = {
 
 /** The finished turn's average rate, shown after the session goes idle. */
 type TurnResult = {
-  /** Average tokens per second over the turn's generation time. */
-  tokensPerSecond: number;
+  /** Average over rated steps. Null when no step could be rated. */
+  tokensPerSecond: number | null;
   /** `tokens` when a settled step reported real counts, otherwise a character estimate. */
   source: 'tokens' | 'estimate';
   tokens: number;
-  /** Denominator of the average: summed measurable step nets (step spans minus in-step tool time minus unreported-reasoning spans). */
+  /** The receipt's writing slice, separate from the rate of short bursts. */
   activeMs: number;
-  /** Execution start to first streamed character; null when never observed. */
+  /** Mean first-token delay for observed steps. */
   ttftMs: number | null;
   /** Whether any reasoning (deltas or settled tokens) was seen this turn. */
   hasReasoning: boolean;
@@ -199,7 +200,7 @@ type TurnResult = {
   split?: TurnSplit;
   /** Time the turn sat waiting on a person (a permission, a question); not part of `split`. */
   askMs?: number;
-  /** The speed the reply ended at: its last step's. What the headline keeps once the turn is over. */
+  /** The final rated step. The resting headline shows the average above. */
   lastStep?: { tps: number; source: 'engine' | 'tokens' | 'estimate'; key?: string };
   /** True when `tokensPerSecond` is the engine's own token-weighted mean over every step. */
   engineAverage?: boolean;
@@ -725,6 +726,10 @@ type StepRecord = {
   output: number;
   reasoning: number;
   firstCharAt: number | null;
+  /** Rebase OpenCode's timestamps to this service's clock once per step. */
+  clockOffset: number;
+  firstTokenAt: number | null;
+  streamedAt: number | null;
   chars: number;
   /** Characters of streamed tool-call input, counted apart from text. */
   toolChars: number;
@@ -1724,14 +1729,18 @@ const turnTtftMs = (): number | null => (
     : null
 );
 
-/** Mean first-character delay of the current turn's observed steps, else the execution-based fallback. */
+const stepTtft = (step: StepRecord): number | null => {
+  const first = step.firstTokenAt ?? step.firstCharAt;
+  return step.startObserved && first !== null ? Math.max(0, first - step.startAt) : null;
+};
+
+/** Mean first-token delay of the current turn's observed steps, else the execution-based fallback. */
 const liveTtftMs = (): number | null => {
   const ttfts: number[] = [];
   for (const id of turnStepOrder) {
     const step = steps.get(id);
-    if (step && step.startObserved && step.firstCharAt !== null) {
-      ttfts.push(Math.max(0, step.firstCharAt - step.startAt));
-    }
+    const delay = step && stepTtft(step);
+    if (delay != null) ttfts.push(delay);
   }
   if (ttfts.length > 0) return ttfts.reduce((a, b) => a + b, 0) / ttfts.length;
   return turnTtftMs();
@@ -1781,6 +1790,9 @@ const stepFor = (messageID: string, now: number): StepRecord => {
       output: 0,
       reasoning: 0,
       firstCharAt: null,
+      clockOffset: 0,
+      firstTokenAt: null,
+      streamedAt: null,
       chars: 0,
       toolChars: 0,
       hadTool: false,
@@ -1833,7 +1845,7 @@ const stepToolWithinMs = (step: StepRecord, fromMs: number, toMs: number): numbe
 };
 
 
-type StepContribution = { tokens: number; netMs: number; real: boolean; ttftMs: number | null };
+type StepContribution = { tokens: number; netMs: number; real: boolean };
 
 /**
  * Where a step's divisor starts.
@@ -1849,6 +1861,7 @@ type StepContribution = { tokens: number; netMs: number; real: boolean; ttftMs: 
  * carry no time at all.
  */
 const generationStart = (step: StepRecord): number => {
+  if (step.firstTokenAt !== null) return step.firstTokenAt;
   if (step.firstCharAt === null) return step.startAt;
   if (step.reasoning > 0 && !step.sawReasoning) return step.startAt;
   return step.firstCharAt;
@@ -1870,9 +1883,10 @@ const contributeStep = (step: StepRecord): StepContribution | null => {
   // while thousands of reasoning characters streamed), so cutting that span
   // counted the work twice and read 218 tok/s where the events support 74.
   const genStart = generationStart(step);
-  const endRef = step.endAt ?? step.lastDeltaAt ?? step.startAt;
+  const endRef = step.streamedAt ?? step.endAt ?? step.lastDeltaAt ?? step.startAt;
+  // Up to the end of its stream the model was writing, whatever else ran.
   const netMs = Math.max(0, endRef - genStart)
-    - stepToolWithinMs(step, genStart, endRef);
+    - (step.streamedAt === null ? stepToolWithinMs(step, genStart, endRef) : 0);
   if (!(netMs >= 1)) return null;
   let tokens: number;
   let real: boolean;
@@ -1890,7 +1904,6 @@ const contributeStep = (step: StepRecord): StepContribution | null => {
     tokens,
     netMs,
     real,
-    ttftMs: step.firstCharAt !== null ? Math.max(0, step.firstCharAt - step.startAt) : null,
   };
 };
 
@@ -1898,12 +1911,10 @@ const sumSteps = (): {
   tokens: number;
   netMs: number;
   real: boolean;
-  ttftMs: number | null;
 } | null => {
   let tokens = 0;
   let netMs = 0;
   let real = false;
-  const ttfts: number[] = [];
   for (const id of turnStepOrder) {
     const step = steps.get(id);
     if (!step) continue;
@@ -1912,14 +1923,12 @@ const sumSteps = (): {
     tokens += part.tokens;
     netMs += part.netMs;
     real = real || part.real;
-    if (part.ttftMs !== null) ttfts.push(part.ttftMs);
   }
   if (!(netMs >= 1) || !(tokens > 0)) return null;
   return {
     tokens,
     netMs,
     real,
-    ttftMs: ttfts.length > 0 ? ttfts.reduce((a, b) => a + b, 0) / ttfts.length : null,
   };
 };
 
@@ -1931,10 +1940,9 @@ const sumSteps = (): {
 //
 // A local llama.cpp engine (Splash included) reports its own figure for every
 // reply in the reply's closing frame, and that is the step's speed. Every other
-// step is timed from the start of the call to its end, less the tools it ran:
-// a provider that sends a step's text in one burst gave no honest span to
-// divide by (a 370-token Fable step landed in 0.59 s of a 6.3 s call and read
-// 624 tok/s), and one rule for all of them never switches methods mid-chat.
+// step is timed from its first token to the end of its stream; a provider that
+// sent the whole step in one burst (a 370-token Fable step landed in 0.59 s of
+// a 6.3 s call and read 624 tok/s) is timed over the call instead.
 
 type StepFigure = { tps: number; tokens: number; source: 'engine' | 'tokens' | 'estimate' };
 
@@ -2037,7 +2045,8 @@ const claimEngineFigures = (now: number, fresh = false): void => {
 const stepFigure = (step: StepRecord, now: number): StepFigure | null => stepSpeed(
   {
     ...step,
-    toolMs: step.endAt === null ? 0 : stepToolWithinMs(step, step.startAt, step.endAt),
+    firstTokenAt: step.firstTokenAt ?? (step.streamedAt !== null ? step.firstCharAt : null),
+    toolMs: step.endAt === null || step.streamedAt !== null ? 0 : stepToolWithinMs(step, step.startAt, step.endAt),
   },
   { now, engineModels, engineWaitMs: ENGINE_WAIT_MS },
 );
@@ -2121,7 +2130,8 @@ const turnFigures = (now: number): { average: StepFigure; last: StepFigure; last
 };
 
 /** A turn that ended before its last step's engine figure was written: give it that figure when it lands. */
-const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; startAt: number; endAt: number; model: string }): void => {
+const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; startAt: number; endAt: number; model: string },
+  prior: { tokens: number; seconds: number; engine: boolean }): void => {
   const state = sessionStates.get(sessionId);
   const turn = state?.lastTurn;
   // Only this step's own engine figure, once shown, ends the wait. A token rate
@@ -2133,6 +2143,10 @@ const patchLastStep = (sessionId: string, endedAt: number, step: { id: string; s
   noteEngineModel(step.model);
   meter.setEngineFigure(sessionId, step.id, found.tps);
   turn.lastStep = { tps: found.tps, source: 'engine', key: timelineKey(step.id) };
+  turn.tokensPerSecond = prior.tokens
+    ? (prior.tokens + found.tokens) / (prior.seconds + found.tokens / found.tps) : found.tps;
+  turn.engineAverage = prior.engine;
+  turn.source = 'tokens';
   schedulePersist();
 };
 
@@ -2177,22 +2191,29 @@ const finalizeTurn = (now: number): void => {
   const sum = sumSteps();
   claimEngineFigures(now, true);
   const figures = turnFigures(now);
-  if (sum || figures) {
+  const recorded = [...steps.values()];
+  const localStep = recorded.some(step => isLocalStep(step.provider, step.model, engineModels)
+    && (step.chars || step.output || step.reasoning));
+  const reported = recorded.reduce((n, step) => step.startObserved ? n + step.output + step.reasoning : n, 0);
+  if (sum || figures || localStep || reported) {
     // Only consume the aggregate's base once the turn is actually recorded.
     const turnCache = snapshotTurnCache();
-    // The receipt's writing slice stays the time words were arriving; the
-    // speeds are the steps' own.
+    // The receipt's writing slice excludes the wait for the first token,
+    // even when the step came in one burst and its rate uses the whole call.
     const writeMs = sum ? sum.netMs : 0;
     // The hero's average is the engine's own token-weighted mean when every
     // step of the reply has one: the figure the engine's window shows. A reply
     // with a timed step keeps the mixed average, and its label is unchanged.
     const average = figures?.engineAverage ?? figures?.average ?? null;
+    // An unreported engine speed stays blank. Keep the receipt, including any
+    // tokens from unrated steps; a late engine figure can still fill the dial.
+    const estimate = !average && !localStep && !reported && sum && !sum.real ? sum.tokens / (sum.netMs / 1000) : null;
     lastTurn = {
-      tokensPerSecond: average ? average.tps : sum!.tokens / (sum!.netMs / 1000),
-      source: average ? (average.source === 'estimate' ? 'estimate' : 'tokens') : (sum!.real ? 'tokens' : 'estimate'),
-      tokens: average ? average.tokens : sum!.tokens,
+      tokensPerSecond: average?.tps ?? estimate,
+      source: average || sum?.real || reported ? 'tokens' : 'estimate',
+      tokens: reported || average?.tokens || sum?.tokens || estimateTokens(turnChars),
       activeMs: Math.round(writeMs),
-      ttftMs: sum ? sum.ttftMs : null,
+      ttftMs: liveTtftMs(),
       hasReasoning: turnReasoningChars > 0 || [...steps.values()].some((s) => s.reasoning > 0),
       endedAt: now,
       cache: turnCache,
@@ -2207,8 +2228,16 @@ const finalizeTurn = (now: number): void => {
     if (activeSessionId && lastId && lastStep && !lastStep.engine && lastStep.endAt !== null) {
       const sessionId = activeSessionId;
       const span = { id: lastId, startAt: lastStep.startAt, endAt: lastStep.endAt, model: lastStep.model };
+      // Save the contribution before this step, in case the engine replaces
+      // a previously timed step on a loopback provider with a custom name.
+      const replace = figures?.lastId === lastId ? figures.last : null;
+      const prior = {
+        tokens: (average?.tokens ?? 0) - (replace?.tokens ?? 0),
+        seconds: (average ? average.tokens / average.tps : 0) - (replace ? replace.tokens / replace.tps : 0),
+        engine: !figures || Boolean(figures.engineAverage) || average?.tokens === replace?.tokens,
+      };
       for (const delay of [500, 2_000, 5_000]) {
-        const timer = setTimeout(() => patchLastStep(sessionId, now, span), delay);
+        const timer = setTimeout(() => patchLastStep(sessionId, now, span, prior), delay);
         timer.unref?.();
       }
     }
@@ -2403,6 +2432,12 @@ const settleStep = (messageID: string, output: number, reasoning: number, now: n
 
 type RawEvent = { type?: unknown; data?: unknown; properties?: unknown; created?: unknown };
 
+// Events delivered in one batch retain their separation on the server's clock.
+const stepMark = (step: StepRecord, event: RawEvent, now: number): number => {
+  const created = readNumber(event.created);
+  return created > 0 ? created + step.clockOffset : now;
+};
+
 /** Session an event belongs to: `sessionID` in `data` (2.x) / `properties` (1.x), or under `form`. */
 const eventSessionID = (event: RawEvent): string | null => {
   const payload = readRecord(event.data) ?? readRecord(event.properties);
@@ -2539,6 +2574,14 @@ const dispatchEvent = (event: RawEvent, now: number): void => {
   if (!payload) return;
 
   // --- streamed output (OpenCode 2) ---------------------------------------
+
+  // The same fallback as the collector and saved history when the provider
+  // omits first-token. An explicit first-token event always takes priority.
+  if (type === 'session.text.started' || type === 'session.reasoning.started' || type === 'session.tool.input.started'
+    || type === 'session.text.delta' || type === 'session.reasoning.delta' || type === 'session.tool.input.delta') {
+    const step = steps.get(readString(payload.assistantMessageID));
+    if (step?.startObserved && step.firstCharAt === null) step.firstCharAt = stepMark(step, event, now);
+  }
 
   if (type === 'session.text.delta' || type === 'session.reasoning.delta') {
     if (!isWatchedSession(payload.sessionID)) return;
@@ -2720,11 +2763,23 @@ const dispatchEvent = (event: RawEvent, now: number): void => {
     const started = readNumber(payload.started);
     const startAt = started > 0 ? now - Math.max(0, serverCreated - started) : now;
     const step = stepFor(messageID, startAt);
+    step.clockOffset = now - serverCreated;
     // A step whose first output beat its start event still started when it did.
     step.startAt = Math.min(step.startAt, startAt);
     step.startObserved = true;
     step.model = currentModel;
     step.provider = readString(readRecord(payload.model)?.providerID) || step.provider;
+    return;
+  }
+
+  if (type === 'session.step.first-token' || type === 'session.step.streamed') {
+    if (!isWatchedSession(payload.sessionID)) return;
+    markActive(now);
+    const step = steps.get(readString(payload.assistantMessageID));
+    if (!step) return;
+    const mark = stepMark(step, event, now);
+    if (type === 'session.step.first-token') step.firstTokenAt ??= mark;
+    else step.streamedAt ??= mark;
     return;
   }
 
@@ -3585,6 +3640,9 @@ const meterState = async (session: string, url: URL) => {
         // Silent reasoning and text starts can precede the first character.
         reading: body.live.thinkingSince || body.live.writing ? null : currentReading(now),
         lastTurn,
+        // Explain the last step using its own route, even after a switch or
+        // when earlier steps gave this reply a measurable average.
+        lastStepLocal: Boolean(last && isLocalStep(last.provider, last.model, engineModels)),
         engineTps,
         bands,
       },

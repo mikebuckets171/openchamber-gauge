@@ -19,23 +19,22 @@
   background: transparent;
 }
 /* Flat, like the other Work Status sections: no box of its own. */
-#root { container-type: inline-size; padding: .125rem 0 .375rem; }
+#root { container-type: inline-size; padding: 1px 0 3px; }
 
-/* The hero row is the tap target: dial, the number, the words, the chevron. */
+/* The entire dial opens the details. Scale the digits and the rim together. */
 .hero {
   position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
   width: 100%;
-  min-height: 60px;
   margin: 0;
   padding: 0;
   border: 0;
   background: none;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: center;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: opacity .12s ease, transform .18s cubic-bezier(.2, .8, .2, 1);
@@ -48,31 +47,31 @@
   outline-offset: -1px;
   border-radius: .25rem;
 }
-.dial-face { display: block; flex: none; min-width: 0; }
-.hero .dial { display: block; width: 92px; height: 54px; transition: opacity .2s ease; }
+.dial-face {
+  position: relative;
+  display: block;
+  width: min(100%, clamp(184px, 71.13%, 289px));
+  container-type: inline-size;
+}
+.hero .dial { display: block; width: 100%; height: auto; aspect-ratio: 280/178; transition: opacity .2s ease; }
 /* Connection dropped: the whole face steps back to 40%. */
 .hero .dial.dim { opacity: .4; }
-.tx { flex: 1; min-width: 0; }
-.nm { display: flex; align-items: baseline; white-space: nowrap; position: relative; overflow: clip; }
+.readout { position: absolute; inset: 34% 0 auto; }
+.nm { display: flex; justify-content: center; white-space: nowrap; position: relative; overflow: clip; }
 .value, .previous::before {
-  /* The headline number: the dial's own scale lives beside it. */
-  font-size: var(--speed-size, 30px);
-  font-weight: 650;
-  letter-spacing: -.02em;
+  font-size: 23cqi;
+  font-weight: 680;
+  letter-spacing: -.03em;
   font-variant-numeric: tabular-nums;
-  line-height: 1.1;
-  color: var(--oc-muted, #888);
+  line-height: 1;
+  color: var(--oc-fg, inherit);
   transition: color .3s ease;
   /* The digits roll inside their own windows, so the line needs no clip. */
   white-space: nowrap;
 }
-.value:not(.stale) { color: var(--oc-fg, inherit); }
-#root[data-phase="reading"] .value { color: var(--g-read); }
-#root[data-phase="thinking"] .value { color: var(--g-write); }
-#root[data-phase="tool"] .value { color: var(--g-tool); }
-#root[data-phase="compaction"] .value,
-#root[data-phase="chase-read"] .value { color: var(--g-read); }
-#root[data-phase="render"] .value { color: var(--g-render); }
+/* Keep the number inside the blade's path, even on a four-digit speed. */
+.value.wide, .previous.wide::before { font-size: 19cqi; line-height: 23cqi; }
+.value.long, .previous.long::before { font-size: 15cqi; line-height: 23cqi; }
 /* One digit's window: the glyph rolls through it and is clipped at both ends,
    with a two-pixel fade so an edge never reads as a cut. */
 .d {
@@ -95,63 +94,34 @@
   from { opacity: 1; transform: none; }
   to { opacity: 0; transform: translateY(calc(var(--dir, 1) * -100%)); }
 }
-.unit, .previous::after { color: var(--oc-muted, #888); font-size: 13px; margin-left: 5px; }
+.unit { display: block; color: var(--oc-muted, #888); font-size: 12.5px; line-height: 1.3; margin-top: 3px; }
 /* Different formats roll as whole readings. A decimal point cannot share
    a counter window with a digit, nor should 45.9 turn into a lone 9. */
 .previous {
   position: absolute;
   inset: 0;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: inherit;
   pointer-events: none;
 }
 .previous::before { content: attr(data-number); color: inherit; }
-.previous::after { content: attr(data-unit); }
 .state {
+  position: relative;
   display: block;
-  color: var(--oc-muted, #888);
+  max-width: 100%;
+  margin-top: -8px;
+  /* Leave room for the rotated disclosure arrow's outer corner. */
+  padding-inline: 16px 4px;
+  color: var(--oc-fg, inherit);
   font-size: 12.5px;
   line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.state::first-letter { text-transform: uppercase; }
-.chev {
-  width: 12px;
-  height: 12px;
-  flex: none;
-  color: var(--oc-muted, #888);
-  transition: transform .4s cubic-bezier(.2, .8, .2, 1), color var(--t) ease;
-}
-.hero[aria-expanded="true"] .chev { transform: rotate(90deg); }
-:host([data-dial="large"]) .hero {
-  flex-direction: column;
-  gap: 0;
-  padding: .25rem 1rem .625rem;
-  text-align: center;
-}
-:host([data-dial="large"]) .dial-face { width: min(100%, 270px); }
-:host([data-dial="large"]) .dial { width: 100%; height: auto; aspect-ratio: 270 / 150; }
-.dial-scale {
-  display: flex;
-  justify-content: space-between;
-  padding-inline: .625rem;
-  margin: -.18rem 0 .125rem;
-  color: var(--oc-muted);
-  font-size: .7143rem;
-  line-height: 1.2;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
-.dial-scale:not([data-active="true"]) { visibility: hidden; }
-:host([data-dial="large"]) .tx { width: 100%; }
-:host([data-dial="large"]) .nm { justify-content: center; }
-:host([data-dial="large"]) .state { min-height: 1lh; margin-top: .2857rem; }
-/* The rail's chevron sits with the words it unfolds, not alone in a corner. */
-:host([data-dial="large"]) .hero:has(.state:not([hidden])) .chev { display: none; }
-:host([data-dial="large"]) .chev { margin-top: .25rem; }
-:host([data-dial="large"]) .state::after {
+.state::first-letter { text-transform: uppercase; }
+.state::after {
   content: "";
   display: inline-block;
   width: .3125rem;
@@ -159,13 +129,13 @@
   margin-left: .5rem;
   border: solid currentColor;
   border-width: 1.5px 1.5px 0 0;
+  color: var(--oc-muted, #888);
   transform: translateY(-1px) rotate(45deg);
   transition: transform .4s cubic-bezier(.2, .8, .2, 1);
 }
-:host([data-dial="large"]) .hero[aria-expanded="true"] .state::after { transform: translateY(-3px) rotate(135deg); }
-:host([data-dial="large"]) .receipt { text-align: center; }
+.hero[aria-expanded="true"] .state::after { transform: translateY(-3px) rotate(135deg); }
 @media (hover: hover) {
-  .hero:hover .chev, .line:hover .k, .sparkrow:hover .win { color: var(--oc-fg, inherit); }
+  .hero:hover .state::after, .line:hover .k, .sparkrow:hover .win { color: var(--oc-fg, inherit); }
 }
 
 /* The trace: the drawn window under the hero, and the window control at once
@@ -199,28 +169,6 @@
   pointer-events: none;
 }
 
-/* The receipt: one line stamped in when the turn lands, gone when the next
-   one starts. Values lead; the words stay quiet. */
-.receipt {
-  position: relative;
-  display: grid;
-  grid-template-rows: 0fr;
-  overflow: hidden;
-  color: var(--oc-muted, #888);
-  font-size: 12.5px;
-  line-height: 26px;
-  white-space: nowrap;
-  transition: grid-template-rows 320ms cubic-bezier(.2, .8, .2, 1);
-}
-.receipt[data-open] { grid-template-rows: 1fr; }
-.receipt-in {
-  min-height: 0;
-  overflow: hidden;
-  opacity: 0;
-  transition: opacity 200ms ease 60ms;
-}
-.receipt[data-open] .receipt-in { opacity: 1; }
-.receipt b { color: var(--oc-fg, inherit); font-weight: 500; }
 /* Each row owns its height. A warning can stay while its neighbours close,
    and a quick second tap reverses from the current position. The small
    trace trades places with Output history on the same timing. */
@@ -290,7 +238,6 @@
 .item .v { white-space: normal; overflow-wrap: anywhere; }
 .sub { color: var(--oc-muted, #888); font-size: .75rem; line-height: 1.5; }
 .sub.id { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.totals-grid { margin-block: .45rem .25rem; }
 .price-line { min-height: 32px; flex-wrap: wrap; gap: 0 .75rem; align-content: center; }
 .price-line .v { flex: 1 0 auto; max-width: 100%; }
 
@@ -335,69 +282,16 @@
 .seg.wait { opacity: .25; }
 .seg.tool { opacity: .45; }
 
-/* A finger gets the hits it can make: the hero 64 px, the rows 44. */
-:host([data-pointer="coarse"]) .hero { min-height: 64px; }
+/* The whole dial is tappable. Give the smaller targets finger room too. */
 :host([data-pointer="coarse"]) .row:not([hidden]) .line { height: max(44px, 2.75rem); }
 :host([data-pointer="coarse"]) .sparkrow { height: 44px; }
 @media (pointer: coarse) {
-  .hero { min-height: 64px; }
   .row:not([hidden]) .line { height: max(44px, 2.75rem); }
   .sparkrow { height: 44px; }
 }
 
-/* Keep the same canvas and counter windows through a change in height. The
-   resting recap trades places with the second line, leaving the tap intact. */
-#root.strip { padding: 2px 0 4px; }
-.strip .hero { transition: min-height var(--fold), column-gap var(--fold), opacity .12s ease, transform .18s var(--e); }
-.strip .dial-face { position: relative; width: 92px; transition: width var(--fold); }
-.strip .dial {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  transform-origin: left center;
-  transition: transform var(--fold), opacity .2s ease;
-}
-.strip .value, .strip .previous::before { transition: font-size var(--fold), color .3s ease; }
-.strip .state { contain: inline-size; max-height: 1.3em; transition: max-height var(--fold), opacity .16s ease; }
-.recap {
-  max-width: 0;
-  visibility: hidden;
-  opacity: 0;
-  font-size: 12.5px;
-  color: var(--oc-muted, #888);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  transition: opacity .14s ease, max-width var(--fold), visibility 0s .14s;
-}
-.recap::first-letter { text-transform: uppercase; }
-#root[data-compact] .hero { min-height: 44px; }
-[data-compact] .dial-face { width: 46px; }
-[data-compact] .dial { transform: translateY(-50%) scale(.5); }
-[data-compact] .value, [data-compact] .previous::before { font-size: 20px; }
-[data-compact] .tx { flex: 1 0 auto; max-width: calc(100% - 77px); }
-[data-compact] .state { max-height: 0; opacity: 0; }
-[data-compact] .recap { max-width: calc(100% - 76px); opacity: 1; visibility: visible; transition-delay: .14s, 0s, 0s; }
-/* With no receipt, give permission notices and empty states the whole gap. */
-[data-compact] .recap[aria-hidden="true"] { white-space: normal; overflow-wrap: anywhere; text-align: end; }
-/* Keep the time at the end of “Reading prompt · usually 12s” visible.
-   Wider fonts and longer waits can use a second line inside the tap target. */
-.strip[data-phase="reading"]:not([data-compact]) .state {
-  white-space: normal;
-  text-wrap: balance;
-  line-height: 1.22;
-  max-height: 2lh;
-}
-@container (width < 320px) {
-  .strip:not([data-compact]) .hero { column-gap: 3px; }
-  .strip .state { font-size: 11.5px; }
-}
-@container (width < 290px) {
-  .strip .unit { font-size: 11px; }
-  .strip .recap { font-size: 11.5px; }
-  .strip:not([data-compact]) .dial-face { width: 84px; }
-  .strip:not([data-compact]) .dial { transform: translateY(-50%) scale(.92); }
+@container (width < 310px) {
+  .state { margin-top: -5px; font-size: 11.5px; }
 }
 /* Mounting and switching sessions paint the current snapshot without an entrance. */
 #root[data-still] *, #root[data-still] *::before, #root[data-still] *::after { animation: none !important; transition: none !important; }
