@@ -2,26 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSplashMetrics, parseLlamaSlots, parseOmlxStatus, parseOmlxRows, omlxRequestID, resolveEngine, createLivePoller } from './live.js';
 
-const metrics = (b1, b2, b3, b4, decoding) => [
+const metrics = (steps, tokens, decoding = 1) => [
   '# TYPE splash_scheduler_decode_b1_total counter',
-  `splash_scheduler_decode_b1_total ${b1}`,
-  '# TYPE splash_scheduler_decode_b2_total counter',
-  `splash_scheduler_decode_b2_total ${b2}`,
-  '# TYPE splash_scheduler_decode_b3_total counter',
-  `splash_scheduler_decode_b3_total ${b3}`,
-  '# TYPE splash_scheduler_decode_b4_total counter',
-  `splash_scheduler_decode_b4_total ${b4}`,
+  `splash_scheduler_decode_b1_total ${steps}`,
+  ...(tokens === null ? [] : [`splash_decode_output_tokens_total ${tokens}`]),
   '# TYPE splash_scheduler_decoding gauge',
   `splash_scheduler_decoding ${decoding}`,
 ].join('\n');
 
-test('Splash decode batches become a token total', () => {
-  // 100 batches of one lane, 10 of two, 2 of three: 100 + 20 + 6 tokens.
-  assert.deepEqual(parseSplashMetrics(metrics(100, 10, 2, 0, 1)), { tokens: 126, decoding: 1 });
+test('Splash speculative decoding can write several output tokens per step', () => {
+  assert.deepEqual(parseSplashMetrics(metrics(53_498, 144_174)), { tokens: 144_174, decoding: 1 });
+  assert.deepEqual(parseSplashMetrics(metrics(0, 0, 0)), { tokens: 0, decoding: 0 });
+  for (const tokens of [null, -1, 'NaN', '1.5', '99999999999999999']) {
+    assert.equal(parseSplashMetrics(metrics(42, tokens)), null);
+  }
 });
 
 test('a missing decoding gauge is not a zero', () => {
-  const text = 'splash_scheduler_decode_b1_total 5\n';
+  const text = 'splash_decode_output_tokens_total 5\n';
   assert.deepEqual(parseSplashMetrics(text), { tokens: 5, decoding: null });
 });
 
@@ -80,36 +78,39 @@ test('llama-swap names the upstream it spawned', async () => {
   assert.deepEqual(await resolveEngine('http://127.0.0.1:18181', {}, 'm', { fetchImpl }), { kind: 'splash', base: 'http://127.0.0.1:18301' });
 });
 
-test('the poller writes the engine rate only while one request decodes', async () => {
-  let clock = 1_000;
-  let b1 = 100;
+test('the Splash rate and live token total exclude shared and missing samples', async () => {
+  const readings = [
+    metrics(53_498, 144_174), metrics(53_566, 144_332),
+    metrics(53_600, 144_500, 2), metrics(53_650, 144_640),
+    metrics(53_680, null), metrics(53_700, 144_810), metrics(53_760, 144_990),
+    metrics(1, 3), metrics(45, 131), metrics(46, 134, 0),
+  ];
+  let tick = 0;
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
   const writes = [];
-  const store = { update: (entry, ttl) => writes.push({ entry, ttl }) };
+  const removals = [];
+  const store = { update: (entry, ttl) => writes.push({ entry, ttl }), remove: id => removals.push([id, tick]) };
   const fetchImpl = async (url) => {
     if (url.endsWith('/status')) {
       return new Response(JSON.stringify({ schema_version: 8, ready: true }), { headers: { 'content-type': 'application/json' } });
     }
     if (url.endsWith('/metrics')) {
-      return new Response(metrics(b1, 0, 0, 0, 1), { headers: { 'content-type': 'text/plain' } });
+      if (tick === readings.length) finish();
+      return new Response(readings[tick++]);
     }
     return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
   };
   const stop = createLivePoller({
     origin: 'http://127.0.0.1:18301', headers: {}, model: 'm', store,
     metadata: { requestID: 'r1', sessionKey: 's1', modelKey: 'k1' },
-    fetchImpl, now: () => clock, intervalMs: 1,
+    fetchImpl, now: () => tick * 4_000, intervalMs: 1,
   });
-  // First tick establishes the baseline; the second, 500 ms later with 25 more
-  // tokens, is 50 tok/s.
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  b1 += 25;
-  clock += 500;
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await done;
   stop();
   const live = writes.filter((write) => write.entry.kind === 'live');
-  assert.ok(live.length >= 1);
-  assert.equal(live.at(-1).entry.tps, 50);
-  assert.equal(live.at(-1).entry.tokens, 25);
+  assert.deepEqual(live.map(({ entry }) => [entry.tps, entry.tokens]), [[39.5, 158], [45, 180], [32, 128]]);
+  assert.deepEqual(removals, [3, 5, 8, 10].map(n => ['r1:live', n]));
   assert.equal(live.at(-1).ttl, 2_000);
 });
 

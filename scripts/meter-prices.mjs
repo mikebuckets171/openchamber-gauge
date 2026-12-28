@@ -1,6 +1,7 @@
 // Pure checks for the price book, the resolver and the API-value computation.
 // No OpenCode, no browser, no network: runs anywhere, deterministic.
 import { computeApiValue, resolvePrice } from '../shared/price-resolve.js';
+import { PRICE_BOOK } from '../shared/meter-book.js';
 import { FIXTURE_BOOK as book, FIXTURE_OVERRIDES, step, SATURDAY_NOON, MONDAY_PEAK, CN_HOLIDAY } from './fixtures/price-book.js';
 
 const results = [];
@@ -14,6 +15,17 @@ const resolve = (provider, model, extra = {}) => resolvePrice(book, { model, pro
 const rates = (price) => (price ? [price.rates.input, price.rates.output, price.rates.cacheRead, price.rates.cacheWrite] : null);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const near = (a, b, eps = 1e-9) => Number.isFinite(a) && Math.abs(a - b) <= eps;
+
+for (const [provider, model, expected, input, output, cached] of [
+  ['openai', 'gpt-6.3-astra', 'gpt-6.3-astra', 8, 40, .4],
+  ['claude-agent', 'opus', 'claude-opus-5-6', 4, 20, .2],
+  ['claude-agent', 'sonnet', 'claude-sonnet-5-6', 2, 10, .1],
+  ['antigravity-acp', 'gemini-4-hydrogen', 'gemini-4-hydrogen', 1.5, 7.5, .075],
+  ['google', 'gemini-4-neon', 'gemini-4-neon', 3, 15, .15],
+]) {
+  const card = resolvePrice(PRICE_BOOK, { provider, model });
+  check(`bundled ${provider}/${model}`, card?.model === expected && same(rates(card).slice(0, 3), [input, output, cached]));
+}
 
 // --- 11.2 Price resolver -----------------------------------------------------
 
@@ -111,7 +123,6 @@ check('PR-35 override without a card is null', resolve('anthropic', 'no-such-mod
 // The committed book and the time tariffs must agree: the panel draws the
 // tariff's two sides while labeling them with the card's source, so a drift
 // between the two would print one provider's numbers under another's name.
-const { PRICE_BOOK } = await import('../shared/meter-book.js');
 const { timeTariff } = await import('../shared/pricing.js');
 const tariffMismatch = [];
 for (const [provider, entry] of Object.entries(PRICE_BOOK.providers)) {

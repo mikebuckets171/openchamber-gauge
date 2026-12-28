@@ -3,7 +3,18 @@
 // and when it carries an engine's numbers are checked against the shapes the
 // engines actually produce.
 import { describe, expect, test } from 'bun:test';
-import { READING_MAX_MS, READING_PROGRESS_FRESH_MS, readingWindow } from './src/reading.js';
+import { READING_MAX_MS, READING_PROGRESS_FRESH_MS, readingWindow, usualStart } from './src/reading.js';
+
+test('usual starts use only this route’s recent, timed, successful steps', () => {
+  const route = { provider: 'openai', model: 'gpt-6.3-astra' };
+  const steps = [800, 1900, 2100, 1200, 4300].map(ttftMs => ({ ...route, ttftMs }));
+  expect(usualStart(steps.slice(1), route.provider, route.model)).toBeNull();
+  expect(usualStart([...steps, { ...route, ttftMs: 1, aborted: true }, { ...route, ttftMs: null },
+    { ...route, provider: 'other', ttftMs: 500 }, { ...route, model: 'other', ttftMs: 7000 }],
+    route.provider, route.model)).toEqual({ usualMs: 1900, slowMs: 4300 });
+  expect(usualStart([...steps, ...Array(50).fill({ ...route, ttftMs: 1100 })], route.provider, route.model))
+    .toEqual({ usualMs: 1100, slowMs: 2100 });
+});
 
 const NOW = 100_000;
 /** A step whose request has begun and whose first word has not arrived yet. */

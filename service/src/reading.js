@@ -20,6 +20,25 @@ export const READING_PROGRESS_FRESH_MS = 5_000;
 
 const time = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null);
 
+// Compare like for like: this chat's most recent waits on the same route.
+// Suppress the comparison until five timed steps, and leave at least one
+// second above the typical wait before calling a start slow.
+export function usualStart(steps, provider, model) {
+  if (!provider || !model) return null;
+  const waits = [];
+  for (let i = steps.length - 1; i >= 0 && waits.length < 50; i--) {
+    const step = steps[i];
+    if (step.model === model && step.provider === provider && !step.aborted &&
+        time(step.ttftMs) && step.ttftMs < READING_MAX_MS) waits.push(step.ttftMs);
+  }
+  if (waits.length < 5) return null;
+  waits.sort((a, b) => a - b);
+  const mid = Math.floor(waits.length / 2);
+  const usualMs = waits.length % 2 ? waits[mid] : (waits[mid - 1] + waits[mid]) / 2;
+  const p90 = waits[Math.ceil(waits.length * .9) - 1];
+  return { usualMs, slowMs: Math.max(p90, usualMs + 1000) };
+}
+
 /**
  * The reading window of one session, or null when it is not reading.
  *

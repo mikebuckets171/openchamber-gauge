@@ -17,6 +17,7 @@ import { biggestSlice, readSplit, SLICES, sliceMs } from './receipt.ts';
 import { compact, duration, moneyValue, percent } from './summary.js';
 
 const dash = '—';
+const HOLD_MS = 8_000;
 const rate = value => Number.isFinite(value) ? (value === 0 ? '0' : value.toFixed(value >= 100 ? 0 : 1)) : dash;
 const gib = value => Number.isFinite(value) ? `${(value / 2 ** 30).toFixed(1)} GiB` : dash;
 const width = share => `${100 * Math.max(0, Math.min(1, share || 0))}%`;
@@ -46,6 +47,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
         <span class="nm"><span class="value">—</span><span class="unit" hidden></span></span>
         <span class="state"></span>
       </span>
+      ${totals ? '<span class="recap" aria-hidden="true"></span>' : ''}
       <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"/></svg>
     </button>
     <div class="slot clock-slot" inert><div>
@@ -61,8 +63,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   shadow.append(el('style', '', `${instrument}\n${css}`), root);
   const find = selector => root.querySelector(selector);
   const hero = find('.hero'), digits = find('.value'), unit = find('.unit');
-  const state = find('.state');
-  const spark = find('.sparkrow'), clockSlot = find('.clock-slot'), receipt = find('.receipt'), foldBox = find('.fold');
+  const state = find('.state'), recap = find('.recap');
+  root.classList.toggle('strip', totals);
+  const spark = find('.sparkrow'), clockSlot = find('.clock-slot'), receipt = find('.receipt');
   const dial = mountDial(find('.dial'), root, find('.dial-limit'));
   const clock = mountClock(spark, onWindow, root);
   const rows = find('.rows');
@@ -73,6 +76,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   let labelMotion = null, receiptMotion = null, receiptExit = null;
   let stamp = 0, frame = null;
   let priorBusy = false, priorEnd = null;
+  let wasWorking = false, holdUntil = 0, holdTimer;
   // While writing the headline changes at most every 500 ms and holds the
   // latest value between: mid-roll digits are unreadable, and a figure that
   // moves four times a second never settles long enough to read.
@@ -101,10 +105,12 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const alarm = mac?.pressure === 'warning' || mac?.pressure === 'critical';
     let order = 0;
     hero.setAttribute('aria-expanded', String(unfolded));
+    if (usageSlot) usageSlot.inert = !unfolded || !current?.totals;
     for (const [key, fact] of facts) {
       let visible = unfolded;
       if (key === 'memory') {
-        visible = current?.gauge?.macSupported !== false && (unfolded || alarm);
+        const local = current?.gauge?.chatModel?.local ?? current?.live?.lastStep?.provider === 'splash';
+        visible = current?.gauge?.macSupported !== false && ((unfolded && local) || alarm);
       }
       if (key === 'tree') visible = unfolded && current?.subagents?.running > 0;
       if (!visible && openKey === key) openKey = null;
@@ -119,9 +125,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   hero.addEventListener('click', () => {
     unfolded = !unfolded;
     if (!unfolded) openKey = null;
-    fold();
-    // Opening the facts moves the receipt into the Took row.
-    if (current) paintFacts(current, Boolean(replayEnd(current.recording, current.generatedAt)));
+    // Move the receipt between the headline and Took on this same tap.
+    render(current, message);
   });
   function fact(key) {
     const slot = el('div', 'slot');
@@ -171,9 +176,15 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
   const engine = item(model.detail), fullName = el('div', 'sub id');
   model.detail.append(fullName);
   const usage = totals ? el('div', 'totals-grid') : null;
+  const usageSlot = totals ? el('div', 'slot usage-slot') : null;
+  const priceLine = totals ? el('div', 'item price-line') : null;
   if (usage) {
     usage.setAttribute('role', 'group');
-    foldBox.after(usage);
+    const inside = el('div');
+    priceLine.append(el('span', 'k'), el('span', 'v'));
+    inside.append(priceLine, usage);
+    usageSlot.append(inside);
+    rows.append(usageSlot);
   }
   const cells = usage && mountCells(usage);
   const [capacity] = meters(memory.detail, 1);
@@ -187,8 +198,15 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const main = split ? biggestSlice(split) : null;
     const mostWasAsk = ask > 0 && (!main || ask > sliceMs(split, main));
     text(reply.label, copy.took);
-    const took = split ? time(split.totalMs + (mostWasAsk ? ask : 0)) : dash;
     const replyTokens = Number.isSafeInteger(turn?.tokens) && turn.tokens > 0 ? turn.tokens : null;
+    const took = split ? time(split.totalMs + (mostWasAsk ? ask : 0)) : dash;
+    if (recap && root.hasAttribute('data-compact')) {
+      const summary = !unfolded && split && state.textContent === copy.lastReply
+        ? [took, replyTokens && `${compact(replyTokens)} ${copy.tokens}`].filter(Boolean).join(' · ') : '';
+      text(recap, summary || state.textContent);
+      recap.title = [state.textContent, summary].filter(Boolean).join(' · ');
+      recap.setAttribute('aria-hidden', String(!summary));
+    } else recap?.setAttribute('aria-hidden', 'true');
     // With the facts open the receipt folds away, so its figures ride the Took
     // row instead of sitting twice on the screen.
     text(reply.value, unfolded && replyTokens !== null
@@ -214,9 +232,11 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     ].filter(Boolean).join(' · ') : '';
     // The open facts already carry those figures in the Took row, so the
     // receipt folds away with the same grid-rows motion while they are open.
-    showReceipt(busy || unfolded ? '' : receiptBody, Boolean(landed));
-    priorEnd = turn?.endedAt;
-    priorBusy = busy;
+    showReceipt(busy || unfolded || root.hasAttribute('data-compact') ? '' : receiptBody, Boolean(landed));
+    if (data) {
+      priorEnd = turn?.endedAt;
+      priorBusy = busy;
+    }
     mostly('mostly', mostWasAsk ? copy.askYou : main ? copy[main] : dash);
     const avg = turn?.tokensPerSecond;
     average('speed', Number.isFinite(avg) ? `${rate(avg)} ${copy.unit} · ${turn.source === 'estimate' ? copy.estimated : copy.measured}` : dash);
@@ -228,11 +248,17 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     text(fullName, chat?.id || '');
     const same = chat && loaded && sameModelId(chat.id, loaded.id);
     const local = [same ? copy.thisModel : loaded?.name, loaded?.quant].filter(Boolean).join(' · ');
-    model.button.title = [chat?.id, loaded && `${copy.engineHolds}: ${local}`].filter(Boolean).join(' · ');
-    engine('engineHolds', local || dash);
-    billed('cost', moneyValue(cost?.billed?.total));
+    model.button.title = [chat?.id, loaded && chat?.local !== false && `${copy.engineHolds}: ${local}`].filter(Boolean).join(' · ');
+    engine('engineHolds', local || dash, !local || chat?.local === false);
+    const bill = cost?.billed?.total === 0 ? '$0' : moneyValue(cost?.billed?.total);
+    billed('cost', bill, totals);
     const listed = cost?.mode === 'api' && Number.isFinite(cost.total) && (cost.coverage > 0 || !cost.lowerBound);
-    list('listValue', listed ? `${cost.lowerBound ? '≥ ' : ''}${moneyValue(cost.total)}` : data?.totals?.steps ? copy.noPrice : dash);
+    const estimate = listed ? `${cost.lowerBound ? '≥' : '≈'} ${moneyValue(cost.total)}` : data?.totals?.steps ? copy.noPrice : dash;
+    list('listValue', estimate, totals);
+    if (priceLine) {
+      text(priceLine.firstChild, copy.listValue);
+      text(priceLine.lastChild, `${estimate} · ${bill} ${copy.billed}`);
+    }
     const last = data?.live?.lastStep;
     // The meter's step.total is fresh input plus generated tokens. Cache reads
     // and writes are separate, exactly as they are in its session denominator.
@@ -244,7 +270,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     totalCache.style.width = width(allHit);
     if (usage) {
       usage.hidden = !data?.totals;
-      if (!usage.hidden) paintCells(cells, data, canMove());
+      if (!usage.hidden) paintCells(cells, data, unfolded && canMove());
     }
 
     const mac = gauge?.mac;
@@ -308,8 +334,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
   }
 
-  // The status line: one line of words under the digits, ellipsised when it
-  // does not fit. A handoff crossfades; the full text stays on the title.
+  // The status sits under the digits. A narrow strip can wrap a prompt wait.
+  // A handoff crossfades; the full text stays on the title.
   function present(key, words) {
     state.title = words || '';
     if (words) {
@@ -419,6 +445,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // null when the engine reports no progress. It is what fills the stretch
     // between sending and the first word.
     const readingNow = !waiting && !prompt ? data?.gauge?.reading ?? null : null;
+    const thinking = status === 'streaming' && !prompt && !doing && data.live?.thinkingSince;
     const now = (data?.generatedAt ?? Date.now()) + Math.min(1500, performance.now() - receivedAt);
     const prior = local?.engineTps ?? last?.tps;
     const unavailable = streamNotice(data?.stream, copy);
@@ -439,13 +466,21 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
       share = reading.share;
       words = phase === 'compaction' ? copy.compacting : copy.reading;
       if (reading.leftMs !== null) words += ` · ${time(reading.leftMs)} ${copy.left}`;
-    } else if (readingNow) {
+    } else if (thinking) {
+      phase = 'thinking';
+      words = copy.thinking;
+    } else if (readingNow && !doing) {
       // Every engine gets this window; only one that reports progress gets a
       // percentage, and the rest count their own seconds instead.
       phase = 'reading';
       share = Number.isFinite(readingNow.share) ? readingNow.share : null;
       words = copy.reading;
+      const start = data.live?.start;
       if (readingNow.newTokens > 0) words += ` · ${compact(readingNow.newTokens)} ${copy.newTokens}`;
+      else if (share === null && start && !local.chatModel?.local) {
+        words = now - readingNow.since >= start.slowMs
+          ? copy.slowStart : `${copy.reading} · ${copy.usually} ${Math.max(1, Math.round(start.usualMs / 1000))}s`;
+      }
     } else if (doing?.kind === 'tool') {
       phase = 'tool';
       // The big number is the tool's running time; the words name the tool.
@@ -462,10 +497,32 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     } else if (idle && showingAverage) {
       words = last && !Number.isFinite(prior) ? copy.tooShort : copy.lastReply;
     } else if (status === 'streaming') {
-      words = data.live?.tps > 0 ? copy.write : copy.thinking;
+      words = data.live?.tps > 0 || data.live?.writing ? copy.write : copy.working;
     } else if (idle) {
       if (last && !Number.isFinite(prior)) words = copy.tooShort;
       else words = local?.lastTurn || data.totals?.steps ? copy.lastReply : copy.noReplyYet;
+    }
+    // Only the mounted strip changes size. A tool, a question and the next
+    // step all belong to the same turn. Tapping the facts is independent.
+    // A missed poll says nothing about whether the work has finished.
+    const missed = recap && !data && !first;
+    if (recap && !missed) {
+      const working = Boolean(turnInProgress(data) || waiting || prompt || readingNow || doing || job);
+      if (working || replaying) {
+        clearTimeout(holdTimer);
+        holdUntil = 0;
+      } else if (wasWorking) {
+        // A failure may leave no receipt. A child can also finish after the
+        // parent's receipt. In either case start the hold at this transition.
+        const end = local?.lastTurn?.endedAt;
+        const elapsed = end && end !== priorEnd ? Math.max(0, now - end) : 0;
+        const remaining = Math.max(0, HOLD_MS - elapsed);
+        holdUntil = performance.now() + remaining;
+        holdTimer = setTimeout(() => render(current, message), remaining + 1);
+      }
+      wasWorking = working;
+      const compacted = !working && performance.now() >= holdUntil;
+      root.toggleAttribute('data-compact', compacted);
     }
     present(phase, words);
     // The dial's state, from the same branch chain the words came from.
@@ -474,7 +531,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
         : waiting ? 'waiting'
           : compacting ? (share !== null ? 'reading' : 'chase-read')
             : prompt ? 'reading'
-              : phase === 'reading' ? 'reading'
+              : phase === 'reading' || phase === 'thinking' ? phase
                 : phase === 'tool' ? 'tool'
                   : status === 'failed' ? 'failed'
                     : phase === 'render' ? 'render'
@@ -487,7 +544,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     unit.hidden = target === null;
     // Only a settled figure is muted: a live phase keeps its own colour from
     // the first frame, so writing never starts grey.
-    const livePhase = writing || dialPhase === 'reading' || dialPhase === 'tool'
+    const livePhase = writing || dialPhase === 'reading' || dialPhase === 'thinking' || dialPhase === 'tool'
       || dialPhase === 'compaction' || dialPhase === 'chase-read' || dialPhase === 'render';
     digits.classList.toggle('stale', !livePhase);
     // While a prompt is read or a render runs, the big number is what the dial
@@ -503,7 +560,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     // A phase with no rate of its own counts its own seconds: a tool running, a
     // compaction, or a prompt read by an engine that reports no progress.
     const elapsed = (phase === 'compaction' && share === null) || dialPhase === 'tool' ? doing?.ms
-      : dialPhase === 'reading' && share === null && readingNow ? now - readingNow.since : null;
+      : dialPhase === 'thinking' ? now - thinking
+        : dialPhase === 'reading' && share === null && readingNow ? now - readingNow.since : null;
     if (Number.isFinite(elapsed)) {
       figure = String(Math.max(0, Math.floor(elapsed / 1000)));
       units = 's';
@@ -512,7 +570,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     dial.set({
       phase: dialPhase,
       share,
-      indeterminate: dialPhase === 'reading' && share === null,
+      indeterminate: (dialPhase === 'reading' || dialPhase === 'thinking') && share === null,
       speed: writing ? liveRate : 0,
       peak: data?.rates?.peak,
       lastSpeed: averageRate,
@@ -521,10 +579,12 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     const history = data && (data.series?.v?.length || last || local?.lastTurn || writing);
     // Opening Output history in the rail enlarges the clock there; the strip
     // never draws a second output graph above the one being inspected.
-    const showTrace = Boolean(history) && !expandedClock?.open;
-    clockSlot.inert = !showTrace;
-    spark.disabled = !showTrace;
-    clock.update(data, copy, dialPhase);
+    const showTrace = Boolean(history) && !expandedClock?.open && !root.hasAttribute('data-compact');
+    if (!missed) {
+      clockSlot.inert = !showTrace;
+      spark.disabled = !showTrace;
+      clock.update(data, copy, dialPhase);
+    }
     const landed = paintFacts(data, replaying);
     // The value changes at once and its changed digits roll in the direction it
     // moved. A landing rolls every digit, one after another. While writing, the
@@ -543,7 +603,7 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     if (data && first) { root.getBoundingClientRect(); root.removeAttribute('data-still'); first = false; }
     if (data && !ignited && !document.hidden) {
       ignited = true;
-      if (!replaying) enter();
+      if (!replaying && !root.hasAttribute('data-compact')) enter();
     }
     // Keep the loop alive for the trace's own cadence only while it slides; a
     // frozen frame is drawn once by update() and needs no frames after it.
@@ -557,7 +617,6 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     if (reducedMotion.matches) return;
     dial.ignite();
     clock.reveal();
-    [...(usage?.children ?? [])].forEach((cell, i) => rise(cell, { delay: 180 + i * 45, duration: 620 }));
   }
   // The loop runs only while something moves: digits, the dial's springs, a
   // chase, a flash, the ceiling, or the streaming clock's cadence.
@@ -578,7 +637,9 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     labelMotion = receiptMotion = null;
     openKey = activityNode = priorEnd = null;
     activity = '';
-    unfolded = priorBusy = false;
+    unfolded = priorBusy = wasWorking = false;
+    clearTimeout(holdTimer);
+    holdUntil = 0;
     clearHandoff();
     digitPending = null;
     clearReceipt();

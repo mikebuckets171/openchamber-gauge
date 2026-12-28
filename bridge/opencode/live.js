@@ -2,8 +2,8 @@
 //
 // Gauge's headline used to be an estimate: characters over a learned ratio.
 // A local engine already knows how many tokens it has decoded, so this reads
-// that number instead. Splash reports it in `/metrics` as decode batches by
-// width; llama.cpp reports it per slot in `/slots`. oMLX, which fronts one
+// that number instead. Splash reports output tokens in `/metrics`;
+// llama.cpp reports them per slot in `/slots`. oMLX, which fronts one
 // Splash engine per model, is asked differently: its stats endpoint answers
 // with the same per-request rows its own dashboard shows — prefill progress
 // while the prompt is read, then the generated tokens with the rate over
@@ -44,21 +44,15 @@ const canonical = (url) => {
 /**
  * Splash's decode counters, as Prometheus text.
  *
- * `splash_scheduler_decode_bN_total` counts batches of width N, and each batch
- * decodes one token per lane, so the token total is Σ N × batches. `decoding`
- * is how many requests are decoding right now: one means the rate is this
- * reply's.
+ * Speculative decoding can emit several tokens in one scheduler step. Without
+ * the output counter, leave the live estimate to the character sampler.
  */
 export function parseSplashMetrics(text) {
   if (typeof text !== 'string') return null;
-  let tokens = 0;
-  let decoding = null;
-  for (const match of text.matchAll(/^splash_scheduler_decode_b([1-4])_total\s+(\d+)\s*$/gm)) {
-    tokens += Number(match[1]) * Number(match[2]);
-  }
-  const active = /^splash_scheduler_decoding\s+(\d+)\s*$/m.exec(text);
-  if (active) decoding = Number(active[1]);
-  return { tokens, decoding };
+  const tokens = Number(/^splash_decode_output_tokens_total[ \t]+(\d+)[ \t]*\r?$/m.exec(text)?.[1]);
+  if (!Number.isSafeInteger(tokens)) return null;
+  const active = /^splash_scheduler_decoding[ \t]+(\d+)[ \t]*\r?$/m.exec(text);
+  return { tokens, decoding: active ? Number(active[1]) : null };
 }
 
 /**
@@ -262,6 +256,17 @@ export function createLivePoller({
   };
 
   const writeCounter = (reading) => {
+    if (stopped) return;
+    // A shared interval cannot be attributed even after the other chat
+    // finishes. Start a fresh window when we can trust the counter again.
+    if (engine.kind === 'splash' && (reading?.decoding !== 1 || reading.tokens < samples.at(-1)?.tokens)) {
+      // Retire the old single-request rate immediately, even if its two
+      // second expiry has not arrived yet.
+      if (samples.length) store.remove?.(`${metadata.requestID}:live`);
+      samples = [];
+      baseline = null;
+      if (reading?.decoding !== 1) return;
+    }
     if (!reading) return;
     const active = engine.kind === 'splash' ? reading.decoding
       : engine.kind === 'omlx' ? reading.active : reading.processing;

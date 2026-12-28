@@ -53,8 +53,9 @@ const RECORD_FRESH_MS = Math.max(50, Number(process.env.TOKEN_METER_RECORD_FRESH
 // would cost far more memory than the graph it draws.
 const AUTO_STEPS = 120;
 
-/** @param {{base: string, token: string, dataDir: string | null, graphKey: (id: string) => string}} options */
-export function createMeter({base, token, dataDir, graphKey}) {
+/** @param {{base: string, token: string, dataDir: string | null, graphKey: (id: string) => string,
+ * liveRateFor?: (ids: string[], model: string, now: number) => { observedAt: number, tps: number } | null}} options */
+export function createMeter({base, token, dataDir, graphKey, liveRateFor}) {
   const log = (message) => console.warn(message);
   const priceOverrides = loadPriceOverrides({dataDir, log});
   const recordings = createRecordingStore({dataDir, log, maxSessions: MAX_RECORDINGS});
@@ -481,6 +482,14 @@ export function createMeter({base, token, dataDir, graphKey}) {
       collector.capturePendingRecord = false;
       collector.captureEndedAt = null;
       collector.captureStartedAt ??= now;
+      // Sample the same engine reading for the graph and the headline. The
+      // previous request's file can still be fresh when a new step starts.
+      for (const member of tree) {
+        const stream = member.stream;
+        const live = member.status === 'streaming' && stream?.model && !stream.streamedAt
+          ? liveRateFor?.([member.id], stream.model, now) : null;
+        if (stream) stream.engineRate = live && live.observedAt >= stream.started ? live.tps : null;
+      }
       tick(collector, now, tree);
       collector.captureDirty = true;
     } else if (collector.capturePendingRecord) {
@@ -576,7 +585,7 @@ export function createMeter({base, token, dataDir, graphKey}) {
   saveTimer.unref?.();
   discoveryTimer.unref?.();
 
-  async function read(session, statusSurface, sequence, clockWindow) {
+  async function read(session, statusSurface, sequence, clockWindow, chatModel) {
     const collector = getCollector(session);
     const first = collector.historyAt === 0;
     if (!base || !upstreamIsLoopback) return {ok: false, error: 'Approve Gauge in Settings → Extensions to read this session.'};
@@ -605,7 +614,7 @@ export function createMeter({base, token, dataDir, graphKey}) {
     const tree = treeOf(collector);
     const snapshotAt = Date.now();
     sampleCollector(collector, snapshotAt, tree);
-    const answer = snapshot(collector, snapshotAt, tree, PRICE_BOOK, priceOverrides);
+    const answer = snapshot(collector, snapshotAt, tree, PRICE_BOOK, priceOverrides, chatModel);
     // The strip needs the selected clock, not three resolutions or a thousand
     // step rows. Its Model and Subagents disclosures use the rail's own totals.
     if (statusSurface) {
@@ -628,6 +637,13 @@ export function createMeter({base, token, dataDir, graphKey}) {
 
   return {
     dispatch, read, discoverRunning,
+    // The latest step in a tree can belong to a child. Use the root's own
+    // route, also recovered from history when the service first starts.
+    modelFor(sessionId) {
+      const owner = collectors.get(sessionId);
+      const route = owner?.stream ?? owner;
+      return route?.model ? { model: route.model, provider: route.provider } : null;
+    },
     /**
      * A local engine's own figure for one step, as the engine timed it. The
      * step's row takes that tok/s, and its span becomes the tokens over that

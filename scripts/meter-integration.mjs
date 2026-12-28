@@ -17,7 +17,7 @@ const progress = path.join(dir, 'progress');
 await mkdir(progress);
 const root = 'ses_meter_integration', child = 'ses_meter_child', message = 'msg_local';
 const token = 'gauge-integration-test';
-const model = { id: 'fixture-local-model', providerID: 'splash' };
+const model = { id: 'fixture/fixture-local-model', providerID: 'splash' };
 const plan = { id: 'gpt-5.5', providerID: 'openai' };
 const use = { input: 900, output: 240, reasoning: 60, cache: { read: 60, write: 0 } };
 const planUse = { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } };
@@ -116,6 +116,8 @@ try {
     return state.gauge.prompt?.processed === 620 && state.gauge.bands.length && state;
   }, 'prompt and time band');
   assert.equal(reading.live.tps, 0);
+  assert.equal(reading.gauge.chatModel.id, model.id);
+  assert.equal(reading.gauge.chatModel.local, true, 'an organization in a model ID is not a provider');
   assert.ok(reading.series.v.every(v => v === 0));
   assert.equal(reading.totals.generated, 100);
   assert.equal(reading.gauge.render?.queued, 1);
@@ -127,6 +129,16 @@ try {
     await delay(120);
   }
   await until(async () => (await ask()).live.tps > 0, 'streamed text on graph');
+  await frame({ kind: 'live', tps: 39.5, tokens: 158, observedAtMs: started - 10 });
+  await delay(320);
+  assert.equal((await ask()).live.estimated, true, 'ignore a previous step’s live record');
+  await frame({ kind: 'live', tps: 39.5, tokens: 158 });
+  await until(async () => (await ask()).live.estimated === false, 'live engine sample');
+  for (const state of await Promise.all([ask(), ask('&surface=status')])) {
+    assert.equal(state.live.tps, 39.5);
+    assert.equal(state.series.v.at(-1), 39.5);
+  }
+  console.log('PASS strip, rail and graph use the same 39.5 tok/s engine reading');
   await frame({ endedAtMs: Date.now(), done: { tps: 47.8, tokens: 300 } });
   emit('session.step.ended', { tokens: use, cost: 0.12 });
   emit('session.usage.updated', { tokens: use, cost: 0.12 });
@@ -138,7 +150,9 @@ try {
   const split = finished.gauge.lastTurn.split;
   assert.equal(split.totalMs, split.readMs + split.waitMs + split.writeMs + split.toolMs);
   assert.equal(finished.totals.generated, 400);
+  assert.equal(finished.gauge.chatModel.local, true);
   assert.equal(finished.steps.length, 2);
+  assert.deepEqual(finished.steps.map(s => [s.id, s.sub]), [['msg_child', child], [message, undefined]]);
   assert.equal(finished.cost.billed.total, 0.12);
   assert.equal(finished.cost.total, 0.008);
   assert.equal(finished.cost.lastTurn, null);
@@ -168,15 +182,33 @@ try {
   await start();
   const restored = await until(async () => { const s = await ask(); return s.steps.length === 2 && s; }, 'restart');
   assert.equal(restored.gauge.engineTps, 47.8);
+  assert.equal(restored.gauge.chatModel.id, model.id);
+  assert.equal(restored.gauge.chatModel.local, true);
+  assert.equal((await ask('&model=openai/gpt-5.5')).gauge.chatModel.local, false);
+  assert.equal((await ask('&model=')).gauge.chatModel.local, true);
+  console.log('PASS local model with a slash and no host selection, live, settled and after restart');
   assert.deepEqual(restored.series, finished.series);
   assert.deepEqual(restored.gauge.bands, finished.gauge.bands);
   assert.equal(restored.totals.generated, finished.totals.generated);
   const cloudAt = Date.now();
   emit('session.execution.started');
   emit('session.step.started', { assistantMessageID: 'msg_cloud', model: plan, started: cloudAt - 80 });
+  emit('session.reasoning.started', { assistantMessageID: 'msg_cloud', ordinal: 0 });
+  await until(async () => {
+    const s = await ask('&surface=status');
+    return s.live.thinkingSince >= cloudAt && !s.gauge.reading && !s.live.writing;
+  }, 'silent cloud reasoning');
+  emit('session.reasoning.ended', { assistantMessageID: 'msg_cloud', ordinal: 0 });
+  emit('session.text.started', { assistantMessageID: 'msg_cloud', ordinal: 1 });
+  await until(async () => {
+    const s = await ask();
+    return s.live.writing && s.live.thinkingSince === null && !s.gauge.reading;
+  }, 'text start before first delta');
+  emit('session.text.delta', { assistantMessageID: 'msg_cloud', ordinal: 1, delta: 'The answer' });
   emit('session.step.ended', { assistantMessageID: 'msg_cloud', tokens: planUse, cost: 0 });
   const switched = await until(async () => { const s = await ask(); return s.live.lastStep?.id === 'msg_cloud' && s; }, 'model switch');
   assert.equal(switched.gauge.engineTps, null);
+  assert.equal(switched.gauge.chatModel.local, false);
   await stop();
   messages.get(root).push({ type: 'assistant', id: 'msg_cloud', model: plan, tokens: planUse,
     cost: 0, time: { created: cloudAt - 80, streamed: cloudAt } });
@@ -189,6 +221,32 @@ try {
   assert.equal(reloaded.live.lastStep.tps, null);
   assert.equal(reloaded.gauge.engineTps, null);
   console.log('PASS saved output replay, prompt band and receipt survive restart; an 80 ms cloud step never inherits the engine rate, live or after reload');
+  await stop();
+  const astra = { providerID: 'openai', id: 'gpt-6.3-astra' };
+  messages.get(root).push(...[800, 1900, 2100, 1200, 4300].map((wait, i) => {
+    const created = before - (6 - i) * 6500;
+    const streamed = created + wait + 800;
+    return { type: 'assistant', id: `msg_prior_${i}`, model: astra, tokens: planUse, cost: 0,
+      time: { created, streamed }, content: [{ type: 'reasoning', time: { created: created + wait, completed: streamed } }] };
+  }));
+  await start();
+  await until(async () => (await ask()).steps.length === 8, 'mixed model history');
+  emit('session.execution.started', { started: Date.now() });
+  const route = '&surface=status&model=openai/gpt-6.3-astra';
+  const initial = await until(async () => {
+    const s = await ask(route);
+    return s.turn.active && s.gauge.reading && s;
+  }, 'prompt before step.started');
+  assert.deepEqual(initial.live.start, { usualMs: 1900, slowMs: 4300 });
+  assert.equal(initial.gauge.chatModel.local, false);
+  const changed = await ask('&model=splash-qwen/local');
+  assert.equal(changed.live.start, undefined);
+  assert.equal(changed.gauge.chatModel.local, true);
+  emit('session.step.started', { assistantMessageID: 'msg_delayed', model: astra, started: Date.now() - 2000 });
+  emit('session.reasoning.started', { assistantMessageID: 'msg_delayed' });
+  await until(async () => (await ask(route)).live.thinkingSince, 'reasoning took over the start hint');
+  assert.equal((await ask(route)).live.start, undefined);
+  console.log('PASS selected cloud wait before delayed step start, local model switch and timed silent reasoning');
 } finally {
   await stop();
   await new Promise(resolve => server.close(resolve));

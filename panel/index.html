@@ -222,6 +222,11 @@
         cursor: crosshair;
         touch-action: pan-y;
       }
+      /* Dragging the step window should never start a native text selection. */
+      [data-chart='steps'] {
+        -webkit-user-select: none;
+        user-select: none;
+      }
       .chart-wrap {
         position: relative;
       }
@@ -290,6 +295,7 @@
       }
       .main-ref::before { border-top-style: dotted; }
       .step-refs span:empty { display: none; }
+      .steps .plot-head:has(.steps-summary:empty):has(.step-range[hidden]) { display: none; }
       .thin-bar, [data-bar='step'] { transform-box: fill-box; transform-origin: center bottom; }
       .block {
         display: flex;
@@ -524,12 +530,14 @@
         white-space: normal;
         text-align: right;
       }
-      .cost-grid .cost-model {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .cost-grid .cell:nth-child(5) { grid-column: 1 / -1; }
+      .step-controls { display: flex; gap: .5rem; align-items: center; padding: .375rem 3px 3px; }
+      .step-error { margin-right: auto; min-width: 0; overflow-wrap: anywhere; font-size: .8rem; color: var(--oc-error-text, var(--oc-error)); }
+      .step-controls .chip { font-size: .857rem; min-height: 30px; }
+      :is([data-pointer="coarse"], [data-device="phone"]) .step-controls .chip { min-height: 44px; }
+      @media (pointer: coarse) { .step-controls .chip { min-height: 44px; } }
+      .step-controls .step-open { color: var(--oc-primary-text, var(--oc-fg)); }
+      .cost[open] .cost-summary, .session-details[open] .session-count { display: none; }
+      :is(.cost, .session-details)[open] > summary::after { margin-inline-start: auto; }
       .cost-rates {
         display: flex;
         flex-direction: column;
@@ -643,12 +651,6 @@
       .foot-text {
         flex: 1 1 auto;
         min-width: 0;
-      }
-      .foot-clock {
-        flex: 0 0 100%;
-        text-align: right;
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
       }
       .foot-actions {
         display: flex;

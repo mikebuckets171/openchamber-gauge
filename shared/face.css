@@ -68,6 +68,7 @@
 }
 .value:not(.stale) { color: var(--oc-fg, inherit); }
 #root[data-phase="reading"] .value { color: var(--g-read); }
+#root[data-phase="thinking"] .value { color: var(--g-write); }
 #root[data-phase="tool"] .value { color: var(--g-tool); }
 #root[data-phase="compaction"] .value,
 #root[data-phase="chase-read"] .value { color: var(--g-read); }
@@ -290,6 +291,8 @@
 .sub { color: var(--oc-muted, #888); font-size: .75rem; line-height: 1.5; }
 .sub.id { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .totals-grid { margin-block: .45rem .25rem; }
+.price-line { min-height: 32px; flex-wrap: wrap; gap: 0 .75rem; align-content: center; }
+.price-line .v { flex: 1 0 auto; max-width: 100%; }
 
 .meters { display: flex; gap: .375rem; margin: .25rem 0; }
 .meter {
@@ -342,6 +345,60 @@
   .sparkrow { height: 44px; }
 }
 
+/* Keep the same canvas and counter windows through a change in height. The
+   resting recap trades places with the second line, leaving the tap intact. */
+#root.strip { padding: 2px 0 4px; }
+.strip .hero { transition: min-height var(--fold), column-gap var(--fold), opacity .12s ease, transform .18s var(--e); }
+.strip .dial-face { position: relative; width: 92px; transition: width var(--fold); }
+.strip .dial {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  transform-origin: left center;
+  transition: transform var(--fold), opacity .2s ease;
+}
+.strip .value, .strip .previous::before { transition: font-size var(--fold), color .3s ease; }
+.strip .state { contain: inline-size; max-height: 1.3em; transition: max-height var(--fold), opacity .16s ease; }
+.recap {
+  max-width: 0;
+  visibility: hidden;
+  opacity: 0;
+  font-size: 12.5px;
+  color: var(--oc-muted, #888);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  transition: opacity .14s ease, max-width var(--fold), visibility 0s .14s;
+}
+.recap::first-letter { text-transform: uppercase; }
+#root[data-compact] .hero { min-height: 44px; }
+[data-compact] .dial-face { width: 46px; }
+[data-compact] .dial { transform: translateY(-50%) scale(.5); }
+[data-compact] .value, [data-compact] .previous::before { font-size: 20px; }
+[data-compact] .tx { flex: 1 0 auto; max-width: calc(100% - 77px); }
+[data-compact] .state { max-height: 0; opacity: 0; }
+[data-compact] .recap { max-width: calc(100% - 76px); opacity: 1; visibility: visible; transition-delay: .14s, 0s, 0s; }
+/* With no receipt, give permission notices and empty states the whole gap. */
+[data-compact] .recap[aria-hidden="true"] { white-space: normal; overflow-wrap: anywhere; text-align: end; }
+/* Keep the time at the end of “Reading prompt · usually 12s” visible.
+   Wider fonts and longer waits can use a second line inside the tap target. */
+.strip[data-phase="reading"]:not([data-compact]) .state {
+  white-space: normal;
+  text-wrap: balance;
+  line-height: 1.22;
+  max-height: 2lh;
+}
+@container (width < 320px) {
+  .strip:not([data-compact]) .hero { column-gap: 3px; }
+  .strip .state { font-size: 11.5px; }
+}
+@container (width < 290px) {
+  .strip .unit { font-size: 11px; }
+  .strip .recap { font-size: 11.5px; }
+  .strip:not([data-compact]) .dial-face { width: 84px; }
+  .strip:not([data-compact]) .dial { transform: translateY(-50%) scale(.92); }
+}
 /* Mounting and switching sessions paint the current snapshot without an entrance. */
 #root[data-still] *, #root[data-still] *::before, #root[data-still] *::after { animation: none !important; transition: none !important; }
 @media (prefers-reduced-motion: reduce) {

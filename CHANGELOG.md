@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.3.0
+
+- Work Status rests on one line. The dial and trace expand for the turn and
+  shrink eight seconds after it ends. Tap for totals, list price and billed
+  cost. Memory stays out of cloud chats unless pressure rises.
+- Cloud starts use recent waits for the same provider and model. A slow
+  start changes the wording, and reasoning gets its own timed phase.
+- Tap a step to inspect it, then use **Open in chat** to see its message.
+  This works for subagents too and adds the `sessions` permission. Output
+  history, Step history and Cost start open. Session details starts closed.
+- The live rate and graph use the engine reading. Splash now counts output
+  tokens across speculative decoding steps and skips shared samples. Final
+  averages still use the engine's closing timings. The log checker understands
+  both dated and time-only `Done` lines.
+- Refreshed the offline prices to 1,050 models, including GPT-6.3 Astra and
+  Claude Opus 5.6. Built with OpenChamber SDK 2.12.1.
+
 ## 3.2.1
 
 - **Reading without a percentage** now lights the whole track in dim amber.
