@@ -334,8 +334,8 @@ export function mountFace(element, { onWindow, totals = false, expandedClock } =
     }
   }
 
-  // The status line: one line of words under the digits, ellipsised when it
-  // does not fit. A handoff crossfades; the full text stays on the title.
+  // The status sits under the digits. A narrow strip can wrap a prompt wait.
+  // A handoff crossfades; the full text stays on the title.
   function present(key, words) {
     state.title = words || '';
     if (words) {

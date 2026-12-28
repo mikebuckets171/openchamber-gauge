@@ -678,6 +678,27 @@ try {
     await fact(status, 'memory').locator('button').waitFor({state:'hidden'});
     assert.equal(await fact(status, 'memory').getByRole('button').count(), 0);
     assert.ok(await status.locator('.state').evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (phone) {
+      // A wider host font and a three-digit estimate must leave the time
+      // visible without growing the hero or pushing the arrow off screen.
+      await page.route('**/sample?**', route => {
+        const sample = example('cloud');
+        sample.live.start = { usualMs: 123_000, slowMs: 150_000 };
+        return route.fulfill({json: sample});
+      });
+      const wait = status.locator('.state').filter({hasText:'usually 123s'});
+      await wait.waitFor();
+      const fit = await wait.evaluate(el => {
+        const hero = el.closest('.hero');
+        el.style.fontFamily = 'monospace';
+        const fits = el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight &&
+          hero.scrollWidth <= hero.clientWidth && hero.clientHeight === 64;
+        el.style.removeProperty('font-family');
+        return fits;
+      });
+      assert.ok(fit, 'the full prompt wait must fit in the touch header');
+      await page.unrouteAll({behavior:'wait'});
+    }
     await pick('Slow start');
     await status.locator('.state').filter({hasText:'Slower than usual'}).waitFor();
     await pick('Think');

@@ -738,7 +738,7 @@ ${La}`;var $a="oc-sdk-ui-style";var tt=(e)=>{let t=document.getElementById($a);i
 /* Keep the same canvas and counter windows through a change in height. The
    resting recap trades places with the second line, leaving the tap intact. */
 #root.strip { padding: 2px 0 4px; }
-.strip .hero { transition: min-height var(--fold), opacity .12s ease, transform .18s var(--e); }
+.strip .hero { transition: min-height var(--fold), column-gap var(--fold), opacity .12s ease, transform .18s var(--e); }
 .strip .dial-face { position: relative; width: 92px; transition: width var(--fold); }
 .strip .dial {
   position: absolute;
@@ -748,7 +748,7 @@ ${La}`;var $a="oc-sdk-ui-style";var tt=(e)=>{let t=document.getElementById($a);i
   transition: transform var(--fold), opacity .2s ease;
 }
 .strip .value, .strip .previous::before { transition: font-size var(--fold), color .3s ease; }
-.strip .state { contain: inline-size; height: 1.3em; transition: height var(--fold), opacity .16s ease; }
+.strip .state { contain: inline-size; max-height: 1.3em; transition: max-height var(--fold), opacity .16s ease; }
 .recap {
   max-width: 0;
   visibility: hidden;
@@ -767,14 +767,25 @@ ${La}`;var $a="oc-sdk-ui-style";var tt=(e)=>{let t=document.getElementById($a);i
 [data-compact] .dial { transform: translateY(-50%) scale(.5); }
 [data-compact] .value, [data-compact] .previous::before { font-size: 20px; }
 [data-compact] .tx { flex: 1 0 auto; max-width: calc(100% - 77px); }
-[data-compact] .state { height: 0; opacity: 0; }
+[data-compact] .state { max-height: 0; opacity: 0; }
 [data-compact] .recap { max-width: calc(100% - 76px); opacity: 1; visibility: visible; transition-delay: .14s, 0s, 0s; }
 /* With no receipt, give permission notices and empty states the whole gap. */
 [data-compact] .recap[aria-hidden="true"] { white-space: normal; overflow-wrap: anywhere; text-align: end; }
+/* Keep the time at the end of “Reading prompt · usually 12s” visible.
+   Wider fonts and longer waits can use a second line inside the tap target. */
+.strip[data-phase="reading"]:not([data-compact]) .state {
+  white-space: normal;
+  text-wrap: balance;
+  line-height: 1.22;
+  max-height: 2lh;
+}
+@container (width < 320px) {
+  .strip:not([data-compact]) .hero { column-gap: 3px; }
+  .strip .state { font-size: 11.5px; }
+}
 @container (width < 290px) {
   .strip .unit { font-size: 11px; }
   .strip .recap { font-size: 11.5px; }
-  .strip .state { font-size: 11.5px; }
   .strip:not([data-compact]) .dial-face { width: 84px; }
   .strip:not([data-compact]) .dial { transform: translateY(-50%) scale(.92); }
 }

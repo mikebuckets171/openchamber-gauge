@@ -27,9 +27,10 @@ The log check matched all five saved engine figures.
 Chrome measured the strip folding after 8.0 s on success, 8.1 s after a
 failure and 8.3 s after a late subagent. A missed reading kept it open.
 Chrome and WebKit passed desktop, touch, Reduce Motion and full-screen
-checks. The service suite passed 109 tests and the bridge passed 59. At
-390 and 1120 px in both themes, 10,952 in-page frame samples showed a
-16.8 ms maximum gap, no idle redraws and folding 8.004–8.019 s after Finish.
+checks. The service suite passed 109 tests and the bridge passed 59. Prompt
+times fit in 384 combinations of width, font, theme, browser and duration.
+At 390 and 1120 px in both themes, 10,956 in-page frame samples showed a
+16.8 ms maximum gap, no idle redraws and folding 8.004–8.016 s after Finish.
 
 ## Next
 
