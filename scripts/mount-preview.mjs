@@ -9,9 +9,9 @@ import { PRICE_BOOK } from '../shared/meter-book.js';
 
 const session = 'ses_preview';
 const local = 'Qwen3.8-Flash-Next-GSQ-RCO';
-const cloud = 'gpt-5.5';
+const cloud = 'gpt-6.3-astra';
 const child = 'ses_preview_child';
-const phases = { read: 'Read (no %)', readpct: 'Read (%)', prompt: 'Read prompt', write: 'Write', tool: 'Run tool', compact: 'Compact', done: 'Finish', render: 'Render', replay: 'Replay' };
+const phases = { read: 'Read (no %)', readpct: 'Read (%)', prompt: 'Read prompt', cloud: 'Cloud start', slow: 'Slow start', think: 'Think', write: 'Write', tool: 'Run tool', compact: 'Compact', done: 'Finish', render: 'Render', replay: 'Replay' };
 const theme = { mode: 'dark', tokens: {
   background: '#151618', elevated: '#1d1f22', foreground: '#eeeeef', muted: '#a3a4a8', subtle: '#2a2c30',
   border: '#36383c', hover: '#292b2e', active: '#32353a', selection: '#424751', selectionForeground: '#fff',
@@ -52,7 +52,12 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, historyEnd - (14 - i) * 4500, i);
   if (phase === 'done') finishedStep(root, local, ended, 14);
   root.turnStartedAt = ended - 65_000;
-  root.turnActive = ['read', 'readpct', 'prompt', 'write', 'tool', 'compact'].includes(phase);
+  const onCloud = ['cloud', 'slow', 'think'].includes(phase);
+  if (onCloud) {
+    root.model = cloud;
+    root.provider = 'openai';
+  }
+  root.turnActive = onCloud || ['read', 'readpct', 'prompt', 'write', 'tool', 'compact'].includes(phase);
   root.status = phase === 'tool' ? 'tool' : root.turnActive ? 'streaming' : 'idle';
   // A shell call that has been running for twelve seconds, as the service reads it.
   if (phase === 'tool') {
@@ -74,6 +79,13 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   root.seriesLong = Array.from({ length: 300 }, (_, i) => ({ t: ended - (299 - i) * 1000, sum: values[i % 240], n: 1 }));
   root.seriesWide = Array.from({ length: 360 }, (_, i) => ({ t: ended - (359 - i) * 10_000, sum: values[i % 240], n: 1 }));
   const answer = snapshot(root, now, [root, sub], PRICE_BOOK);
+  if (onCloud) {
+    answer.live.start = { usualMs: 1900, slowMs: 4300 };
+    if (phase === 'think') answer.live.thinkingSince = phaseAt;
+    answer.cost = { ...answer.cost, total: 13.63, mode: 'api', lowerBound: false,
+      coverage: 1, turnLowerBound: false, billed: { ...answer.cost.billed, total: 0 }, unpriced: [],
+      drift: null, priceNote: 'noBilledCost' };
+  }
   if (phase === 'compact') answer.doing = { kind: 'compaction', ms: 40_000 };
   answer.live.charsPerSecond = phase === 'write' ? 168 : 0;
   answer.recording = { state: root.turnActive ? 'live' : 'saved', endedAt: root.turnActive ? null : ended };
@@ -85,6 +97,7 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
     // its own seconds, so its window starts at the phase the page selected and
     // keeps growing, the way a real one does.
     reading: phase === 'read' ? { since: phaseAt - 4_000, newTokens: null, share: null }
+      : phase === 'cloud' || phase === 'slow' ? { since: phaseAt - (phase === 'slow' ? 5000 : 0), newTokens: null, share: null }
       : phase === 'readpct' ? { since: now - 3_400, newTokens: 18_000, share: .62 }
         : null,
     engineTps: root.turnActive ? null : 47.8,
@@ -97,7 +110,7 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
       lastStep: { source: 'engine', tps: root.turnActive ? 43.6 : 47.8 },
     },
     mac: { usedBytes: 39.6 * 2 ** 30, totalBytes: 48 * 2 ** 30, swapUsedBytes: 2 ** 29, pressure: phase === 'render' ? 'warning' : 'normal' },
-    chatModel: { id: `splash/${local}`, name: local },
+    chatModel: onCloud ? { id: `openai/${cloud}`, name: cloud, local: false } : { id: `splash/${local}`, name: local, local: true },
     model: { name: local, id: `${local}:IQ3_XXS`, quant: 'IQ3_XXS' },
     render: phase === 'render' ? { state: 'running', startedAt: now - 32_000, step: { value: 8, max: 20 }, queued: 1 } : null,
   };
@@ -127,7 +140,7 @@ function page(full, light) {
   article{padding:11px 14px;border-bottom:1px solid ${colors.tokens.border}}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
   dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:0}dd{text-align:right;margin:0}
   .bar{display:inline-block;vertical-align:middle;width:36%;height:4px;margin-right:8px;background:linear-gradient(to right,#8cae8a 39%,#313439 39%);border-radius:2px}
-   iframe{display:block;background:transparent;width:100%;border:0}#status{height:148px}#panel{height:680px}
+   iframe{display:block;background:transparent;width:100%;border:0}#status{height:52px}#panel{height:680px}
    main.full{max-width:1160px}.full #panel{height:max(640px, calc(100dvh - 155px))}
   footer{margin-top:15px;font-size:12px} @media(max-width:690px){.panes{grid-template-columns:minmax(0,420px)}main{padding:12px 8px}}
    </style></head><body><main class="${full ? 'full' : ''}"><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
@@ -181,7 +194,7 @@ function page(full, light) {
     const send = payload => frame.contentWindow.postMessage({channel:'openchamber.sdk',v:1,...payload}, '*');
     if (message.type === 'hello') {
        const surface = frame.id === 'panel' && ${full} ? 'page' : frame.id;
-       send({type:'ready',payload:{session,surface,device,connection:{connected:true,account:null},settings:{},locale:'en',theme}}); return;
+       send({type:'ready',payload:{session,surface,device,features:{openSessionAnchor:true},connection:{connected:true,account:null},settings:{},locale:'en',theme}}); return;
     }
     if (message.type === 'resize' && frame.id === 'status') frame.style.height = message.payload.height + 'px';
     let payload;
@@ -190,6 +203,8 @@ function page(full, light) {
       const state = await response.json();
       if (message.payload.query?.surface === 'status' || String(state.stepsSeq) === message.payload.query?.steps) delete state.steps;
       payload = {status:200,body:JSON.stringify(state)};
+    } else if (message.type === 'open-session') {
+      document.querySelector('footer').textContent = 'Opened ' + message.payload.sessionId + ' at ' + message.payload.messageId;
     } else if (message.type === 'storage') {
       const {op,key,value} = message.payload;
       if (op === 'set') store.set(key,value);

@@ -4,6 +4,7 @@ import { ratesOf } from '../../shared/chart.js';
 import { isPeakAt, tariffTiers, timeTariff } from '../../shared/pricing.js';
 import { computeApiValue, resolvePrice } from '../../shared/price-resolve.js';
 import { isLocalStep, tokenWindowRate } from './speed.js';
+import { usualStart } from './reading.js';
 
 const HISTORY_PAGES = 20;
 const HISTORY_PAGE_SIZE = 100;
@@ -700,6 +701,21 @@ export function applyEvent(collector, event) {
   if (!data.sessionID && type === 'form.created' && data.form?.sessionID !== collector.id) return;
   const at = typeof event.created === 'number' ? event.created : Date.now();
 
+  // Late parts and settlements belong to the previous message. Ignore them
+  // before they can change the new step's first-output clock or close it.
+  const stream = collector.stream;
+  if (stream?.messageID && data.assistantMessageID && stream.messageID !== data.assistantMessageID &&
+      (type.startsWith('session.text.') || type.startsWith('session.reasoning.') || type.startsWith('session.tool.') ||
+       type === 'session.step.streamed' || type === 'session.step.ended' || type === 'session.step.failed')) return;
+
+  // A reasoning part can be silent. Use the provider's boundary, including
+  // a start with no deltas, rather than inferring thought from a low rate.
+  if (stream) {
+    if (type === 'session.reasoning.started' || type === 'session.reasoning.delta') stream.thinkingSince ??= at;
+    else if (type === 'session.reasoning.ended' || type.startsWith('session.text.') ||
+             type.startsWith('session.tool.') || type === 'session.step.streamed') stream.thinkingSince = null;
+  }
+
   switch (type) {
     case 'session.execution.started':
       collector.turnActive = true;
@@ -794,14 +810,11 @@ export function applyEvent(collector, event) {
       collector.status = 'streaming';
       return;
     case 'session.step.streamed':
-      if (collector.stream && (!data.assistantMessageID || collector.stream.messageID === data.assistantMessageID)) {
-        collector.stream.streamedAt = at;
-      }
+      if (stream) stream.streamedAt = at;
       return;
     case 'session.step.ended':
     case 'session.step.failed': {
       const tokens = data.tokens ? sameShape(data.tokens) : null;
-      const stream = collector.stream;
       if (tokens) {
         const output = tokens.output + tokens.reasoning;
         // A provider that reports reasoning: 0 folds the reasoning tokens into
@@ -838,7 +851,7 @@ export function applyEvent(collector, event) {
         const rate = engineTps ?? tokenWindowRate(output, ms, isLocalStep(provider, model));
         const span = engineTps ? Math.round((output / engineTps) * 1000) : ms;
         const step = {
-          id: data.assistantMessageID ?? null,
+          id: data.assistantMessageID ?? stream?.messageID ?? null,
           at: endAt,
           model,
           provider,
@@ -852,7 +865,7 @@ export function applyEvent(collector, event) {
           // figure yet, or a window too short to time.
           tps: rate === null ? null : Math.round(rate * 10) / 10,
           ttftMs: stream?.firstOutputAt && stream?.started ? Math.max(0, stream.firstOutputAt - stream.started) : null,
-          aborted: data.error?.type === 'aborted',
+          aborted: type === 'session.step.failed' || Boolean(data.error),
           measured: true,
           estReasoning,
         };
@@ -915,6 +928,7 @@ export function applyEvent(collector, event) {
  */
 function memberRate(collector, now) {
   if (collector.status !== 'streaming') return 0;
+  if (collector.stream?.engineRate > 0) return collector.stream.engineRate;
   return (charsInWindow(collector, now) / (LIVE_WINDOW_MS / 1000)) * collector.charsPerToken;
 }
 
@@ -970,6 +984,7 @@ function sample(collector, now, tree, force) {
   // at whatever rate the turn happened to end on.
   if (!last || now - last.t >= SERIES_INTERVAL_MS || (force && now > last.t)) {
     const value = Math.round(rate * 10) / 10;
+    collector.estimated = !streaming || tree.some(member => member.status === 'streaming' && !member.stream?.engineRate);
     collector.series.push({ t: now, v: value });
     if (collector.series.length > SERIES_POINTS) collector.series.splice(0, collector.series.length - SERIES_POINTS);
     addLongBucket(collector, now, value);
@@ -1079,7 +1094,7 @@ function modelRates(steps, model, provider = null) {
   return { model, input: round(x[0]), output: round(x[1]), cacheRead: round(x[2]) };
 }
 
-export function snapshot(collector, now = Date.now(), tree = [collector], priceBook = null, overrides = null) {
+export function snapshot(collector, now = Date.now(), tree = [collector], priceBook = null, overrides = null, chatModel = '') {
   const members = tree.length ? tree : [collector];
   const totals = emptyTotals();
   for (const member of members) {
@@ -1134,11 +1149,8 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
       shownSteps,
       rates,
       mainRates,
-      // The chart draws every step the meter keeps (1000 at most), and only when
-      // its sequence is stale. It reads seven fields: tokens, in, ms, tps,
-      // aborted, at and cost, plus `sub` on a subagent's step. Nothing else
-      // travels: the wire carried eleven fields for four the frame reads, which
-      // was two thirds of a 34 KB answer.
+      // Only send the thousand most recent rows when the sequence changes.
+      // The message id and its owning chat let the panel jump to a step.
       //
       // `tokens` is what the step generated (output + reasoning), `total` its
       // whole bill; `in` is the fresh input it read, `total - tokens`.
@@ -1146,6 +1158,7 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
       // This array is shared between answers, so a caller may drop the property
       // from its own answer object but never sort or cut the array itself.
       wire: shownSteps.map((step) => ({
+        ...(step.id ? { id: step.id } : {}),
         tokens: step.tokens,
         in: Math.max(0, (step.total ?? step.tokens) - step.tokens),
         ms: step.ms,
@@ -1302,6 +1315,20 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
       }
     : null;
   const status = treeStatus(collector, members);
+  const activeStream = status.subagent ? streamer?.stream : collector.stream;
+  // OpenCode can deliver step.started with the first token. While waiting
+  // for it, prefer the route the host selected over the previous step's.
+  const slash = chatModel.indexOf('/');
+  const provider = activeStream?.provider ?? (slash > 0 ? chatModel.slice(0, slash) : collector.provider);
+  const routeModel = activeStream?.model ?? (chatModel.slice(slash + 1) || collector.model);
+  const cloud = !isLocalStep(provider, routeModel) && !activeStream?.engineRate;
+  const comparing = cloud && !status.subagent && !activeStream?.firstOutputAt &&
+    (status.status === 'streaming' || (collector.turnActive && status.status === 'idle'));
+  const startKey = `${provider}/${routeModel}`;
+  if (comparing && derived.startKey !== startKey) {
+    derived.startKey = startKey;
+    derived.start = usualStart(collector.steps, provider, routeModel);
+  }
   // Every subagent still working, with its own rate: the headline adds them up,
   // the list says what makes it. Eight is enough to draw; `running` keeps the
   // true count for the "+N more" row.
@@ -1530,6 +1557,9 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
     },
     live: {
       tps: live,
+      thinkingSince: cloud && status.status === 'streaming' ? activeStream?.thinkingSince ?? null : null,
+      writing: Boolean(activeStream?.firstOutputAt && !activeStream.thinkingSince && status.status === 'streaming'),
+      ...(comparing && derived.start ? { start: derived.start } : {}),
       // What each member that is still generating streamed in the last three
       // seconds: an idle parent's final burst must not colour its subagent's
       // rate.
@@ -1548,7 +1578,7 @@ export function snapshot(collector, now = Date.now(), tree = [collector], priceB
         ? { ...lastStepRaw, sub: lastStepOwner && lastStepOwner !== collector ? lastStepOwner.id : undefined }
         : null,
       subagent: status.subagent,
-      estimated: true,
+      estimated: collector.estimated ?? true,
     },
     subagents,
     series: {

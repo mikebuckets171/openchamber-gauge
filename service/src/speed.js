@@ -12,7 +12,7 @@
 // first word, which is why the span starts at the call.
 
 /** Provider names that are a local llama.cpp engine (Splash included), as the helper asks them. */
-export const LOCAL_ENGINE_PROVIDERS = new Set(['splash', 'llama-swap', 'llama-server', 'llama.cpp']);
+export const LOCAL_ENGINE_PROVIDERS = new Set(['splash', 'splash-qwen', 'splash-meta', 'llama-swap', 'llama-server', 'llama.cpp', 'omlx']);
 /** A span shorter than this is too short to carry a rate (Token Meter's own floor). */
 export const TOKEN_WINDOW_MIN_MS = 150;
 /** No provider streams this fast; a higher rate means the window itself is broken. */

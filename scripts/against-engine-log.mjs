@@ -30,8 +30,8 @@ for (const file of [stateFile, logFile]) {
   }
 }
 
-// `Done` lines carry a time and no date; the dated lines around them say which
-// day it is, and a clock that runs backwards past midnight starts the next.
+// Splash 1.9.3 stamps its own dates. Older lines inherit the surrounding
+// log's date, advancing a day if the clock rolls past midnight.
 const done = [];
 let day = null;
 let lastClock = '';
@@ -42,7 +42,12 @@ for (const line of fs.readFileSync(logFile, 'utf8').split('\n')) {
     lastClock = dated[4];
     continue;
   }
-  const hit = /^(\d\d):(\d\d):(\d\d) Done\b.*?([\d.]+) tok\/s/.exec(line);
+  const date = /^(\d{4})-(\d\d)-(\d\d) /.exec(line);
+  if (date) {
+    day = new Date(Number(date[1]), Number(date[2]) - 1, Number(date[3]));
+    lastClock = '';
+  }
+  const hit = /^(\d\d):(\d\d):(\d\d) Done\b.*?([\d.]+) tok\/s/.exec(date ? line.slice(date[0].length) : line);
   if (!hit || !day) continue;
   const clock = `${hit[1]}:${hit[2]}:${hit[3]}`;
   if (clock < lastClock && lastClock.startsWith('23') && clock.startsWith('00')) {

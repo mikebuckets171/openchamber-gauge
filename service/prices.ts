@@ -41,9 +41,11 @@ for (const [provider, { models }] of Object.entries(PRICE_BOOK.providers)) {
  * no published price, and the page says so rather than guess.
  */
 export const resolveListPrice = (provider: string | null, model: string): ListPrice | null => {
-  const id = model.trim().toLowerCase();
-  if (!id) return null;
   const route = (provider ?? '').trim().toLowerCase();
+  const aliases: Record<string, Record<string, string>> = PRICE_BOOK.aliases.models;
+  const raw = model.trim().toLowerCase();
+  const id = Object.hasOwn(aliases, route) && Object.hasOwn(aliases[route], raw) ? aliases[route][raw] : raw;
+  if (!id) return null;
   const native = PLAN_ROUTES.get(route);
   const exact = native !== undefined
     ? EXACT.get(`${native}/${id}`)

@@ -32,7 +32,7 @@ import { tokensFromChars } from '../shared/tokens';
 import { engineFigures, gaugeWire, liveRateFor, modelKey, noteDemand, noteEnginePrefill, progressEntries, sessionKey, takeReadMs, type EngineFigure } from './gauge';
 import { listValue, resolveListPrice } from './prices';
 import { createMeter } from './src/meter.js';
-import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, plausibleRate, stepSpeed, wantsEngineFigure } from './src/speed.js';
+import { MAX_PLAUSIBLE_TOKENS_PER_SECOND, isLocalStep, plausibleRate, stepSpeed, wantsEngineFigure } from './src/speed.js';
 import { readingWindow } from './src/reading.js';
 
 /**
@@ -3420,10 +3420,16 @@ const handleSessionEvent = (body: unknown): boolean => {
  * model that actually ran. The page wins, because that is the model the chat
  * is on now, and the step is the fallback for a page that names nothing.
  */
-const chatModelReading = (): { id: string; name: string } | null => {
-  const id = chatModel || (currentModel !== '*' ? currentModel : null);
+const chatModelReading = (session: string | null): { id: string; name: string; local: boolean } | null => {
+  const route = session ? meter.modelFor(session) : null;
+  const id = chatModel || (currentModel !== '*' ? currentModel : route?.model);
   if (!id) return null;
-  return { id, name: modelDisplayName(id) };
+  // Only the host prefixes its model ID with a provider. The slash in a
+  // step's organization/model is part of the model ID, including on Splash.
+  const slash = chatModel ? chatModel.indexOf('/') : -1;
+  const provider = slash > 0 ? id.slice(0, slash) : steps.get(turnStepOrder.at(-1) ?? '')?.provider
+    || (route && route.model === id ? route.provider : null);
+  return { id, name: modelDisplayName(id), local: isLocalStep(provider, id.slice(slash + 1), engineModels) };
 };
 
 /**
@@ -3512,7 +3518,7 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
       // a ComfyUI render. Each is null when there is nothing to show. The
       // chat's own model rides with them: it is the model in play, which is
       // not the model the local engine holds.
-      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading(), reading: currentReading(now) },
+      gauge: { ...gaugeWire(sessionIdsFor(requested), now), chatModel: chatModelReading(requested), reading: currentReading(now) },
     };
   } finally {
     leaveSession();
@@ -3524,6 +3530,7 @@ const rateBody = (requested: string | null, now: number): Record<string, unknown
 const meter = createMeter({
   base: OPENCODE_URL,
   token,
+  liveRateFor,
   dataDir: process.env.OPENCHAMBER_SERVICE_DATA_DIR ?? null,
   graphKey: id => `ses_${timelineKey(id)}`,
 });
@@ -3532,10 +3539,10 @@ const meterState = async (session: string, url: URL) => {
   noteBackgroundRoot(session, Date.now());
   const state = trackSession(session);
   const model = url.searchParams.get('model');
-  if (model && model.length <= MODEL_NAME_MAX) state.chatModel = model;
+  if (model !== null && model.length <= MODEL_NAME_MAX) state.chatModel = model || null;
   noteDemand(Date.now());
   const body = await meter.read(session, url.searchParams.get('surface') === 'status',
-    url.searchParams.get('steps'), url.searchParams.get('window'));
+    url.searchParams.get('steps'), url.searchParams.get('window'), state.chatModel ?? '');
   if (!('live' in body)) return body;
   const now = Date.now();
   // Only label a meter step "engine" when the measurement belongs to its
@@ -3574,8 +3581,9 @@ const meterState = async (session: string, url: URL) => {
       ...body,
       gauge: {
         ...gaugeWire(members, now),
-        chatModel: chatModelReading(),
-        reading: currentReading(now),
+        chatModel: chatModelReading(session),
+        // Silent reasoning and text starts can precede the first character.
+        reading: body.live.thinkingSince || body.live.writing ? null : currentReading(now),
         lastTurn,
         engineTps,
         bands,

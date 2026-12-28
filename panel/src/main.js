@@ -74,6 +74,8 @@ let subsDetailOpen = false;
 let subsDetailUntil = 0;
 let subsDetailKey = '';
 let stepHover = null;
+let pinnedStep = null;
+let canAnchor = false;
 let lastDrawnAverage = null;
 let lastDrawnLimit = null;
 let lastDrawnKey = '';
@@ -150,13 +152,20 @@ function build() {
           <input class="chart-cursor" type="range" min="0" aria-label="Inspect step history" disabled>
         </div>
         <div class="steps-axis" hidden><span class="steps-start"></span><span class="steps-now"></span><span class="steps-hover" hidden></span></div>
+        <div class="drawer step-actions" inert><div>
+          <div class="step-controls">
+            <span class="step-error" id="step-error" role="status"></span>
+            <button type="button" class="chip step-clear" aria-label="Clear selection">Clear</button>
+            <button type="button" class="chip step-open" aria-describedby="step-error">Open in chat</button>
+          </div>
+        </div></div>
         <div class="legend" hidden><span><i class="swatch main"></i>session</span><span><i class="swatch sub"></i>subagent</span></div>
       </div>
     </details>
     </div>
 
     <div class="ledger-stack">
-    <details class="rail-section session-details" data-default-open>
+    <details class="rail-section session-details">
       <summary>Session details<span class="block-meta session-count"></span></summary>
       <div class="block">
         <div class="totals-grid" role="group" aria-label="Session totals"></div>
@@ -176,7 +185,7 @@ function build() {
       </div></div>
     </details>
 
-    <details class="rail-section cost">
+    <details class="rail-section cost" data-default-open>
       <summary>Cost<span class="block-meta cost-summary"></span></summary>
       <div class="block">
         <div class="block-head"><span class="block-meta">Session and subagents</span><button type="button" class="chip budget-chip" disabled>Set budget</button></div>
@@ -185,7 +194,6 @@ function build() {
           <div class="cell"><span class="cell-label">At list price</span><span class="cell-value cost-total">—</span></div>
           <div class="cell"><span class="cell-label">Billed</span><span class="cell-value cost-billed">—</span></div>
           <div class="cell"><span class="cell-label">Last turn at list</span><span class="cell-value cost-turn">—</span></div>
-          <div class="cell"><span class="cell-label">Model</span><span class="cell-value cost-model">—</span></div>
           <div class="cell"><span class="cell-label">Effective</span><span class="cell-value cost-rate">—</span></div>
         </div>
         <div class="price-note" hidden></div>
@@ -206,7 +214,6 @@ function build() {
         <button type="button" class="chip foot-copy" title="this session's numbers as a markdown table">Copy stats</button>
         <button type="button" class="chip foot-ceiling" title="the chart's ceiling: the whole tree, or this turn">Tree peak</button>
       </span>
-      <span class="foot-clock"></span>
     </div>
     </div>
   `;
@@ -226,6 +233,10 @@ function build() {
     live: app.querySelector('[data-chart="live"]'),
     liveCursor: app.querySelector('.live .chart-cursor'),
     stepCursor: app.querySelector('.steps .chart-cursor'),
+    stepActions: app.querySelector('.step-actions'),
+    stepOpen: app.querySelector('.step-open'),
+    stepClear: app.querySelector('.step-clear'),
+    stepError: app.querySelector('.step-error'),
     liveRange: app.querySelector('.live-range'),
     liveRefs: app.querySelector('.live-refs'),
     refLabels: Object.fromEntries([...app.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node])),
@@ -236,7 +247,6 @@ function build() {
     source: app.querySelector('.totals-source'),
     costTotal: app.querySelector('.cost-total'),
     costTurn: app.querySelector('.cost-turn'),
-    costModel: app.querySelector('.cost-model'),
     costRate: app.querySelector('.cost-rate'),
     costRates: app.querySelector('.cost-rates'),
     priceNote: app.querySelector('.price-note'),
@@ -244,7 +254,6 @@ function build() {
     costBilled: app.querySelector('.cost-billed'),
     budgetChip: app.querySelector('.budget-chip'),
     budgetForm: app.querySelector('.budget-form'),
-    footClock: app.querySelector('.foot-clock'),
     subsBlock: app.querySelector('.subagents'),
     subsMeta: app.querySelector('.subs-meta'),
     subsList: app.querySelector('.subs-list'),
@@ -297,18 +306,6 @@ function dateClock(ms) {
   if (!Number.isFinite(at) || at <= 0) return '';
   const date = new Date(at);
   return `${date.getDate()} ${MONTHS[date.getMonth()]} ${clock(at)}`;
-}
-
-/**
- * The reader's own clock, in their timezone and their 12/24-hour habit: the
- * locale decides both, so nothing here is configured.
- */
-function localNow() {
-  const now = new Date();
-  return `${now.toLocaleDateString(undefined, { day: 'numeric', month: 'short', weekday: 'short' })} · ${now.toLocaleTimeString(
-    undefined,
-    { hour: '2-digit', minute: '2-digit', second: '2-digit' },
-  )}`;
 }
 
 /** A per-million rate, where the interesting digits are small. */
@@ -416,7 +413,7 @@ function paintCost(data) {
   const source = cost.models?.length ? 'published' : cost.rates?.source ?? null;
   const money = api ? moneyValue : money4;
 
-  ui.costBilled.textContent = typeof cost.billed?.total === 'number' ? moneyValue(cost.billed.total) : '—';
+  ui.costBilled.textContent = cost.billed?.total === 0 ? '$0' : moneyValue(cost.billed?.total);
   const missing = cost.unpriced?.map(item => item.model || item.provider || 'unknown model') ?? [];
   ui.priceNote.textContent = missing.length ? `no published price · ${missing.join(', ')}` : '';
   ui.priceNote.hidden = !missing.length;
@@ -458,12 +455,6 @@ function paintCost(data) {
             api ? ' · API value, not the bill' : ''
           }`
         : '';
-
-  // The card's own display name, or the session's model when nothing is priced.
-  ui.costModel.textContent = cost.rates?.name || modelLabel || cost.rates?.model || '—';
-  ui.costModel.title = cost.rates
-    ? `${cost.rates.provider}/${cost.rates.model}${cost.rates.source ? ` · ${cost.rates.source}` : ''}`
-    : modelLabel || '';
 
   // A lower bound's effective rate is computed over the priced tokens only, so
   // it wears the same `~` as the total (spec D13).
@@ -939,12 +930,13 @@ function statsMarkdown(data) {
 
 // The browser handles arrows, Home, End and assistive adjustment. Only an
 // active cursor owns the readout; otherwise taps and hover keep their place.
-function cursorIndex(cursor, count) {
+function cursorIndex(cursor, count, pinned = -1) {
   const max = Math.max(0, count - 1);
   if (cursor.max !== String(max)) cursor.max = String(max);
   if (cursor.disabled !== !count) cursor.disabled = !count;
+  if (pinned >= 0 && cursor.valueAsNumber !== pinned) cursor.valueAsNumber = pinned;
   if (count && document.activeElement === cursor) return cursor.valueAsNumber;
-  if (cursor.valueAsNumber !== max) cursor.valueAsNumber = max;
+  if (pinned < 0 && cursor.valueAsNumber !== max) cursor.valueAsNumber = max;
   return null;
 }
 
@@ -1208,13 +1200,26 @@ const putText = (node, value) => { if (node.textContent !== value) node.textCont
 function stepReadout(step) {
   // In and out apart, in the order the step spent them: a step that read 90k
   // and wrote 2k is a different animal from one that read 2k and wrote 90k.
-  let text = `Step ${step.tps.toFixed(step.tps >= 100 ? 0 : 1)} tok/s${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)} in ${seconds(step.ms)}`;
+  const span = seconds(step.ms).replace(' ', '\u00a0');
+  let text = `Step ${step.tps.toFixed(step.tps >= 100 ? 0 : 1)} tok/s · ${span}${Number.isFinite(step.in) ? ` · in ${compact(step.in)}` : ''} · out ${compact(step.tokens)}`;
   const at = dateClock(step.at);
   if (at) text += ` · ${at}`;
   if (step.cost > 0) text += ` · ${money4(step.cost)}`;
   if (step.sub) text += ' · subagent';
   return text;
 }
+
+function pinStep(step) {
+  // The list rolls forward while the reader inspects a bar. Never bind a
+  // navigation action to a moving array index.
+  pinnedStep = step ?? null;
+  ui.stepError.textContent = '';
+  ui.stepActions.inert = !step;
+  ui.stepOpen.hidden = !canAnchor || !step?.id;
+}
+
+const sameStep = (step, selected) => step.sub === selected.sub &&
+  (selected.id ? step.id === selected.id : !step.id && step.at === selected.at);
 
 function cancelLandingMotion() {
   for (const animation of landingMotion) animation.cancel();
@@ -1266,13 +1271,16 @@ function drawSteps(data) {
   const all = Array.isArray(data.steps) ? data.steps : [];
   const known = data.stepsKnown ?? all.length;
   const count = stepFilter ? all.filter(step => step.sub === stepFilter).length : known;
-  ui.stepsCount.textContent = `${count} step${count === 1 ? '' : 's'}${stepFilter ? ' · subagent' : ''}`;
+  // Replacing this text on each pointer move forces a layout as soon as we
+  // measure the plot below. Leave the header and axes intact between steps.
+  putText(ui.stepsCount, `${count} step${count === 1 ? '' : 's'}${stepFilter ? ' · subagent' : ''}`);
   if (!ui.history.open) return;
   const svg = ui.stepsChart;
   const width = Math.max(140, svg.clientWidth || 300);
   const height = Math.max(84, svg.clientHeight || 84);
   const pad = 6;
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const viewBox = `0 0 ${width} ${height}`;
+  if (svg.getAttribute('viewBox') !== viewBox) svg.setAttribute('viewBox', viewBox);
   const rated = all
     .filter((step) => step.tps && step.tps > 0 && !step.aborted)
     .filter((step) => !stepFilter || step.sub === stepFilter);
@@ -1292,9 +1300,10 @@ function drawSteps(data) {
   const endIndex = rated.length - Math.round(stepPan);
   const startIndex = Math.max(0, endIndex - shownBars);
   const steps = rated.slice(startIndex, endIndex);
-  ui.stepRange.disabled = rated.length <= STEP_MIN_BARS;
-  ui.stepRange.hidden = ui.stepRange.disabled;
-  ui.stepRange.textContent = limit ? `${limit} shown` : 'All steps';
+  const fixedRange = rated.length <= STEP_MIN_BARS;
+  if (ui.stepRange.disabled !== fixedRange) ui.stepRange.disabled = fixedRange;
+  if (ui.stepRange.hidden !== fixedRange) ui.stepRange.hidden = fixedRange;
+  putText(ui.stepRange, limit ? `${limit} shown` : 'All steps');
   // What the bars depend on besides the list itself: a filter or a pan picks a
   // different slice of the same list, and the cache below must see that.
   const drawKey = `${stepFilter ?? ''}|${startIndex}|${endIndex}|${known}`;
@@ -1314,8 +1323,11 @@ function drawSteps(data) {
           : 'every step the meter keeps';
   // A list that shrank under the pointer has no bar at that index any more.
   if (stepHover !== null && stepHover >= steps.length) stepHover = null;
-  const selected = cursorIndex(ui.stepCursor, steps.length);
-  const hover = selected ?? stepHover;
+  const pinned = pinnedStep ? steps.findIndex(step => sameStep(step, pinnedStep)) : -1;
+  if (pinnedStep && pinned < 0) pinStep(null);
+  // Keep a focused range input on the same message when a new bar arrives.
+  const selected = cursorIndex(ui.stepCursor, steps.length, pinned);
+  const hover = selected ?? (pinned >= 0 ? pinned : stepHover);
   const sameWindow = limit === lastDrawnLimit && drawKey === lastDrawnKey &&
     width === lastDrawnW && height === lastDrawnH;
   if (steps.length === 0) {
@@ -1345,13 +1357,11 @@ function drawSteps(data) {
   }
   ui.stepsAxis.hidden = false;
   const firstDrawn = steps[0]?.at ?? data.stepsFrom;
-  ui.stepsStart.textContent = firstDrawn ? `start ${dateClock(firstDrawn)}` : '';
+  putText(ui.stepsStart, firstDrawn ? `start ${dateClock(firstDrawn)}` : '');
   ui.stepsStart.title = 'the first step on the chart';
   const lastDrawnAt = steps.at(-1)?.at ?? null;
-  const atRightEdge = stepPan === 0;
-  const ended = replayEnd(data.recording, data.generatedAt);
-  ui.stepsNow.textContent = atRightEdge && !ended ? `now ${dateClock(Date.now())}` : `last ${dateClock(lastDrawnAt)}`;
-  ui.stepsNow.title = atRightEdge && !ended ? 'the current time' : 'the newest step on the chart';
+  putText(ui.stepsNow, `last ${dateClock(lastDrawnAt)}`);
+  ui.stepsNow.title = 'the newest step on the chart';
   // Tokens over stream time across the bars on screen: the dashed line and the
   // label describe the same steps the chart draws.
   const totalTokens = steps.reduce((sum, step) => sum + step.tokens, 0);
@@ -1370,7 +1380,11 @@ function drawSteps(data) {
   const summary = [];
   if (peak > 0) summary.push(`peak ${Math.round(peak)}`);
   if (average > 0) summary.push(`avg ${Math.round(average)}`);
-  ui.stepsSummary.textContent = summary.join(' · ');
+  // At full scale these are often the same two numbers immediately above
+  // the heading. Keep them when the chart has its own scope or stands alone.
+  const repeated = ui.output.open && !limit && !stepFilter && ceilingMode === 'session' &&
+    Math.round(peak) === Math.round(data.rates?.peak) && Math.round(average) === Math.round(data.rates?.avg);
+  putText(ui.stepsSummary, repeated ? '' : summary.join(' · '));
   // The readout takes the axis row while a bar is under the pointer: the two
   // time labels have nothing to say about one step.
   if (hover === null) {
@@ -1733,7 +1747,7 @@ function render(data) {
   }
   ui.model.textContent = data.gauge?.chatModel?.name || modelLabel;
 
-  const quiet = (data.live?.charsPerSecond ?? 0) < 5;
+  const quiet = !(data.live?.tps > 0);
   const unavailable = streamNotice(data.stream);
   const subagents = data.subagents ?? { count: 0, running: 0, loading: 0, streaming: 0, tool: 0, active: [] };
   const activeSubs = Array.isArray(subagents.active) ? subagents.active : [];
@@ -1741,9 +1755,11 @@ function render(data) {
   const loadingSubs = subagents.loading ?? 0;
   const partialSubs = subagents.partial ?? 0;
   const historyPartial = Boolean(data.historyPartial);
-  const readingNow = data.gauge?.reading ?? null;
+  const thinking = Boolean(data.live?.thinkingSince);
+  const readingNow = thinking ? null : data.gauge?.reading ?? null;
   const doing = data.doing ?? null;
-  const activity = data.status === 'streaming' && !(data.live?.tps > 0) ? FACE_COPY.en.thinking : STATUS[data.status];
+  const activity = thinking ? FACE_COPY.en.thinking
+    : data.status === 'streaming' && quiet && !data.live?.writing ? FACE_COPY.en.working : STATUS[data.status];
   ui.statusLabel.textContent = unavailable
     || (doing ? doingWords(doing, FACE_COPY.en) : null)
     || (readingNow || (data.gauge?.prompt && quiet) ? 'reading' : activity ?? STATUS.idle);
@@ -1756,12 +1772,13 @@ function render(data) {
   }
   ui.statusLabel.classList.toggle('long-status', ui.statusLabel.textContent.length > 23);
   streamingNow = !unavailable && data.status === 'streaming' && !quiet;
-  ui.tpsSub.textContent =
-    data.status === 'streaming'
+  ui.tpsSub.textContent = unavailable ? 'live rate unavailable'
+    : thinking || readingNow || (data.gauge?.prompt && quiet) ? ''
+    : data.status === 'streaming'
       ? quiet
         ? data.live?.subagent
-          ? 'a subagent is thinking · nothing streamed in the last 3 s'
-          : 'thinking · nothing streamed in the last 3 s'
+          ? 'no subagent output in the last 3 s'
+          : 'no output in the last 3 s'
           // One live speed on screen: the subline keeps its words and drops
           // the number while the hero counts the reply's own rate.
           : data.live?.subagent
@@ -1807,21 +1824,18 @@ function render(data) {
   const lastStep = data.live?.lastStep;
   const reply = data.gauge?.lastTurn;
   const heroAvg = reply?.tokensPerSecond;
-  // One resting speed: the header leads with the reply average — the hero's
-  // own figure and words — and nothing else beside it. While a turn is in
-  // flight the hero counts something else (a live rate, seconds of a reading
-  // or a tool), so the numeric line names itself as the previous reply
-  // instead of reading as a second, competing speed.
+  // At rest the dial already gives the reply average. Keep it as a reference
+  // only while the dial is showing the next turn.
   const inFlight = data.status !== 'idle' || Boolean(data.doing)
     || Boolean(data.gauge?.reading) || Boolean(data.turn?.active);
   if (Number.isFinite(heroAvg) && heroAvg > 0) {
     const figure = `${heroAvg >= 100 ? heroAvg.toFixed(0) : heroAvg.toFixed(1)} tok/s avg`;
-    ui.lastRate.textContent = inFlight ? `Last reply ${figure}` : figure;
+    ui.lastRate.textContent = inFlight ? `Last reply ${figure}` : '';
     // The active turn's running bill and the last step's duration don't belong
     // to the previous reply. Use its receipt until the new reply lands.
     ui.lastRest.textContent = inFlight
       ? Number.isFinite(reply.tokens) ? ` · ${compact(reply.tokens)} tok` : ''
-      : typeof data.cost?.lastTurn === 'number' ? ` · ${data.cost.turnLowerBound ? '≥ ' : ''}${money4(data.cost.lastTurn)} at list` : '';
+      : '';
   } else {
     ui.lastRate.textContent = '';
     ui.lastRest.textContent = lastStep
@@ -1829,7 +1843,7 @@ function render(data) {
       : 'no finished step yet';
   }
 
-  paintCells(rowNodes, data, Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
+  paintCells(rowNodes, data, ui.grid.closest('details').open && Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
   if (!entered && !document.hidden) {
     entered = true;
     if (!replayEnd(data.recording, data.generatedAt)) enterRail();
@@ -1859,11 +1873,10 @@ function render(data) {
       values: new Map([...rowNodes].map(([key, cell]) => [key, cell.value.firstChild.textContent])),
     };
   }
-  if (readingNow) ui.tpsSub.textContent = 'reading · no output yet';
-  else if (data.gauge?.prompt && quiet) ui.tpsSub.textContent = 'reading · no output yet';
-  else if (unavailable) ui.tpsSub.textContent = 'live rate unavailable';
-  ui.sessionCount.textContent = `${compact(data.totals?.consumed)} tokens`;
-  ui.costSummary.textContent = Number.isFinite(data.cost?.billed?.total) ? `${moneyValue(data.cost.billed.total)} billed` : '';
+  ui.sessionCount.textContent = [`${compact(data.totals?.consumed)} tokens`,
+    data.totals?.prompt > 0 && `${Math.round(data.totals.cacheHitRate * 100)}% cached`].filter(Boolean).join(' · ');
+  const billed = data.cost?.billed?.total;
+  ui.costSummary.textContent = Number.isFinite(billed) ? `${billed === 0 ? '$0' : moneyValue(billed)} billed` : '';
   paintCost(data);
   paintModels(data.cost);
   paintBudget(data);
@@ -1993,6 +2006,8 @@ host.onReady((ctx) => {
   applyHostReady(ctx, document.documentElement);
   document.documentElement.dataset.pointer = ctx.device?.pointer ?? '';
   document.documentElement.dataset.device = ctx.device?.formFactor ?? '';
+  canAnchor = ctx.features?.openSessionAnchor === true;
+  if (mounted) ui.stepOpen.hidden = !canAnchor || !pinnedStep?.id;
   if (!mounted) {
     mounted = true;
     document.head.append(el('style', '', instrument));
@@ -2001,14 +2016,48 @@ host.onReady((ctx) => {
     for (const [cursor, draw] of [[ui.liveCursor, drawLive], [ui.stepCursor, drawSteps]]) {
       const inspect = () => { if (current) draw(current); };
       cursor.addEventListener('focus', inspect);
-      cursor.addEventListener('input', inspect);
+      cursor.addEventListener('input', () => {
+        if (cursor === ui.stepCursor) pinStep(drawnSteps[cursor.valueAsNumber]);
+        inspect();
+      });
       cursor.addEventListener('blur', () => {
         cursor.removeAttribute('aria-valuetext');
         inspect();
       });
     }
+    ui.stepCursor.addEventListener('keydown', event => {
+      if (!['Enter', ' ', 'Escape'].includes(event.key)) return;
+      event.preventDefault();
+      pinStep(event.key === 'Escape' ? null : drawnSteps[ui.stepCursor.valueAsNumber]);
+      if (current) drawSteps(current);
+    });
+    ui.stepClear.addEventListener('click', event => {
+      stepHover = null;
+      pinStep(null);
+      // Keep a keyboard user's place. Focusing the range on a tap or click
+      // would immediately show the bar that was just cleared.
+      if (event.detail === 0) ui.stepCursor.focus({ preventScroll: true });
+      if (current) drawSteps(current);
+    });
+    ui.stepOpen.addEventListener('click', async () => {
+      const step = pinnedStep;
+      if (!canAnchor || !sessionId || !step?.id || !drawnSteps.some(item => sameStep(item, step))) return;
+      ui.stepOpen.disabled = true;
+      ui.stepError.textContent = '';
+      try {
+        await host.openSession(step.sub || sessionId, { messageId: step.id });
+      } catch (error) {
+        if (pinnedStep === step) ui.stepError.textContent = error?.code === 'NOT_GRANTED'
+          ? 'Allow chat access in Extensions.' : 'Couldn’t open this step.';
+      } finally {
+        ui.stepOpen.disabled = false;
+      }
+    });
     ui.output.addEventListener('toggle', () => {
-      if (current) drawLive(current);
+      if (current) {
+        drawLive(current);
+        drawSteps(current);
+      }
       schedulePlots();
     });
     ui.history.addEventListener('toggle', () => {
@@ -2150,32 +2199,37 @@ host.onReady((ctx) => {
     ui.footCeiling.addEventListener('click', () => {
       ceilingMode = ceilingMode === 'session' ? 'turn' : 'session';
       ui.footCeiling.textContent = ceilingMode === 'turn' ? 'Turn peak' : 'Tree peak';
-      if (current) drawLive(current);
+      if (current) {
+        drawLive(current);
+        drawSteps(current);
+      }
     });
-    const inspectStep = (event) => {
+    const inspectStep = (event, redraw = true) => {
       if (drawnSteps.length === 0 || !(drawnSlot > 0)) return;
       const x = event.clientX - ui.stepsChart.getBoundingClientRect().left;
       const index = x < CHART_LEFT ? null : Math.min(drawnSteps.length - 1, Math.floor((x - CHART_LEFT) / drawnSlot));
       if (index === stepHover) return;
       stepHover = index;
-      if (current) drawSteps(current);
+      if (redraw && current && !pinnedStep) drawSteps(current);
     };
     ui.stepsChart.addEventListener('pointerleave', (event) => {
       if (event.pointerType === 'touch') return;
       if (stepHover === null) return;
       stepHover = null;
-      if (current) drawSteps(current);
+      if (current && !pinnedStep) drawSteps(current);
     });
     // Drag the step window back through history. The chart keeps no scrollbar:
     // the gesture is the scrollbar, and the window snaps back with the zoom.
     ui.stepsChart.addEventListener('pointerdown', (event) => {
       if (!current || drawnSteps.length === 0 || !(drawnSlot > 0)) return;
-      stepDrag = { pan: stepPan, x: event.clientX, slot: drawnSlot };
+      if (!event.isPrimary || event.button !== 0) return;
+      stepDrag = { pan: stepPan, x: event.clientX, y: event.clientY, slot: drawnSlot, moved: false };
       inspectStep(event);
       ui.stepsChart.setPointerCapture?.(event.pointerId);
     });
     ui.stepsChart.addEventListener('pointermove', (event) => {
       const distance = stepDrag ? event.clientX - stepDrag.x : 0;
+      if (stepDrag && Math.hypot(distance, event.clientY - stepDrag.y) >= 5) stepDrag.moved = true;
       if (!stepDrag || stepShown >= stepFull || Math.abs(distance) < 5) {
         if (event.pointerType !== 'touch') inspectStep(event);
         return;
@@ -2185,24 +2239,21 @@ host.onReady((ctx) => {
       stepHover = null;
       drawSteps(current);
     });
-    const endDrag = () => {
+    const endDrag = event => {
       if (!stepDrag) return;
+      if (event.type === 'pointerup' && !stepDrag.moved &&
+          Math.hypot(event.clientX - stepDrag.x, event.clientY - stepDrag.y) < 5) {
+        inspectStep(event, false);
+        const step = drawnSteps[stepHover];
+        pinStep(step && pinnedStep && sameStep(step, pinnedStep) ? null : step);
+        if (event.pointerType === 'touch') stepHover = null;
+        if (current) drawSteps(current);
+      }
       stepDrag = null;
       if (stepResetAt !== Infinity) stepResetAt = performance.now() + zoomResetMs();
     };
     ui.stepsChart.addEventListener('pointerup', endDrag);
     ui.stepsChart.addEventListener('pointercancel', endDrag);
-    // The reader's own clock at the bottom: the rail doubles as a dashboard, and
-    // a screenshot of it should say when it was taken.
-    if (ui.footClock) {
-      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      ui.footClock.title = zone ? `your time · ${zone}` : 'your time';
-      const tickClock = () => {
-        if (ui && !document.hidden) ui.footClock.textContent = localNow();
-      };
-      tickClock();
-      setInterval(tickClock, 1_000);
-    }
   }
   ui.app.dataset.surface = ctx.surface;
   cancelLandingMotion();
@@ -2225,9 +2276,7 @@ host.onSession((session) => {
   stableReadings = null;
   ui.app.setAttribute('data-still', '');
   for (const section of ui.app.querySelectorAll('.rail-section')) {
-    section.open = Boolean(nextSession) && (
-      section.hasAttribute('data-default-open') || (ui.app.dataset.surface === 'page' && section.matches('.cost'))
-    );
+    section.open = Boolean(nextSession) && section.hasAttribute('data-default-open');
   }
   ui.model.textContent = modelLabel;
   ui.model.title = sessionTitle;
@@ -2260,6 +2309,8 @@ host.onSession((session) => {
   // never let the idle skip compare against the previous session's drawing.
   lastDrawnKey = '';
   stepHover = null;
+  stepDrag = null;
+  pinStep(null);
   liveHovering = stepHovering = false;
   zoomResetAt = stepResetAt = 0;
   liveHoverX = null;

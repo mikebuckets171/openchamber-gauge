@@ -1,14 +1,65 @@
 // Drive the shipped bundles through the SDK bridge at desktop and touch sizes.
 import assert from 'node:assert/strict';
 import { chromium, webkit } from 'playwright-core';
-import { startPreview } from './mount-preview.mjs';
+import { example, startPreview } from './mount-preview.mjs';
 
 const { url, server } = await startPreview();
 const browser = process.env.GAUGE_TEST_BROWSER === 'webkit'
   ? await webkit.launch({ headless: true })
-  : await chromium.launch({ channel: 'chrome', headless: true });
+  : await chromium.launch({ channel: 'chrome', headless: true, args: ['--mute-audio'] });
 const errors = [];
+
+async function checkStripHold(subagent) {
+  const page = await browser.newPage({ viewport: { width: 900, height: 850 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  page.on('pageerror', error => errors.push(error.message));
+  const parentEnd = Date.now() - 3000;
+  let failedPoll = false, end = 0;
+  try {
+    await page.route('**/sample?**', route => {
+      if (failedPoll) return route.fulfill({ json: { ok: false, error: 'Temporary outage' } });
+      const state = example(end ? 'done' : 'write', Date.now(), end || parentEnd);
+      // The parent receipt is already present during its child's last step.
+      // A failed turn with no output still has the previous reply's receipt.
+      state.gauge.lastTurn.endedAt = subagent ? parentEnd : parentEnd - 60_000;
+      if (subagent && !end) {
+        state.turn.active = false;
+        state.live.subagent = true;
+      }
+      if (!subagent && end) state.status = 'failed';
+      return route.fulfill({ json: state });
+    });
+    await page.goto(url);
+    const strip = page.frameLocator('#status');
+    await strip.locator('.state').filter({ hasText: /writing/i }).waitFor();
+    // The guest paints first. The host applies its ResizeObserver message
+    // asynchronously, so establish the working height before failing a poll.
+    await page.waitForFunction(() => document.querySelector('#status').contentWindow.innerHeight === 102);
+    const root = strip.locator('.strip');
+    await root.evaluate(el => {
+      window.folds = [];
+      new MutationObserver(() => window.folds.push(Date.now())).observe(el, { attributeFilter: ['data-compact'] });
+    });
+    if (!subagent) {
+      failedPoll = true;
+      await strip.locator('.state').filter({ hasText: 'Temporary outage' }).waitFor();
+      assert.deepEqual(await root.evaluate(el => [innerHeight, Math.ceil(el.getBoundingClientRect().height) + 2]), [102, 102]);
+      failedPoll = false;
+      await strip.locator('.state').filter({ hasText: /writing/i }).waitFor();
+    }
+    end = Date.now();
+    await strip.locator('[data-compact] .recap').waitFor({ timeout: 9500 });
+    const folds = await root.evaluate(() => window.folds);
+    assert.equal(folds.length, 1);
+    assert.ok(folds[0] - end >= 7900 && folds[0] - end < 9000, `strip folded after ${folds[0] - end} ms`);
+  } finally {
+    await page.close();
+  }
+}
+
 try {
+  await Promise.all([checkStripHold(false), checkStripHold(true)]);
+  console.log('PASS no collapse on a missed poll; eight-second hold after a failure or the final subagent');
   for (const phone of [false, true]) {
     const page = await browser.newPage({ viewport: { width: phone ? 320 : 900, height: 850 },
       hasTouch: phone, reducedMotion: phone ? 'reduce' : 'no-preference' });
@@ -16,6 +67,13 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(() => {
       const probe = window.gaugeMotionProbe = { handoffs: 0, receipts: 0, readings: 0 };
+      window.addEventListener('message', event => {
+        if (!probe.refuse || event.data?.type !== 'open-session') return;
+        event.stopImmediatePropagation();
+        probe.refuse = false;
+        event.source.postMessage({channel:'openchamber.sdk',v:1,type:'result',id:event.data.id,
+          ok:false,code:'NOT_GRANTED',error:'Not granted'}, '*');
+      }, true);
       const animate = Element.prototype.animate;
       Element.prototype.animate = function (...args) {
         if (this.matches('.state, .notice')) probe.handoffs++;
@@ -23,6 +81,7 @@ try {
         return animate.apply(this, args);
       };
       window.addEventListener('message', event => {
+        if (event.data?.type === 'ready') probe.ready = event.data;
         if (event.data?.type === 'result' && event.data.payload?.body) {
           probe.readings++;
           probe.seriesLength = JSON.parse(event.data.payload.body).series?.v?.length;
@@ -53,7 +112,7 @@ try {
         const box = el.getBoundingClientRect();
         return { width: box.width, height: box.height, backing: el.width / devicePixelRatio };
       });
-      if (view === status) assert.deepEqual([dialBounds.width, dialBounds.height], [92, 54]);
+      if (view === status) assert.equal(Math.round(dialBounds.width), phone ? 85 : 92);
       else {
         assert.equal(dialBounds.backing, 270);
         assert.ok(dialBounds.width <= 270 && dialBounds.width > 240);
@@ -74,6 +133,24 @@ try {
       }
       assert.equal(await view.locator('.hero').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       assert.equal(await view.locator('body').evaluate(() => window.gaugeMotionProbe.handoffs), 0);
+      assert.equal(await view.getByRole('group', { name: 'Session totals' }).count(), 0);
+    }
+    await rail.locator('.live[open] [data-role="live-line"]').waitFor();
+    const bars = rail.locator('.steps[open] [data-bar="step"]');
+    assert.equal(await bars.count(), 14);
+    assert.ok(await bars.last().locator('[data-segment]').count() > 1);
+    assert.equal(await rail.locator('.cost').evaluate(el => el.open), true);
+    assert.equal(await rail.locator('.session-details').evaluate(el => el.open), false);
+    assert.match(await rail.locator('.session-count').innerText(), /tokens · \d+% cached/);
+    assert.equal(await rail.locator('.foot-clock, .cost-model').count(), 0);
+    await statusFrame.waitForFunction(() => Math.abs(innerHeight - Math.ceil(document.querySelector('#root').offsetHeight) - 2) <= 1);
+    const initialHeight = await statusFrame.evaluate(() => innerHeight);
+    assert.equal(initialHeight, phone ? 120 : 102);
+    const origin = await status.locator('.value').boundingBox();
+    await rail.locator('.session-details > summary').click();
+    await status.locator('.hero').focus();
+    await page.keyboard.press('Enter');
+    for (const view of [status, rail]) {
       const grid = view.getByRole('group', { name: 'Session totals' });
       await grid.locator('.cell-label').last().waitFor();
       assert.deepEqual(await grid.locator('.cell-label:visible').allTextContents(),
@@ -82,24 +159,16 @@ try {
     }
     assert.deepEqual(await status.locator('.totals-grid .cell-value').allTextContents(),
       await rail.locator('.totals-grid .cell-value').allTextContents());
-    await rail.locator('.live[open] [data-role="live-line"]').waitFor();
-    const bars = rail.locator('.steps[open] [data-bar="step"]');
-    assert.equal(await bars.count(), 14);
-    assert.ok(await bars.last().locator('[data-segment]').count() > 1);
-    assert.equal(await rail.locator('.cost').evaluate(el => el.open), false);
-    await statusFrame.waitForFunction(() => Math.abs(innerHeight - Math.ceil(document.querySelector('#root').offsetHeight) - 2) <= 1);
-    const initialHeight = await statusFrame.evaluate(() => innerHeight);
-    const origin = await status.locator('.value').boundingBox();
-    const belowGrid = await status.locator('.totals-grid').evaluate(el => innerHeight - el.getBoundingClientRect().bottom);
-    assert.ok(belowGrid >= 0 && belowGrid < 20, `Unused space below the counters: ${belowGrid}px`);
-    await status.locator('.hero').focus();
-    await page.keyboard.press('Enter');
+    await statusFrame.waitForFunction(() => {
+      const gap = innerHeight - document.querySelector('#root').shadowRoot.querySelector('.totals-grid').getBoundingClientRect().bottom;
+      return gap >= 0 && gap < 20;
+    });
     await status.getByRole('button', { name: /Took 48s/ }).click();
     await status.getByText('5.4s reading · 3.6s waiting · 29s writing · 10s tools').waitFor();
     assert.equal(await status.getByText('Engine speed', { exact: true }).isVisible(), false);
     await statusFrame.waitForFunction(h => innerHeight > h + 80 && document.body.scrollHeight <= innerHeight + 1, initialHeight);
     await fact(status, 'model').getByRole('button').click();
-    await fact(status, 'model').getByText('At list price', { exact: true }).waitFor();
+    await status.locator('.price-line').filter({ hasText: /At list price.*≥ .*billed/ }).waitFor();
     assert.equal(await fact(status, 'reply').locator('button').getAttribute('aria-expanded'), 'false');
     await fact(status, 'memory').getByRole('button').click();
     await status.getByText('48.0 GiB', { exact: true }).waitFor();
@@ -119,7 +188,7 @@ try {
     // and Reduce Motion parks it at rest.
     await pick('Read (no %)');
     for (const view of [status, rail]) {
-      await view.getByText('reading prompt', { exact: true }).waitFor();
+      await view.locator('.state').filter({hasText:/^reading prompt$/}).waitFor();
       assert.equal(await view.locator('.unit').innerText(), 's');
       assert.match(await view.locator('.value').innerText(), /^\d+$/);
       assert.equal(/last step/i.test(await view.locator('.state').innerText()), false);
@@ -164,7 +233,7 @@ try {
     }
     // D3: at rest every digit is one glyph in its own window, with no ghost.
     await pick('Finish');
-    await status.getByText('Last reply', { exact: true }).waitFor();
+    await status.locator('.state').filter({hasText:'Last reply'}).waitFor();
     for (const view of [status, rail]) {
       const cells = await view.locator('.value').evaluate(async el => {
         const read = () => ({
@@ -311,7 +380,7 @@ try {
     }
     await pick('Run tool');
     // The big number counts the tool's seconds, so the words only name it.
-    await status.getByText('Running shell', { exact: true }).waitFor();
+    await status.locator('.state').filter({hasText:/^Running shell$/}).waitFor();
     await status.locator('.value').filter({ hasText: /^12$/ }).waitFor();
     await rail.locator('.status-label').filter({ hasText: 'Running shell' }).waitFor();
     // D6: a tool recolours only its own stretch; the writing before it stays blue.
@@ -361,8 +430,9 @@ try {
     // Reduce Motion is a finished still, so the row is simply there.
     if (!phone) assert.ok(gridMove.jump <= 8, `the counter grid jumped ${gridMove.jump}px in one frame`);
     assert.ok(gridMove.moved > 20, `the grid moved ${gridMove.moved}px`);
-    await status.getByText('Last reply', {exact:true}).waitFor();
-    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
+    await status.locator('.state').filter({hasText:'Last reply'}).waitFor();
+    await rail.locator('.value.stale').filter({hasText:'45.9'}).waitFor();
+    assert.equal(await rail.locator('.last-rate').innerText(), '');
     for (const view of [status, rail]) {
       // The landed turn's digits freeze at its final average, muted, until the
       // next turn starts; the needle sweeps back to zero.
@@ -468,12 +538,13 @@ try {
     const foldedAt = await railFrame.evaluate(() => window.gaugeMotionProbe.readings);
     await railFrame.waitForFunction(n => window.gaugeMotionProbe.readings > n, foldedAt);
     assert.equal(await rail.locator('.live').evaluate(el => el.open), false);
+    await rail.locator('.steps-summary').filter({ hasText: 'peak 97 · avg 47' }).waitFor();
     await rail.locator('.live > summary').click();
-    await rail.getByText('45.9 tok/s avg', { exact: true }).waitFor();
+    await rail.locator('.steps-summary').waitFor({state:'hidden'});
+    await rail.locator('.value.stale').filter({hasText:'45.9'}).waitFor();
     await rail.locator('.live-range').focus();
     await page.keyboard.press('Enter');
     await rail.locator('.axis-from').getByText('5 min ago', { exact: true }).waitFor();
-    await rail.locator('.cost > summary').click();
     await railFrame.waitForFunction(() => document.querySelector('.cost-total').innerText.startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-total').innerText()).startsWith('≥ $'));
     assert.ok((await rail.locator('.cost-billed').innerText()).startsWith('$'));
@@ -494,7 +565,7 @@ try {
     await rail.locator('.budget-chip[aria-expanded="false"]').waitFor();
     await limits.click();
     assert.equal(await amount.inputValue(), '1.25');
-    await rail.getByRole('button', { name: 'Clear', exact: true }).click();
+    await rail.locator('.budget-form').getByRole('button', { name: 'Clear', exact: true }).click();
     await limits.filter({ hasText: 'Set budget' }).waitFor();
     for (const [section, readout] of [['.live', '.axis-peak'], ['.steps', '.steps-hover']]) {
       const cursor = rail.locator(section).getByRole('slider');
@@ -511,6 +582,87 @@ try {
       assert.equal(left[0], right[0] - 1, `${section} cursor: ${right} → ${left}`);
       await cursor.blur();
     }
+    // A tap pins a bar even when the pointer leaves. Only the button navigates.
+    const chartSteps = rail.locator('[data-chart="steps"]');
+    const chartWidth = (await chartSteps.boundingBox()).width;
+    const choose = async x => {
+      const options = {position: { x, y: 30 }};
+      if (phone) await chartSteps.tap(options); else await chartSteps.click(options);
+      await page.mouse.move(0, 0);
+    };
+    await rail.locator('.step-clear').click();
+    await choose(chartWidth - 5);
+    const go = rail.getByRole('button', { name: 'Open in chat' });
+    await go.waitFor();
+    assert.match(await rail.locator('.steps-hover').innerText(), /^Step 47\.8 tok\/s/);
+    assert.doesNotMatch(await page.locator('footer').innerText(), /^Opened/);
+    await go.click();
+    await page.locator('footer').filter({hasText:'Opened ses_preview at msg_ses_preview_14'}).waitFor();
+    await choose(34);
+    await go.click();
+    await page.locator('footer').filter({hasText:'Opened ses_preview_child at msg_ses_preview_child_0'}).waitFor();
+    if (phone) assert.ok((await go.boundingBox()).height >= 44);
+    // A host without message anchoring must still allow inspection. A refusal
+    // should leave both the selected bar and the rest of the meter usable.
+    const anchorSupport = enabled => page.evaluate(on => {
+      const panel = document.querySelector('#panel').contentWindow;
+      const ready = panel.gaugeMotionProbe.ready;
+      panel.postMessage({ ...ready, payload: { ...ready.payload, features: on ? { openSessionAnchor: true } : {} } }, '*');
+    }, enabled);
+    await anchorSupport(false);
+    await go.waitFor({state:'hidden'});
+    assert.match(await rail.locator('.steps-hover').innerText(), /subagent/);
+    await anchorSupport(true);
+    await go.waitFor();
+    await page.evaluate(() => { window.gaugeMotionProbe.refuse = true; });
+    await go.click();
+    await rail.getByText('Allow chat access in Extensions.').waitFor();
+    assert.ok(await go.isEnabled());
+    if (phone) await rail.locator('.step-clear').tap();
+    else await rail.locator('.step-clear').click();
+    await rail.locator('.steps-hover').waitFor({state:'hidden'});
+    const stepCursor = rail.locator('.steps .chart-cursor');
+    await stepCursor.press('Enter');
+    await go.waitFor();
+    await stepCursor.press('Escape');
+    await go.waitFor({state:'hidden'});
+    // New history can arrive in front of the focused step. Moving the
+    // selection with the message keeps both the readout and action correct.
+    await stepCursor.press('End');
+    await stepCursor.press('ArrowLeft');
+    const selectedText = await stepCursor.getAttribute('aria-valuetext');
+    const selectedIndex = Number(await stepCursor.inputValue());
+    await page.route('**/sample?**', async route => {
+      const response = await route.fetch({maxRetries: 1}), sample = await response.json();
+      const earlier = {...sample.steps[0], at: sample.steps[0].at - 5000};
+      delete earlier.id;
+      sample.steps.unshift(earlier);
+      sample.stepsKnown++;
+      sample.stepsSeq++;
+      await route.fulfill({json: sample});
+    });
+    await railFrame.waitForFunction(() => document.querySelectorAll('.steps [data-bar="step"]').length === 16);
+    assert.equal(Number(await stepCursor.inputValue()), selectedIndex + 1);
+    assert.equal(await stepCursor.getAttribute('aria-valuetext'), selectedText);
+    await go.click();
+    await page.locator('footer').filter({hasText:'Opened ses_preview at msg_ses_preview_13'}).waitFor();
+    // Older rows without a message ID are inspectable, with no link. When
+    // the inspected row disappears its actions must go away too.
+    await stepCursor.press('Home');
+    await rail.locator('.step-actions:not([inert]) .step-clear').waitFor();
+    assert.match(await rail.locator('.steps-hover').innerText(), /subagent/);
+    assert.equal(await go.count(), 0);
+    await page.unrouteAll({behavior:'wait'});
+    await rail.locator('.step-actions[inert]').waitFor({state:'attached'});
+    await stepCursor.blur();
+    if (!phone) {
+      const box = await chartSteps.boundingBox();
+      await page.mouse.move(box.x + 40, box.y + 30);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 90, box.y + 30, {steps:4});
+      await page.mouse.up();
+      assert.equal(await go.count(), 0, 'a drag must not select a step');
+    }
     await rail.locator('.steps > summary').click();
     await rail.getByRole('button', { name: '1 subagent', exact: true }).click();
     await rail.getByText('Check the totals', { exact: true }).click();
@@ -519,6 +671,28 @@ try {
     await railFrame.waitForFunction(() => document.querySelectorAll('.steps [data-bar="step"]').length === 5);
 
     await status.locator('.hero').click();
+    await pick('Cloud start');
+    await status.locator('.state').filter({hasText: 'reading prompt · usually 2s'}).waitFor();
+    await status.locator('.hero').click();
+    await status.locator('.price-line').filter({hasText:'≈ $13.63 · $0 billed'}).waitFor();
+    await fact(status, 'memory').locator('button').waitFor({state:'hidden'});
+    assert.equal(await fact(status, 'memory').getByRole('button').count(), 0);
+    assert.ok(await status.locator('.state').evaluate(el => el.scrollWidth <= el.clientWidth));
+    await pick('Slow start');
+    await status.locator('.state').filter({hasText:'Slower than usual'}).waitFor();
+    await pick('Think');
+    for (const view of [status, rail]) {
+      await view.locator('.state').filter({hasText:/^thinking$/}).waitFor();
+      assert.equal(await view.locator('.unit').innerText(), 's');
+    }
+    const finishAt = Date.now();
+    await pick('Finish');
+    await statusFrame.waitForFunction(() => document.querySelector('#root').shadowRoot.querySelector('[data-compact]'), null, {timeout: 10_000});
+    assert.ok(Date.now() - finishAt >= 7900, 'the landing must remain up for eight seconds');
+    assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'true');
+    await status.locator('.hero').click();
+    await statusFrame.waitForFunction(() => innerHeight === 52);
+    assert.match(await status.locator('.recap').innerText(), /48s · 1\.3k tokens/);
     // The reply can finish just as a render takes the dial. Its green crest
     // must not mask the render's own percentage.
     await pick('Compact');
@@ -535,7 +709,7 @@ try {
     assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'false');
     await pick('Replay');
     await rail.locator('.axis-to').getByText('ended').waitFor();
-    await status.locator('.win').filter({hasText:'ended'}).waitFor();
+    await status.locator('[data-compact] .recap').waitFor();
     // A reopened recording shows the resting picture at once, with no sweep.
     const replayDial = await statusFrame.evaluate(() =>
       document.querySelector('#root').shadowRoot.querySelector('canvas.dial').__gaugeDial());
@@ -561,13 +735,15 @@ try {
       series.v = Array(keep).fill(0);
       await route.fulfill({ json: state });
     });
-    await statusFrame.waitForFunction(() => {
+    await rail.locator('.live > summary').click();
+    await railFrame.waitForFunction(() => {
       if (window.gaugeMotionProbe.seriesLength !== 8) return false;
-      const canvas = document.querySelector('#root').shadowRoot.querySelector('canvas.trace');
+      const canvas = document.querySelector('.gauge-face').shadowRoot.querySelector('canvas.trace');
       const x = Math.round(canvas.width * .12);
       const column = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
       return column.some((value, i) => i % 4 === 3 && value > 0);
     });
+    await rail.locator('.live > summary').click();
     await page.unrouteAll({ behavior: 'wait' });
     // The new model's short step can't inherit the old receipt's engine rate.
     let connected = true;
@@ -582,27 +758,32 @@ try {
       }
       await route.fulfill({json:state});
     });
-    await status.getByText('too short to rate', {exact:true}).waitFor();
+    await status.locator('.recap').filter({hasText:'too short to rate'}).waitFor();
     // The frozen turn average stays; the nulled engine figure is not inherited.
     assert.equal(await status.locator('.value').innerText(), '45.9');
     connected = false;
-    await status.getByText('reconnecting', {exact:true}).waitFor();
+    await status.locator('.state').filter({hasText:'reconnecting'}).waitFor();
     assert.equal(await status.locator('.value').innerText(), '—');
     await rail.locator('.status-label').getByText('reconnecting', {exact:true}).waitFor();
     assert.equal(await rail.locator('.value').innerText(), '—');
     await selectSession(null);
     await rail.getByText('No session open').waitFor();
-    await status.getByText('Open a chat to read its usage.').waitFor();
+    await status.locator('.recap').filter({hasText:'Open a chat to read its usage.'}).waitFor();
+    await statusFrame.waitForFunction(() => {
+      const e = document.querySelector('#root').shadowRoot.querySelector('.recap');
+      return e.clientWidth > 0 && e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight;
+    });
     assert.equal(await status.locator('.hero').getAttribute('aria-expanded'), 'false');
     assert.equal(await status.locator('.totals-grid').isVisible(), false);
     assert.equal(await status.locator('.receipt').isVisible(), false);
     assert.equal(await rail.locator('details[open]').count(), 0);
     await page.unrouteAll({ behavior: 'wait' });
     await selectSession({id:'ses_another', model:'splash/test'});
-    await status.getByRole('group', { name: 'Session totals' }).waitFor();
-    await rail.locator('.totals-grid .cell-value').first().filter({hasText:'18k'}).waitFor();
+    await status.locator('.recap').filter({hasText:'48s'}).waitFor();
+    await rail.locator('.totals-grid .cell-value').first().filter({hasText:'18k'}).waitFor({ state: 'attached' });
     assert.equal(await rail.locator('.rail-section[open]').count(), 3);
-    assert.equal(await rail.locator('.cost').evaluate(el => el.open), false);
+    assert.equal(await rail.locator('.cost').evaluate(el => el.open), true);
+    assert.equal(await rail.locator('.session-details').evaluate(el => el.open), false);
     assert.equal(await bars.count(), 14);
     await page.goto(new URL('full?theme=light', url).href);
     await rail.locator('.meter[data-surface="page"] .live [data-role="live-line"]').waitFor();
@@ -612,6 +793,7 @@ try {
     assert.equal(await rail.locator('.meter[data-surface="page"]').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
     if (!phone) {
       await page.setViewportSize({width: 768, height: 850});
+      await rail.locator('.session-details > summary').click();
       await rail.locator('.session-details .cell-share').first().waitFor();
       assert.ok(await rail.locator('.session-details .cell').evaluateAll(cells =>
         cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1)), 'the shares must fit the narrow ledger column');
@@ -641,7 +823,7 @@ try {
       });
       await page.goto(url);
       await rail.locator('.axis-to').getByText('ended').waitFor();
-      await status.locator('.win').filter({ hasText: 'ended' }).waitFor();
+      await status.locator('[data-compact] .recap').filter({ hasText: '48s' }).waitFor();
       for (const view of [rail, status]) {
         await view.locator('canvas.dial').evaluate(async dial => {
           const shadow = dial.getRootNode();

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path'
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const TOKEN = 'regression-token';
@@ -26,6 +26,20 @@ const check = (name, cond, extra = '') => {
 };
 /** Every service this script starts, so a failure cannot leave one running. */
 const started = [];
+{
+  const log = path.join(root, 'mixed.log'), state = path.join(root, 'mixed.json');
+  fs.writeFileSync(log, [
+    '2026-12-24T23:59:58 server', '23:59:59 Done · 42.1 tok/s',
+    '00:00:01 Done · 51.2 tok/s', '2026-12-27 00:00:02 Done · 63.4 tok/s',
+  ].join('\n'));
+  const sessions = [42.1, 51.2, 63.4].map((tps, i) => ({ lastTurn: {
+    endedAt: new Date(['2026-12-24T23:59:59', '2026-12-25T00:00:01', '2026-12-27T00:00:02'][i]).getTime(),
+    lastStep: { source: 'engine', tps },
+  } }));
+  fs.writeFileSync(state, JSON.stringify({ sessions }));
+  const output = execFileSync(process.execPath, ['scripts/against-engine-log.mjs', '--log', log, '--state', state], { encoding: 'utf8' });
+  check('mixed Splash log dates and midnight rollover', output.includes('3 of 3 engine figures'));
+}
 process.on('exit', () => { for (const child of started) try { child.kill(); } catch { /* already gone */ } });
 
 const listen = async (handler) => {

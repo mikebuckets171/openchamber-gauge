@@ -147,7 +147,7 @@ export function mountDial(canvas, root, scaleLabel) {
     if (phase === 'writing') return speed / Math.max(1, ceiling);
     // An indeterminate reading's needle breathes with the travelling band; a
     // percentage reading parks on its share.
-    if (phase === 'reading') return shown + (banding() ? breathe() : 0);
+    if (phase === 'reading' || phase === 'thinking') return shown + (banding() ? breathe() : 0);
     if (phase === 'render') return shown;
     if (phase === 'idle') return Number.isFinite(wave) ? landFrom : 0;
     return 0;
@@ -161,7 +161,7 @@ export function mountDial(canvas, root, scaleLabel) {
   // the band from popping at the start of a pass.
   const BAND_MS = 1800, BAND_FADE_MS = 250, BAND_IN_MS = 150;
   const BAND_SIGMA = .05, BAND_GLOW = .35;
-  const banding = () => phase === 'reading' && indeterminate && !reducedMotion.matches && !booting();
+  const banding = () => indeterminate && !reducedMotion.matches && !booting();
   let bandStart = null;
   const bandTime = ts => Math.max(0, ts - (bandStart ?? ts)) % (BAND_MS + BAND_FADE_MS);
   const bandAt = ts => {
@@ -190,7 +190,7 @@ export function mountDial(canvas, root, scaleLabel) {
   const targetHue = () => phase === 'reading' || phase === 'chase-read' ? palette.arc.read
     : phase === 'tool' ? palette.arc.tool : phase === 'render' ? palette.arc.render
       : phase === 'waiting' ? palette.warning : phase === 'failed' ? palette.error : palette.arc.write;
-  const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'render' ? 1 : 0);
+  const targetLight = () => (booting() || phase === 'writing' || phase === 'reading' || phase === 'thinking' || phase === 'render' ? 1 : 0);
   /** How far round the arc is lit right now. It ends at the needle: a lit arc
    *  that ran past it read as a second, faster speed. */
   function litNow() {
@@ -237,7 +237,7 @@ export function mountDial(canvas, root, scaleLabel) {
         a = Math.max(arcLevel(f), Math.max(tint, Math.exp(-d * d) * dissolve.fade) * (1 - p));
       } else if (lit > 0) {
         a = arcLevel(f);
-      } else if (indeterminate && phase === 'reading') {
+      } else if (indeterminate) {
         // Reduce Motion holds the dim amber arc: no band, and the needle rests.
         a = tint;
       }

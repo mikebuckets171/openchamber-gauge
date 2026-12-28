@@ -157,6 +157,28 @@ describe('a compaction runs from its started event to its ended one', () => {
   });
 });
 
+test('late output and end events cannot start or finish a different message', () => {
+  const c = fresh();
+  const current = { assistantMessageID: 'current' };
+  const old = { assistantMessageID: 'previous' };
+  const tokens = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
+  applyEvent(c, event('session.step.started', 1_000, { ...current, started: 900, model: { id: 'x', providerID: 'openai' } }));
+  applyEvent(c, event('session.reasoning.started', 1_200, old));
+  applyEvent(c, event('session.text.delta', 1_300, { ...old, delta: 'old text' }));
+  expect(c.ttftMs).toBeNull();
+  expect(c.chars).toHaveLength(0);
+  applyEvent(c, event('session.step.ended', 1_400, { ...old, tokens }));
+  applyEvent(c, event('session.step.failed', 1_500, old));
+  expect(c.status).toBe('streaming');
+  expect(c.steps).toHaveLength(0);
+  applyEvent(c, event('session.reasoning.started', 2_200, current));
+  applyEvent(c, event('session.reasoning.ended', 2_300, old));
+  expect(snapshot(c, 2_400, [c]).live.thinkingSince).toBe(2_200);
+  applyEvent(c, event('session.step.ended', 3_000, { ...current, tokens }));
+  expect(c.steps).toHaveLength(1);
+  expect(c.lastStep).toMatchObject({ id: 'current', ttftMs: 1_300 });
+});
+
 describe('a cloud or local step\'s token rate in the collector', () => {
   const stepRun = (provider: string, streamEnd: number) => {
     const c = fresh();

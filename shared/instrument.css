@@ -5,10 +5,10 @@
    code reads the resolved values once per theme change, never per frame.
    Error and warning stay the host's --oc-error / --oc-warning. */
 :root, :host {
-  --g-write: #0a84c6;
+  --g-write: #0874ae;
   --g-step: #076694;
   --g-step-sub: #6041a8;
-  --g-read: #b86e00;
+  --g-read: #a26000;
   --g-tool: #7a4fe0;
   --g-land: #1f9d5a;
   --g-land-ink: #146942;

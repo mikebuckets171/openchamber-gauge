@@ -43,17 +43,30 @@ tokens it wrote.</td>
 </tr>
 </table>
 
-**Glance first, tap for the rest.** Tap the dial to open
-**Took** (the reply's time cut into reading, waiting, writing and tools),
-**Model** (billing and cache) and **Memory** (Mac pressure, which shows its own
-row when it turns amber or red). The receipt moves into **Took** while the
-details are open.
+**Work Status** rests on one line. Leave the Gauge section expanded in
+OpenChamber: the dial and trace grow when a turn starts, stay up through tool
+calls, then shrink eight seconds after the reply finishes. Collapsing the
+host section stops live updates.
 
-**The rail** has the large dial, **Output history**, **Step history** and
-**Session details**. Zoom with the range buttons or by scrolling. Tap a chart
-or tab to it and use the arrow keys to inspect readings. Pick a subagent to
-filter its steps. **Cost** separates
-what you were billed from list price.
+Tap the dial to see **Took** (reading, waiting, writing and tools), **Model**,
+the price and eight session totals. The details stay open until you tap again
+or switch chats. **Memory** appears in local chats on Mac. Amber or red
+pressure gets a row even with details closed, including in cloud chats.
+
+**Cloud starts** show the usual wait once this chat has five timed steps on
+the same provider and model. Gauge uses the median of the last 50 qualifying
+steps. **Slower than usual** appears at or above the 90th percentile and at least a
+second above the median. There is no alert. A reasoning event switches the
+dial to **Thinking**, with elapsed seconds, until text or a tool takes over.
+
+**The rail** opens **Output history**, **Step history** and **Cost**.
+**Session details** starts closed with a token and cache summary. Zoom with
+the range buttons or by scrolling. Pick a subagent to filter its steps.
+Tap a bar or use the arrow keys to inspect its speed and time. Clear the
+selection with **Clear** or Escape. **Open in chat** goes to the message in
+the owning chat, including a subagent's. It appears when OpenChamber supports
+message links and the step has a message ID. Opening a chat leaves the
+full-screen page; if a message was removed, the host opens the chat at the end.
 
 **On the phone**, Gauge is a tab in the workspace drawer and a full-screen page
 under the sessions list's **More** menu.
@@ -70,13 +83,13 @@ or URL**, and choose **Add**:
 https://github.com/mikebuckets171/openchamber-gauge
 ```
 
-Approve Gauge when it asks: that approval is what lets the service read your
-sessions, and what makes OpenChamber hand it the address to read them from. The
-extension also asks once to add its plugin to OpenChamber's OpenCode, which is
-how the prompt reading works; without it, everything else still shows. Approving
-an earlier Gauge again keeps its numbers — 1.0 reads the file the earlier one
-wrote and moves them where 1.0 keeps them. The built JavaScript files are in the
-repository, so a Git install needs no dependency install and no build.
+Approve Gauge when it asks. Version 3.3 adds the `sessions` permission for
+**Open in chat**. The existing service approval lets Gauge read the local
+OpenCode feed. Gauge also asks once to add its plugin to OpenChamber's
+OpenCode. The plugin supplies local prompt progress and engine speed.
+Without it, Gauge uses elapsed time and an estimated live rate. Approving an
+update keeps your saved readings. The repository includes the built JavaScript,
+so a Git install needs no dependency install or build.
 
 Then turn **Gauge** on under **Work Status → Choose sections**, or select
 **Gauge** in the rail to open the full meter.
@@ -95,8 +108,10 @@ Then turn **Gauge** on under **Work Status → Choose sections**, or select
 
 **Live speed** is the local engine's own counter while a reply streams: oMLX's
 per-request rows (matched to this reply by its `X-oMLX-Request-ID`, so a second
-chat on the same engine never mixes in), Splash's decode batches in `/metrics`,
-or llama.cpp's `n_decoded` per slot in `/slots`. When the engine cannot be read,
+chat on the same engine never mixes in), Splash's `splash_decode_output_tokens_total`
+in `/metrics`, or llama.cpp's `n_decoded` per slot in `/slots`. Splash can
+write several tokens per decode step. Gauge takes differences only across
+samples with a single request decoding. If the counter is missing or shared,
 Gauge falls back to Token Meter's estimate from streamed output over the last
 three seconds, calibrated against completed steps.
 
