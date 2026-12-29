@@ -4,11 +4,11 @@ import { compact, percent, seconds } from './summary.js';
 import css from './cells.css' with { type: 'text' };
 
 export const CELLS = [
-  { key: 'input', label: 'In', share: 'prompt', hint: 'prompt tokens OpenCode had to send fresh, subagents included, and their share of the prompt' },
-  { key: 'output', label: 'Out', share: 'generated', hint: 'tokens written in the answers, subagents included, and their share of the generated tokens' },
-  { key: 'reasoning', label: 'Think', share: 'generated', hint: 'reasoning tokens, billed as output' },
+  { key: 'input', label: 'In', share: 'prompt', detail: 'Fresh input / prompt', hint: 'prompt tokens OpenCode had to send fresh, subagents included' },
+  { key: 'output', label: 'Out', share: 'generated', detail: 'Answers / total out', hint: 'tokens written in the answers, subagents included' },
+  { key: 'reasoning', label: 'Think', share: 'generated', detail: 'Thinking / total out', hint: 'reasoning tokens, billed as output' },
   { key: 'generated', label: 'Total out', hint: 'output + thinking: every token the models generated, subagents included' },
-  { key: 'cacheRead', label: 'Cache', hint: 'prompt tokens served from the cache instead of being sent again' },
+  { key: 'cacheRead', label: 'Cache', detail: 'Cache writes', hint: 'prompt tokens served from the cache instead of being sent again' },
   { key: 'cacheHitRate', label: 'Cache hit', hint: 'share of the prompt that came from the cache' },
   { key: 'ttft', label: 'TTFT', hint: 'time from a step starting to its first streamed token', top: true },
   {
@@ -32,7 +32,7 @@ const DOT_STATE = {
 export const dotState = (status) => DOT_STATE[status] ?? 'idle';
 
 /** Build the grid once; `paintCells` fills it on every answer. */
-export function mountCells(grid) {
+export function mountCells(grid, details) {
   // Work Status uses a shadow root; the rail's grid is in the frame document.
   const root = grid.getRootNode();
   (root.head ?? root).append(el('style', '', css));
@@ -43,7 +43,11 @@ export function mountCells(grid) {
     const label = el('span', 'cell-label', cell.label);
     const value = el('span', 'cell-value', '0');
     const share = el('i', 'cell-share', '');
-    value.append(share);
+    if (cell.detail) {
+      const row = el('div', 'cell breakdown');
+      row.append(el('span', 'cell-label', cell.detail), share);
+      details.append(row);
+    }
     wrap.append(label, value);
     wrap.title = cell.hint;
     grid.append(wrap);
@@ -91,7 +95,7 @@ function paint(nodes, data) {
     }
     node.value.firstChild.textContent = compact(raw);
     if (cell.key === 'cacheRead') {
-      node.share.textContent = totals.cacheWrite > 0 ? `write ${compact(totals.cacheWrite)}` : '';
+      node.share.textContent = totals.cacheWrite > 0 ? compact(totals.cacheWrite) : '';
       continue;
     }
     const base = cell.share === 'prompt' ? prompt : cell.share === 'generated' ? generated : 0;

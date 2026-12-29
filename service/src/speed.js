@@ -7,9 +7,11 @@
 // never arrived gets no token-derived speed. Counting its tokens over the
 // stream's clock read 82 and 255 tok/s where Splash logged 33–55.
 //
-// Every other step is timed from its call's start to its end, less the tools it
-// ran. A provider that sends its text in one burst gives no honest span from the
-// first word, which is why the span starts at the call.
+// Every other step is timed from its first token to the end of its stream, which
+// OpenCode reports for each one. Over 130 replies that Splash also timed itself,
+// that clock read 101% of the engine's figure. The whole call read 83%, because
+// it counts the wait for the first token too. Timing only the text that showed
+// read a 50 tok/s model at 1,861: it wrote a long tool call nobody saw.
 
 /** Provider names that are a local llama.cpp engine (Splash included), as the helper asks them. */
 export const LOCAL_ENGINE_PROVIDERS = new Set(['splash', 'splash-qwen', 'splash-meta', 'llama-swap', 'llama-server', 'llama.cpp', 'omlx']);
@@ -18,7 +20,20 @@ export const TOKEN_WINDOW_MIN_MS = 150;
 /** No provider streams this fast; a higher rate means the window itself is broken. */
 export const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5_000;
 
+/** Less stream than this after the first token can be one burst: the whole call is timed instead. */
+export const BURST_WINDOW_MS = 1_000;
+
 const NO_ENGINE_MODELS = new Set();
+
+/**
+ * How long a step spent generating, in ms: its first token to the end of its
+ * stream. `firstTokenAt` is null when nothing reported it.
+ */
+export const generationMs = (startedAt, firstTokenAt, endAt) => {
+  const whole = Math.max(0, endAt - startedAt);
+  const stream = firstTokenAt ? endAt - firstTokenAt : 0;
+  return stream >= BURST_WINDOW_MS && stream < whole ? stream : whole;
+};
 
 /** tok/s for `tokens` over `ms`, or null when the window cannot carry a number. */
 export const plausibleRate = (tokens, ms) => {
@@ -47,7 +62,8 @@ export const tokenWindowRate = (tokens, windowMs, local) => {
 
 /**
  * One step's speed, for the headline and the last step. `step` carries what
- * the service recorded for it; `toolMs` is the tool time inside its window.
+ * the service recorded for it; `toolMs` is the tool time inside its window,
+ * and `streamedAt` the end of its stream when OpenCode reported one.
  *
  *  - the engine's own figure, once the step has claimed it, wins;
  *  - a local step still waiting for that figure (`engineWaitMs` after it ended,
@@ -66,7 +82,7 @@ export function stepSpeed(step, { now, engineModels = NO_ENGINE_MODELS, engineWa
   if (!(tokens > 0)) return null;
   const tps = tokenWindowRate(
     tokens,
-    step.endAt - step.startAt - (step.toolMs ?? 0),
+    generationMs(step.startAt, step.firstTokenAt, step.streamedAt ?? step.endAt) - (step.toolMs ?? 0),
     isLocalStep(step.provider, step.model, engineModels),
   );
   return tps === null ? null : { tps, tokens, source: 'tokens' };

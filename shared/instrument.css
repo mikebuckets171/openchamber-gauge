@@ -27,6 +27,7 @@
      darker than the unlit ticks they cross (measured 2.3-2.7:1 sampled), and
      keep --g-write/--g-read above for the trace, the digits and the chart. */
   --g-arc-write: #0a4f78;
+  --g-arc-think: #3949ab;
   --g-arc-read: #744500;
   --g-arc-tool: #4a2f96;
   --g-arc-land: #115a38;
@@ -50,13 +51,13 @@
   --g-land: #79e3a3;
   --g-land-ink: var(--g-land);
   --g-render: #ff8fc7;
-  /* Dark stays exactly as it was: a faint 12% ink on a dark page. */
-  --g-tick: color-mix(in srgb, var(--oc-fg) 12%, transparent);
+  --g-tick: color-mix(in srgb, var(--oc-fg) 15%, transparent);
   --g-peak: #f2f2f3;
   --g-hot: #f2f2f3;
   /* And the arc keeps its own phase colours, the .45 floor it has always had
      and the 28% reading tint: nothing about the dark dial changes. */
   --g-arc-write: var(--g-write);
+  --g-arc-think: #7b93ff;
   --g-arc-read: var(--g-read);
   --g-arc-tool: var(--g-tool);
   --g-arc-land: var(--g-land);

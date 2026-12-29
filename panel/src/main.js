@@ -6,7 +6,7 @@ import { dotState, mountCells, paintCells } from '../../shared/cells.js';
 import { el } from '../../shared/dom.js';
 import { EASE_OUT, rise } from '../../shared/motion.js';
 import { mountFace } from '../../shared/face.js';
-import { streamNotice, FACE_COPY } from '../../shared/face-copy.js';
+import { stepRateNote, streamNotice, FACE_COPY } from '../../shared/face-copy.js';
 import { doingWords } from '../../shared/live-line.js';
 import { drawPromptBands, motionChanges, nextReadingDelay, reducedMotion, replayEnd, turnInProgress } from '../../shared/readings.js';
 import instrument from '../../shared/instrument.css' with { type: 'text' };
@@ -122,6 +122,7 @@ function build() {
     <header class="instrument-face">
       <div class="current-model"></div>
       <div class="gauge-face"></div>
+      <div class="totals-grid" role="group" aria-label="Session totals"></div>
     </header>
     <div class="chart-stack">
     <details class="rail-section live" data-default-open>
@@ -168,7 +169,7 @@ function build() {
     <details class="rail-section session-details">
       <summary>Session details<span class="block-meta session-count"></span></summary>
       <div class="block">
-        <div class="totals-grid" role="group" aria-label="Session totals"></div>
+        <div class="session-shares"></div>
         <div class="block-head" title="Every step since the session started, subagents included"><span class="block-meta totals-source"></span><button type="button" class="chip subs-toggle" hidden></button></div>
       </div>
       <div class="drawer" inert><div>
@@ -244,6 +245,7 @@ function build() {
     axisFrom: app.querySelector('.axis-from'),
     axisTo: app.querySelector('.axis-to'),
     grid: app.querySelector('.totals-grid'),
+    shares: app.querySelector('.session-shares'),
     source: app.querySelector('.totals-source'),
     costTotal: app.querySelector('.cost-total'),
     costTurn: app.querySelector('.cost-turn'),
@@ -1759,6 +1761,7 @@ function render(data) {
   const readingNow = thinking ? null : data.gauge?.reading ?? null;
   const doing = data.doing ?? null;
   const activity = thinking ? FACE_COPY.en.thinking
+    : data.live?.silentSince ? FACE_COPY.en.stillWriting
     : data.status === 'streaming' && quiet && !data.live?.writing ? FACE_COPY.en.working : STATUS[data.status];
   ui.statusLabel.textContent = unavailable
     || (doing ? doingWords(doing, FACE_COPY.en) : null)
@@ -1773,17 +1776,17 @@ function render(data) {
   ui.statusLabel.classList.toggle('long-status', ui.statusLabel.textContent.length > 23);
   streamingNow = !unavailable && data.status === 'streaming' && !quiet;
   ui.tpsSub.textContent = unavailable ? 'live rate unavailable'
-    : thinking || readingNow || (data.gauge?.prompt && quiet) ? ''
+    : thinking || readingNow || data.live?.silentSince || (data.gauge?.prompt && quiet) ? ''
     : data.status === 'streaming'
       ? quiet
         ? data.live?.subagent
-          ? 'no subagent output in the last 3 s'
-          : 'no output in the last 3 s'
+          ? 'waiting for subagent output'
+          : 'waiting for output'
           // One live speed on screen: the subline keeps its words and drops
           // the number while the hero counts the reply's own rate.
           : data.live?.subagent
             ? `${subagents.streaming > 1 ? `${subagents.streaming} subagents are` : 'a subagent is'} writing`
-            : 'rate over the last 3 s'
+            : data.live?.estimated ? 'estimated from streamed output' : 'live engine reading'
       : data.status === 'tool'
         ? data.live?.subagent
           ? 'a subagent is running a tool · the model is not streaming'
@@ -1838,12 +1841,11 @@ function render(data) {
       : '';
   } else {
     ui.lastRate.textContent = '';
-    ui.lastRest.textContent = lastStep
-      ? `last step ${seconds(lastStep.ms)}${Number.isFinite(lastStep.tps) && lastStep.tps > 0 ? '' : ' · too short to rate'}`
-      : 'no finished step yet';
+    const note = stepRateNote(data);
+    ui.lastRest.textContent = lastStep ? `last step ${seconds(lastStep.ms)}${note ? ` · ${note}` : ''}` : 'no finished step yet';
   }
 
-  paintCells(rowNodes, data, ui.grid.closest('details').open && Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
+  paintCells(rowNodes, data, Boolean(stableReadings) && !reducedMotion.matches && !document.hidden);
   if (!entered && !document.hidden) {
     entered = true;
     if (!replayEnd(data.recording, data.generatedAt)) enterRail();
@@ -1856,15 +1858,13 @@ function render(data) {
         && (!stepFilter || item.sub === stepFilter));
       lightNewStep(step);
     }
-    if (ui.grid.closest('details').open) {
-      let slot = 0;
-      for (const [key, cell] of rowNodes) {
-        if (cell.value.firstChild.textContent === stableReadings.values.get(key)) continue;
-        landingMotion.push(cell.value.animate(
-          [{ color: 'var(--g-land-ink)' }, { color: 'var(--oc-fg)' }],
-          { delay: 160 + slot++ * 40, duration: 900, easing: 'ease-out' },
-        ));
-      }
+    let slot = 0;
+    for (const [key, cell] of rowNodes) {
+      if (cell.value.firstChild.textContent === stableReadings.values.get(key)) continue;
+      landingMotion.push(cell.value.animate(
+        [{ color: 'var(--g-land-ink)' }, { color: 'var(--oc-fg)' }],
+        { delay: 160 + slot++ * 40, duration: 900, easing: 'ease-out' },
+      ));
     }
   }
   if (!turnInProgress(data) || !stableReadings) {
@@ -2012,7 +2012,7 @@ host.onReady((ctx) => {
     mounted = true;
     document.head.append(el('style', '', instrument));
     ui = build();
-    rowNodes = mountCells(ui.grid);
+    rowNodes = mountCells(ui.grid, ui.shares);
     for (const [cursor, draw] of [[ui.liveCursor, drawLive], [ui.stepCursor, drawSteps]]) {
       const inspect = () => { if (current) draw(current); };
       cursor.addEventListener('focus', inspect);

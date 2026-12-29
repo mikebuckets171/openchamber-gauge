@@ -2,6 +2,8 @@
 // step, and a token rate only over a window long enough to carry one.
 import { describe, expect, test } from 'bun:test';
 import {
+  BURST_WINDOW_MS,
+  generationMs,
   isLocalStep,
   MAX_PLAUSIBLE_TOKENS_PER_SECOND,
   stepSpeed,
@@ -50,7 +52,24 @@ describe('a local engine step takes the engine\'s own figure, never a token rate
   });
 });
 
-describe('a cloud step: tokens over its call\'s window less its tools', () => {
+describe('generation runs from the first token to the end of the stream', () => {
+  test('the wait for the first token is left out', () => {
+    expect(generationMs(1_000, 3_000, 13_000)).toBe(10_000);
+    // Tools that run after the stream are outside it, so nothing is taken off.
+    expect(at({ startAt: 0, firstTokenAt: 2_000, streamedAt: 10_000, endAt: 60_000, output: 400 })?.tps).toBeCloseTo(50, 6);
+  });
+
+  test('a burst is timed over the whole call', () => {
+    expect(generationMs(1_000, 7_000, 7_000 + BURST_WINDOW_MS - 1)).toBe(6_000 + BURST_WINDOW_MS - 1);
+  });
+
+  test('without a first token there is only the call', () => {
+    expect(generationMs(1_000, null, 6_000)).toBe(5_000);
+    expect(generationMs(6_000, null, 1_000)).toBe(0);
+  });
+});
+
+describe('a cloud step with no first-token time: tokens over its call\'s window less its tools', () => {
   test('a normal window gives tokens over its time', () => {
     expect(at({ endAt: 4_000, startAt: 0, output: 400 })).toEqual({ tps: 100, tokens: 400, source: 'tokens' });
   });

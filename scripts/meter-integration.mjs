@@ -88,8 +88,8 @@ const ask = async (query = '') => {
   assert.equal(response.status, 200);
   return response.json();
 };
-function emit(type, fields = {}) {
-  const event = { created: Date.now(), type, data: { sessionID: root, assistantMessageID: message, ...fields } };
+function emit(type, fields = {}, created = Date.now()) {
+  const event = { created, type, data: { sessionID: root, assistantMessageID: message, ...fields } };
   for (const feed of feeds) feed.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 const key = createHash('sha256').update(`gauge-session-v1\0${root}`).digest('hex');
@@ -182,6 +182,7 @@ try {
   await start();
   const restored = await until(async () => { const s = await ask(); return s.steps.length === 2 && s; }, 'restart');
   assert.equal(restored.gauge.engineTps, 47.8);
+  assert.equal(restored.gauge.lastStepLocal, true);
   assert.equal(restored.gauge.chatModel.id, model.id);
   assert.equal(restored.gauge.chatModel.local, true);
   assert.equal((await ask('&model=openai/gpt-5.5')).gauge.chatModel.local, false);
@@ -220,6 +221,7 @@ try {
   assert.equal(reloaded.live.lastStep.ms, 80);
   assert.equal(reloaded.live.lastStep.tps, null);
   assert.equal(reloaded.gauge.engineTps, null);
+  assert.equal(reloaded.gauge.lastStepLocal, false);
   console.log('PASS saved output replay, prompt band and receipt survive restart; an 80 ms cloud step never inherits the engine rate, live or after reload');
   await stop();
   const astra = { providerID: 'openai', id: 'gpt-6.3-astra' };
@@ -247,6 +249,89 @@ try {
   await until(async () => (await ask(route)).live.thinkingSince, 'reasoning took over the start hint');
   assert.equal((await ask(route)).live.start, undefined);
   console.log('PASS selected cloud wait before delayed step start, local model switch and timed silent reasoning');
+  emit('session.execution.interrupted');
+  // One batch on the wire, but a two-second wait and ten-second generation
+  // in the server's own time. A delayed tool end must not dilute either rate.
+  const at = Date.now() - 14_000, m = { assistantMessageID: 'msg_batched' };
+  emit('session.execution.started', { started: at }, at);
+  emit('session.step.started', { ...m, started: at, model: astra }, at + 2_000);
+  emit('session.step.first-token', m, at + 2_000);
+  emit('session.step.streamed', m, at + 12_000);
+  emit('session.step.ended', { ...m, tokens: { ...planUse, output: 500 } }, at + 14_000);
+  emit('session.execution.succeeded');
+  const timed = await until(async () => {
+    const s = await ask(route);
+    return s.live.lastStep?.id === m.assistantMessageID && !s.turn.active && s;
+  }, 'batched cloud timestamps');
+  for (const reading of [timed, await ask()]) {
+    assert.equal(reading.gauge.lastTurn.tokensPerSecond, 50);
+    assert.equal(reading.live.lastStep.tps, 50);
+    assert.equal(reading.gauge.lastTurn.ttftMs, 2_000);
+    assert.equal(reading.live.ttftMs, 2_000);
+  }
+  console.log('PASS batched first token and stream end: both surfaces read 50 tok/s, 2 s TTFT');
+  for (const [id, duration, expected] of [['visible', 4_000, 50], ['tiny', 80, null]]) {
+    const start = Date.now() - duration, msg = { assistantMessageID: `msg_${id}` };
+    emit('session.execution.started', { started: start }, start);
+    emit('session.step.started', { ...msg, started: start, model: astra }, start);
+    emit('session.text.started', msg, start + duration / 2);
+    emit('session.step.streamed', msg, start + duration);
+    emit('session.step.ended', { ...msg, tokens: planUse }, start + duration);
+    emit('session.execution.succeeded');
+    const next = await until(async () => {
+      const s = await ask(route);
+      return s.live.lastStep?.id === msg.assistantMessageID && !s.turn.active && s;
+    }, 'fallback to visible part');
+    assert.equal(next.live.lastStep.tps, expected);
+    assert.equal(next.gauge.lastTurn.tokensPerSecond, expected);
+    assert.equal(next.gauge.lastTurn.ttftMs, duration / 2);
+    assert.equal(next.gauge.lastStepLocal, false);
+  }
+  console.log('PASS without first-token: first visible part to stream end, 80 ms stays unrated');
+  // A step can lack its own engine reading while the reply still has an
+  // average. The model selected for the next call is a third, independent fact.
+  const mixedAt = Date.now() - 9000;
+  const first = { assistantMessageID: 'msg_rated_cloud' };
+  const final = { assistantMessageID: 'msg_unrated_local' };
+  emit('session.execution.started', { started: mixedAt }, mixedAt);
+  emit('session.step.started', { ...first, started: mixedAt, model: astra }, mixedAt);
+  emit('session.step.first-token', first, mixedAt + 2000);
+  emit('session.step.streamed', first, mixedAt + 4000);
+  emit('session.step.ended', { ...first, tokens: planUse }, mixedAt + 4000);
+  emit('session.step.started', { ...final, started: mixedAt + 4000, model }, mixedAt + 4000);
+  emit('session.step.streamed', final, mixedAt + 9000);
+  emit('session.step.ended', { ...final, tokens: use }, mixedAt + 9000);
+  emit('session.execution.succeeded');
+  const mixed = await until(async () => {
+    const s = await ask(route);
+    return s.live.lastStep?.id === final.assistantMessageID && !s.turn.active && s;
+  }, 'rated cloud step followed by unrated local step');
+  assert.equal(mixed.gauge.chatModel.local, false);
+  assert.equal(mixed.gauge.lastStepLocal, true);
+  assert.equal(mixed.live.lastStep.tps, null);
+  assert.equal(mixed.gauge.lastTurn.tokensPerSecond, 50);
+  assert.equal(mixed.gauge.lastTurn.tokens, 400);
+  console.log('PASS a missing final engine reading preserves the earlier 50 tok/s and all 400 tokens');
+  const missing = { assistantMessageID: 'msg_no_engine' };
+  emit('session.execution.started');
+  emit('session.step.started', { ...missing, started: Date.now() - 5000, model });
+  emit('session.step.ended', { ...missing, tokens: use });
+  emit('session.execution.succeeded');
+  const unmeasured = await until(async () => {
+    const s = await ask();
+    return s.live.lastStep?.id === missing.assistantMessageID && !s.turn.active && s;
+  }, 'local step without closing rate');
+  assert.equal(unmeasured.gauge.lastTurn.tokensPerSecond, null);
+  assert.equal(unmeasured.gauge.lastStepLocal, true);
+  assert.equal(unmeasured.live.lastStep.tps, null);
+  assert.equal(unmeasured.gauge.lastTurn.tokens, 300);
+  const endedAtMs = Date.now();
+  await frame({ requestID: 'late-local', endedAtMs, done: { tps: 51.4, tokens: 300 } });
+  await until(async () => {
+    const s = await ask();
+    return s.gauge.lastTurn.tokensPerSecond === 51.4 && s.live.lastStep.tps === 51.4;
+  }, 'late engine rate applied to the reply and step');
+  console.log('PASS missing Splash speed stays blank until the engine supplies 51.4 tok/s');
 } finally {
   await stop();
   await new Promise(resolve => server.close(resolve));

@@ -40,7 +40,6 @@
         --t: .2s;
         --e: cubic-bezier(.2,.7,.2,1);
         --fold: 320ms cubic-bezier(.35, 0, .2, 1);
-        --counter-size: 1.1429rem;
         container-type: inline-size;
         padding: 10px 16px 16px;
         box-sizing: border-box;
@@ -54,8 +53,8 @@
         row-gap: 1.1429rem;
       }
       :is(.meter-layout, .chart-stack, .ledger-stack) > * { min-width: 0; }
-      /* The ledger can be a third of the page. Size the counters by their column. */
-      .session-details { container-type: inline-size; }
+      .instrument-face { container-type: inline-size; }
+      .instrument-face .totals-grid { margin-top: 10px; }
       .meter[data-surface="page"] {
         padding-inline: max(16px, calc((100% - 1120px) / 2));
       }
@@ -85,9 +84,6 @@
         color: var(--oc-muted);
       }
       .current-model:empty { display: none; }
-      .gauge-face {
-        --speed-size: 2.8571rem;
-      }
       .rail-section > summary {
         display: flex;
         align-items: center;

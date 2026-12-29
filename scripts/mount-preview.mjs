@@ -11,7 +11,7 @@ const session = 'ses_preview';
 const local = 'Qwen3.8-Flash-Next-GSQ-RCO';
 const cloud = 'gpt-6.3-astra';
 const child = 'ses_preview_child';
-const phases = { read: 'Read (no %)', readpct: 'Read (%)', prompt: 'Read prompt', cloud: 'Cloud start', slow: 'Slow start', think: 'Think', write: 'Write', tool: 'Run tool', compact: 'Compact', done: 'Finish', render: 'Render', replay: 'Replay' };
+const phases = { read: 'Read (no %)', readpct: 'Read (%)', prompt: 'Read prompt', cloud: 'Cloud start', slow: 'Slow start', think: 'Think', reasoning: 'Thinking speed', silent: 'Still writing', estimate: 'Cloud speed', write: 'Write', tool: 'Run tool', compact: 'Compact', done: 'Finish', render: 'Render', replay: 'Replay' };
 const theme = { mode: 'dark', tokens: {
   background: '#151618', elevated: '#1d1f22', foreground: '#eeeeef', muted: '#a3a4a8', subtle: '#2a2c30',
   border: '#36383c', hover: '#292b2e', active: '#32353a', selection: '#424751', selectionForeground: '#fff',
@@ -34,7 +34,9 @@ function finishedStep(member, model, at, n) {
   const emit = (type, created, fields) => applyEvent(member, { type, created, data: { ...data, ...fields } });
   const ms = 2300 + (n % 4) * 670;
   emit('session.step.started', at - ms, { started: at - ms, model: { id: model, providerID: model === cloud ? 'openai' : 'splash' } });
+  emit('session.step.first-token', at - ms + 420);
   emit('session.text.delta', at - ms + 420, { ordinal: 0, delta: 'A sample reply.' });
+  emit('session.step.streamed', at);
   emit('session.step.ended', at, {
     tokens: { input: 1250, output: 100 + n * 7, reasoning: 40, cache: { read: 4200, write: 0 } },
     cost: model === cloud ? 0.011 : 0,
@@ -52,7 +54,8 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   for (let i = 0; i < 14; i++) finishedStep(i % 3 === 0 ? sub : root, i % 3 === 0 ? cloud : local, historyEnd - (14 - i) * 4500, i);
   if (phase === 'done') finishedStep(root, local, ended, 14);
   root.turnStartedAt = ended - 65_000;
-  const onCloud = ['cloud', 'slow', 'think'].includes(phase);
+  const onCloud = ['cloud', 'slow', 'think', 'reasoning', 'silent', 'estimate'].includes(phase);
+  const producing = ['write', 'reasoning', 'estimate'].includes(phase);
   if (onCloud) {
     root.model = cloud;
     root.provider = 'openai';
@@ -72,22 +75,24 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
   const elapsed = Math.floor((clock - ended) / 250);
   const values = Array.from({ length: 240 }, (_, index) => {
     const i = index + elapsed;
-    const writing = i > 26 && i < 136 || i > 154 && i < 204 || i > 210 && phase === 'write';
+    const writing = i > 26 && i < 136 || i > 154 && i < 204 || i > 210 && producing;
     return writing ? Math.round((39 + 7 * Math.sin(i / 12) + 4 * Math.cos(i / 4)) * 10) / 10 : 0;
   });
   root.series = values.map((v, i) => ({ v, t: clock - (239 - i) * 250 }));
   root.seriesLong = Array.from({ length: 300 }, (_, i) => ({ t: ended - (299 - i) * 1000, sum: values[i % 240], n: 1 }));
   root.seriesWide = Array.from({ length: 360 }, (_, i) => ({ t: ended - (359 - i) * 10_000, sum: values[i % 240], n: 1 }));
   const answer = snapshot(root, now, [root, sub], PRICE_BOOK);
+  answer.live.estimated = onCloud;
   if (onCloud) {
     answer.live.start = { usualMs: 1900, slowMs: 4300 };
-    if (phase === 'think') answer.live.thinkingSince = phaseAt;
+    if (phase === 'think' || phase === 'reasoning') answer.live.thinkingSince = phaseAt;
+    if (phase === 'silent') answer.live.silentSince = phaseAt - 2000;
     answer.cost = { ...answer.cost, total: 13.63, mode: 'api', lowerBound: false,
       coverage: 1, turnLowerBound: false, billed: { ...answer.cost.billed, total: 0 }, unpriced: [],
       drift: null, priceNote: 'noBilledCost' };
   }
   if (phase === 'compact') answer.doing = { kind: 'compaction', ms: 40_000 };
-  answer.live.charsPerSecond = phase === 'write' ? 168 : 0;
+  answer.live.charsPerSecond = producing ? 168 : 0;
   answer.recording = { state: root.turnActive ? 'live' : 'saved', endedAt: root.turnActive ? null : ended };
   answer.stream = { state: 'open' };
   answer.gauge = {
@@ -100,6 +105,7 @@ export function example(phase, now = Date.now(), phaseAt = now, openedAt = phase
       : phase === 'cloud' || phase === 'slow' ? { since: phaseAt - (phase === 'slow' ? 5000 : 0), newTokens: null, share: null }
       : phase === 'readpct' ? { since: now - 3_400, newTokens: 18_000, share: .62 }
         : null,
+    lastStepLocal: answer.live.lastStep?.provider === 'splash',
     engineTps: root.turnActive ? null : 47.8,
     bands: [[ended - 57_000, ended - 53_000], [ended - 27_000, ended - 24_000],
       ...(phase === 'prompt' ? [[ended - 3400, now]] : [])],
@@ -140,7 +146,7 @@ function page(full, light) {
   article{padding:11px 14px;border-bottom:1px solid ${colors.tokens.border}}article:last-child{border:0}h3{margin:0 0 7px;font-size:13px;font-weight:600}
   dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;margin:0}dd{text-align:right;margin:0}
   .bar{display:inline-block;vertical-align:middle;width:36%;height:4px;margin-right:8px;background:linear-gradient(to right,#8cae8a 39%,#313439 39%);border-radius:2px}
-   iframe{display:block;background:transparent;width:100%;border:0}#status{height:52px}#panel{height:680px}
+   iframe{display:block;background:transparent;width:100%;border:0}#status{height:246px}#panel{height:680px}
    main.full{max-width:1160px}.full #panel{height:max(640px, calc(100dvh - 155px))}
   footer{margin-top:15px;font-size:12px} @media(max-width:690px){.panes{grid-template-columns:minmax(0,420px)}main{padding:12px 8px}}
    </style></head><body><main class="${full ? 'full' : ''}"><header><h1>Gauge</h1><small>Branch preview · sample reply</small></header>
@@ -152,7 +158,7 @@ function page(full, light) {
   <article><h3>Gauge</h3><iframe id="status" title="Gauge Work Status strip"></iframe></article>
   <article><h3>Resources</h3><dl><dt>Memory</dt><dd>39.6 / 48 GiB</dd></dl></article></section>
    <section><h2>Gauge · rail panel</h2><iframe id="panel" title="Gauge rail panel"></iframe></section></div>`}
-     <footer>Tap the dial for Took, Model and Memory. Use each chart’s range control, or scroll over it to zoom.</footer></main>
+     <footer>Tap the dial for the graph and reply details. Use each chart’s range control, or scroll over it to zoom.</footer></main>
   <script>
   const frames = [...document.querySelectorAll('iframe')], buttons = [...document.querySelectorAll('[data-phase]')];
    const openedAt = Date.now();
@@ -172,7 +178,7 @@ function page(full, light) {
     if (playback.length) { stopPlayback(); return; }
     selectPhase('read');
     play.textContent = 'Pause';
-    playback = [[1800,'readpct'],[3600,'write'],[5600,'tool'],[7600,'read'],[9200,'write'],[11200,'done']].map(([ms,key]) => setTimeout(() => {
+    playback = [[1800,'readpct'],[3600,'write'],[5600,'tool'],[7600,'cloud'],[9200,'reasoning'],[11400,'silent'],[13600,'estimate'],[16000,'done']].map(([ms,key]) => setTimeout(() => {
       selectPhase(key);
       if (key === 'done') stopPlayback();
     }, ms));

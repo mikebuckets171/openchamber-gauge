@@ -202,7 +202,7 @@ check('last turn saw reasoning', rate.lastTurn?.hasReasoning === true, JSON.stri
 // 100 tokens over the whole call: 400 ms before the first word plus ~400 ms
 // of writing, so about 110 tok/s, where the writing span alone said ~190.
 check(
-  'a cloud step is timed from its call\'s start to its end',
+  'a cloud burst under one second is timed over the whole call',
   rate.lastTurn.tokensPerSecond > 70 && rate.lastTurn.tokensPerSecond < 160
     && rate.lastTurn.tokensPerSecond < rate.lastTurn.tokens / (rate.lastTurn.activeMs / 1000),
   JSON.stringify(rate.lastTurn),
@@ -378,10 +378,10 @@ check(
 // divisor — 151.9 tok/s where the events say 30.6 — and reports the delivery
 // interval as time to first token.
 ev('session.execution.started', { sessionID: SESSION });
-const lateStepAt = Date.now();
+const lateStepAt = Date.now() - 2000;
 emit({
   id: 'e',
-  created: Date.now() + 2000, // published 2 s after the step really began
+  created: lateStepAt + 2000, // published 2 s after the step really began
   type: 'session.step.started',
   data: {
     sessionID: SESSION,
@@ -406,7 +406,7 @@ check(
   (rate.lastTurn?.ttftMs ?? 0) > 1500,
   `ttft=${rate.lastTurn?.ttftMs}`,
 );
-// Every cloud step is timed from the start of its call: 100 tokens over ~2.8 s,
+// A short burst is timed from the start of its call: 100 tokens over ~2.8 s,
 // not over the 400 ms in which they arrived (~250 tok/s).
 check(
   'a cloud step\'s wait before its first word is in its time',
@@ -916,13 +916,13 @@ check(
     patched = await (await svcFetch('/rate')).json();
   }
   check(
-    'the reply rests on the speed it ended at, even when that figure lands after it',
+    'the final step gets its own engine rate even when the figure arrives late',
     patched.lastTurn?.lastStep?.source === 'engine' && patched.lastTurn.lastStep.tps === 49.3,
     JSON.stringify({ before: ended.lastTurn?.lastStep, after: patched.lastTurn?.lastStep }),
   );
   check(
-    'the reply\'s average stays behind Took, apart from the resting number',
-    patched.lastTurn.tokensPerSecond !== patched.lastTurn.lastStep.tps,
+    'the reply average includes the late rate alongside the earlier steps',
+    Math.abs(patched.lastTurn.tokensPerSecond - (1410 + 1801) / (1410 / ended.lastTurn.tokensPerSecond + 1801 / 49.3)) < 1e-6,
     JSON.stringify({ average: patched.lastTurn.tokensPerSecond, last: patched.lastTurn.lastStep }),
   );
   fs.rmSync(path.join(PROGRESS_DIR, 'writer.json'), { force: true });
@@ -973,8 +973,7 @@ check(
     JSON.stringify(afterTool.lastTurn?.lastStep),
   );
 
-  // A step whose figure never came (the helper gave up on its reply) is timed
-  // like any other; it must not take the next step's figure.
+  // A step whose figure never came must not take the next step's figure.
   ev('session.execution.started', { sessionID: SESSION });
   local(SESSION, 'msgLost');
   await write(SESSION, 'msgLost', 800);
