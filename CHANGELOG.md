@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.4.0 (unreleased)
+## 3.4.0
 
 - Work Status and the rail keep the large dial and eight readings visible
   after the reply ends. Tap for the graph and reply details. The needle

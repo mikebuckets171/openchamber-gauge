@@ -1,7 +1,7 @@
 # Gauge
 
-**3.4.0 — Instrument** · Local branch `design/gauge-3-4-0` · SDK 2.12.1.
-The installed copy remains on 3.3.0 (`cfbd19fbc1f8`).
+**3.4.0 — Instrument** · OpenChamber SDK 2.12.1.
+Updates come from `mikebuckets171/openchamber-gauge` on `main`.
 
 Work Status and the rail keep a 208° dial and eight readings visible. At a
 326 px content width the section is 249 px high, working or at rest. Tap
@@ -40,7 +40,6 @@ no blank readouts or counters in 9,789 frames.
 
 ## Next
 
-- Keep 3.4.0 local for Michael's review. Installation and release are on hold.
 - Try **Open in chat** on a session step and a subagent step in the installed host.
 - Check Work Status on the physical iPhone during
   prompt reading, a tool and compaction. Check the Gauge tab in the workspace
